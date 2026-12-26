@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"gioui.org/gpu/headless"
 	"gioui.org/io/input"
@@ -45,7 +46,7 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 	mgr.probes["hk"] = probeResult{OK: true, LatencyMs: 471, EgressIP: "203.0.113.10"}
 	mgr.probes["us"] = probeResult{OK: true, LatencyMs: 820, EgressIP: "198.51.100.20"}
 
-	render := func(name string, dark bool, tab uiTab) {
+	render := func(name string, dark bool, tab uiTab, snackMsg string) {
 		pal := md3Light
 		if dark {
 			pal = md3Dark
@@ -66,6 +67,12 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 		g.navAnim.SetImmediate(float32(tab))
 		g.tabAnim.SetImmediate(1)
 		g.connAnim.SetImmediate(1)
+		if snackMsg != "" {
+			g.snackAnim.SetImmediate(1)
+			g.snackMsg = snackMsg
+			g.snackUntil = time.Now().Add(time.Minute)
+			g.snackSeq = 1
+		}
 		g.proxyScroll.Axis = layout.Vertical
 		g.logScroll.Axis = layout.Vertical
 		g.settingsScroll.Axis = layout.Vertical
@@ -115,6 +122,62 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 		t.Logf("rendered %s", outPath)
 	}
 
-	render("gio_light_proxy.png", false, tabProxy)
-	render("gio_dark_settings.png", true, tabSettings)
+	render("gio_light_proxy.png", false, tabProxy, "")
+	render("gio_dark_settings.png", true, tabSettings, "")
+	render("gio_light_settings_toast.png", false, tabSettings, "设置已应用")
+	render("gio_dark_settings_long_toast.png", true, tabSettings, "写入 LaunchAgent 失败: open /Users/demo/Library/LaunchAgents/com.chuyuuuu.rill.plist: permission denied")
+}
+
+func TestSnackbarLayoutCompactWidth(t *testing.T) {
+	pal := md3Light
+	g := &guiApp{
+		th:  newMD3MaterialTheme(pal),
+		pal: pal,
+	}
+
+	measure := func(winW, winH int, msg string) layout.Dimensions {
+		var ops op.Ops
+		gtx := layout.Context{
+			Ops:         &ops,
+			Constraints: layout.Exact(image.Pt(winW, winH)),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		return g.layoutSnackbarCard(gtx, msg, 1)
+	}
+
+	short := measure(980, 660, "设置已应用")
+	if short.Size.X <= 0 || short.Size.X > 180 {
+		t.Fatalf("expected compact short toast width <= 180dp, got %d", short.Size.X)
+	}
+
+	medium := measure(980, 660, "已开启 Mihomo 伴侣模式")
+	if medium.Size.X <= short.Size.X || medium.Size.X > int(snackbarMaxWidth) {
+		t.Fatalf("expected medium toast width between %d and %d, got %d", short.Size.X, int(snackbarMaxWidth), medium.Size.X)
+	}
+
+	longMsg := "写入 LaunchAgent 失败: open /Users/demo/Library/LaunchAgents/com.chuyuuuu.rill.plist: permission denied"
+	longDims := measure(980, 660, longMsg)
+	if longDims.Size.X > int(snackbarMaxWidth) {
+		t.Fatalf("expected long toast width <= %d, got %d", int(snackbarMaxWidth), longDims.Size.X)
+	}
+	if longDims.Size.Y <= short.Size.Y {
+		t.Fatalf("expected long toast to wrap to second line (height %d <= single-line %d)", longDims.Size.Y, short.Size.Y)
+	}
+
+	narrowDims := measure(260, 480, longMsg)
+	if narrowDims.Size.X > 260 {
+		t.Fatalf("expected narrow window toast width <= 260, got %d", narrowDims.Size.X)
+	}
+
+	// Verify layoutSnackbarOverlay inside exact window constraints aligns cleanly.
+	var ops op.Ops
+	gtx := layout.Context{
+		Ops:         &ops,
+		Constraints: layout.Exact(image.Pt(980, 660)),
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+	}
+	overlayDims := g.layoutSnackbarOverlay(gtx, "设置已应用", 1)
+	if overlayDims.Size.X != 980 || overlayDims.Size.Y != 660 {
+		t.Fatalf("expected overlay to align within 980x660 window, got %v", overlayDims.Size)
+	}
 }

@@ -26,6 +26,7 @@ import (
 	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
+	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -176,9 +177,12 @@ type guiApp struct {
 	pathEd        widget.Editor
 
 	// Snackbar
-	snackMu    sync.Mutex
-	snackMsg   string
-	snackUntil time.Time
+	snackMu          sync.Mutex
+	snackMsg         string
+	snackUntil       time.Time
+	snackSeq         uint64
+	snackRenderedSeq uint64
+	snackOverModal   bool
 }
 
 func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
@@ -366,6 +370,7 @@ func (g *guiApp) showSnack(msg string) {
 	g.snackMu.Lock()
 	g.snackMsg = msg
 	g.snackUntil = time.Now().Add(2600 * time.Millisecond)
+	g.snackSeq++
 	g.snackMu.Unlock()
 	g.invalidate()
 	go func() {
@@ -376,13 +381,13 @@ func (g *guiApp) showSnack(msg string) {
 	}()
 }
 
-func (g *guiApp) snackState() (msg string, visible bool) {
+func (g *guiApp) snackState() (msg string, visible bool, seq uint64) {
 	g.snackMu.Lock()
 	defer g.snackMu.Unlock()
 	if g.snackMsg == "" {
-		return "", false
+		return "", false, g.snackSeq
 	}
-	return g.snackMsg, time.Now().Before(g.snackUntil)
+	return g.snackMsg, time.Now().Before(g.snackUntil), g.snackSeq
 }
 
 func (g *guiApp) copyText(gtx layout.Context, txt, label string) {
@@ -711,8 +716,13 @@ func (g *guiApp) triggerConfigPick(curPath string) {
 	g.showSnack("已自动应用配置：" + filepath.Base(picked))
 }
 
+const (
+	drawerWidthDp    = unit.Dp(224)
+	snackbarMaxWidth = unit.Dp(360)
+)
+
 func (g *guiApp) layoutDrawer(gtx layout.Context) layout.Dimensions {
-	w := gtx.Dp(224)
+	w := gtx.Dp(drawerWidthDp)
 	gtx.Constraints.Min.X = w
 	gtx.Constraints.Max.X = w
 	fillBackground(gtx, g.pal.DrawerBg)
@@ -839,7 +849,11 @@ func (g *guiApp) layoutActiveTab(gtx layout.Context, state stateResponse) layout
 }
 
 func (g *guiApp) layoutSnackbar(gtx layout.Context) {
-	msg, vis := g.snackState()
+	msg, vis, seq := g.snackState()
+	if seq != g.snackRenderedSeq {
+		g.snackRenderedSeq = seq
+		g.snackOverModal = g.modal != modalNone
+	}
 	target := float32(0)
 	dur := 180 * time.Millisecond
 	if vis {
@@ -851,17 +865,45 @@ func (g *guiApp) layoutSnackbar(gtx layout.Context) {
 		return
 	}
 
-	layout.S.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		dy := int(math.Round(float64((1 - t) * float32(gtx.Dp(22)))))
-		defer op.Offset(image.Pt(0, dy)).Push(gtx.Ops).Pop()
-		return layout.Inset{Bottom: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			bg := scaleAlpha(g.pal.SnackbarBg, t)
-			fg := scaleAlpha(g.pal.SnackbarFg, t)
-			return roundedCard(gtx, unit.Dp(12), bg, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(11), Bottom: unit.Dp(11), Left: unit.Dp(20), Right: unit.Dp(20)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return labelSingleLine(gtx, g.th, msg, unit.Sp(13.5), fg, fontRegular)
-				})
+	g.layoutSnackbarOverlay(gtx, msg, t)
+}
+
+func (g *guiApp) layoutSnackbarOverlay(gtx layout.Context, msg string, t float32) layout.Dimensions {
+	leftInset := unit.Dp(0)
+	if !g.snackOverModal && gtx.Constraints.Max.X > gtx.Dp(drawerWidthDp)+gtx.Dp(240) {
+		leftInset = drawerWidthDp
+	}
+
+	return layout.Inset{Left: leftInset}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.S.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			// layout.S only clears Min.Y, leaving Min.X at full container width;
+			// clear Min so every toast shrink-wraps its message instead of
+			// stretching across the whole window.
+			gtx.Constraints.Min = image.Point{}
+			dy := int(math.Round(float64((1 - t) * float32(gtx.Dp(22)))))
+			defer op.Offset(image.Pt(0, dy)).Push(gtx.Ops).Pop()
+			return layout.Inset{Bottom: unit.Dp(24), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return g.layoutSnackbarCard(gtx, msg, t)
 			})
+		})
+	})
+}
+
+func (g *guiApp) layoutSnackbarCard(gtx layout.Context, msg string, t float32) layout.Dimensions {
+	gtx.Constraints.Min = image.Point{}
+	if maxW := gtx.Dp(snackbarMaxWidth); maxW > 0 && gtx.Constraints.Max.X > maxW {
+		gtx.Constraints.Max.X = maxW
+	}
+	bg := scaleAlpha(g.pal.SnackbarBg, t)
+	fg := scaleAlpha(g.pal.SnackbarFg, t)
+	return roundedCard(gtx, unit.Dp(12), bg, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(9), Bottom: unit.Dp(9), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Label(g.th, unit.Sp(13), msg)
+			lbl.Color = fg
+			lbl.Font = fontRegular
+			lbl.MaxLines = 2
+			lbl.Alignment = text.Middle
+			return lbl.Layout(gtx)
 		})
 	})
 }
