@@ -109,7 +109,14 @@ var md3Dark = md3Palette{
 
 func newMD3MaterialTheme(pal md3Palette) *material.Theme {
 	th := material.NewTheme()
-	th.Shaper = text.NewShaper(text.WithCollection(loadAppFontCollection()))
+	col, hasSC := loadAppFontCollection()
+	opts := []text.ShaperOption{text.WithCollection(col)}
+	if hasSC {
+		// Skip scanning the entire OS font directory (e.g. hundreds of files in
+		// C:\Windows\Fonts) on startup since our CJK + Latin collection is complete.
+		opts = append(opts, text.NoSystemFonts())
+	}
+	th.Shaper = text.NewShaper(opts...)
 	applyMD3ToTheme(th, pal)
 	return th
 }

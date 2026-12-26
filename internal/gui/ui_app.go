@@ -293,12 +293,12 @@ func (g *guiApp) ensureWindow() {
 		return
 	}
 	g.winRun = true
-	if g.th == nil {
-		g.th = newMD3MaterialTheme(g.pal)
-	}
 	g.winMu.Unlock()
 
 	go func() {
+		if g.th == nil {
+			g.th = newMD3MaterialTheme(g.pal)
+		}
 		w := new(app.Window)
 		w.Option(
 			app.Title("Rill"),

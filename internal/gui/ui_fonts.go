@@ -16,21 +16,24 @@ import (
 )
 
 var (
-	fontColOnce sync.Once
-	fontColData []font.FontFace
+	fontColOnce  sync.Once
+	fontColData  []font.FontFace
+	fontColHasSC bool
 )
 
 // loadAppFontCollection combines gofont (for Go Mono / Latin) with the OS's
 // native Simplified Chinese sans-serif fonts (Regular + Medium) so every CJK
 // glyph renders crisply on macOS, Windows, and Linux with zero missing-glyph boxes.
-func loadAppFontCollection() []font.FontFace {
+func loadAppFontCollection() ([]font.FontFace, bool) {
 	fontColOnce.Do(func() {
-		col := make([]font.FontFace, 0, 32)
-		col = append(col, loadSystemSCFaces()...)
+		sc := loadSystemSCFaces()
+		fontColHasSC = len(sc) > 0
+		col := make([]font.FontFace, 0, len(sc)+16)
+		col = append(col, sc...)
 		col = append(col, gofont.Collection()...)
 		fontColData = col
 	})
-	return fontColData
+	return fontColData, fontColHasSC
 }
 
 func loadSystemSCFaces() []font.FontFace {

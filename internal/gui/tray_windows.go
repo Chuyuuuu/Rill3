@@ -151,7 +151,6 @@ var (
 	procDestroyWindow          = user32DLL.NewProc("DestroyWindow")
 	procDefWindowProcW         = user32DLL.NewProc("DefWindowProcW")
 	procFindWindowW            = user32DLL.NewProc("FindWindowW")
-	procSendMessageW           = user32DLL.NewProc("SendMessageW")
 	procPostMessageW           = user32DLL.NewProc("PostMessageW")
 	procPostQuitMessage        = user32DLL.NewProc("PostQuitMessage")
 	procGetMessageW            = user32DLL.NewProc("GetMessageW")
@@ -161,7 +160,7 @@ var (
 	procLoadImageW             = user32DLL.NewProc("LoadImageW")
 	procLoadIconW              = user32DLL.NewProc("LoadIconW")
 	procGetSystemMetrics       = user32DLL.NewProc("GetSystemMetrics")
-	procShowWindow             = user32DLL.NewProc("ShowWindow")
+	procShowWindowAsync        = user32DLL.NewProc("ShowWindowAsync")
 	procIsIconic               = user32DLL.NewProc("IsIconic")
 	procSetForegroundWindow    = user32DLL.NewProc("SetForegroundWindow")
 	procGetCursorPos           = user32DLL.NewProc("GetCursorPos")
@@ -222,22 +221,32 @@ func ensureSingleInstance() bool {
 
 func handleNativeViewEvent(ev app.ViewEvent) {
 	ve, ok := ev.(app.Win32ViewEvent)
-	if !ok || !ve.Valid() {
+	if !ok {
+		return
+	}
+	if !ve.Valid() {
+		winTray.mu.Lock()
+		winTray.mainHWND = 0
+		winTray.mu.Unlock()
 		return
 	}
 	winTray.mu.Lock()
 	winTray.mainHWND = ve.HWND
 	winTray.mu.Unlock()
 
-	// Set our embedded Rill PE icon directly on the native Gio window (taskbar + titlebar + Alt+Tab).
+	// Set our embedded Rill PE icon on the native Gio window asynchronously.
+	// NEVER call SendMessageW here: Gio's Win32 UI thread is blocked inside
+	// deliverEvent waiting for g.loop to finish handling Win32ViewEvent before
+	// entering GetMessage, so a synchronous cross-thread SendMessageW deadlocks
+	// both threads immediately on window startup.
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	hBig := loadEmbeddedIcon(hInst, false)
 	hSmall := loadEmbeddedIcon(hInst, true)
 	if hBig != 0 {
-		_, _, _ = procSendMessageW.Call(ve.HWND, wmSetIcon, iconBig, hBig)
+		_, _, _ = procPostMessageW.Call(ve.HWND, wmSetIcon, iconBig, hBig)
 	}
 	if hSmall != 0 {
-		_, _, _ = procSendMessageW.Call(ve.HWND, wmSetIcon, iconSmall, hSmall)
+		_, _, _ = procPostMessageW.Call(ve.HWND, wmSetIcon, iconSmall, hSmall)
 	}
 }
 
@@ -246,7 +255,9 @@ func hideNativeWindow() {
 	hwnd := winTray.mainHWND
 	winTray.mu.Unlock()
 	if hwnd != 0 {
-		_, _, _ = procShowWindow.Call(hwnd, swHide)
+		// MUST use ShowWindowAsync (never ShowWindow): called from *app.ClosingEvent
+		// while Gio's Win32 UI thread is blocked inside WM_CLOSE waiting for g.loop.
+		_, _, _ = procShowWindowAsync.Call(hwnd, swHide)
 	}
 }
 
@@ -257,9 +268,10 @@ func showNativeWindow() {
 	if hwnd == 0 {
 		return
 	}
-	_, _, _ = procShowWindow.Call(hwnd, swShow)
+	// Use ShowWindowAsync so trayWndProc never blocks cross-thread on mainHWND.
+	_, _, _ = procShowWindowAsync.Call(hwnd, swShow)
 	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
-		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+		_, _, _ = procShowWindowAsync.Call(hwnd, swRestore)
 	}
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 }
