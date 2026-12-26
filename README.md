@@ -32,6 +32,31 @@
 - **[Architecture](docs/en/architecture.md)** — Wire format, RLNC coding, congestion control internals, and repository layout.
 - **[Contributing](CONTRIBUTING.md)** — Conventional Commits rules, testing, and pull request workflow.
 
+## Contributors
+
+<table>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/Chuyuuuu">
+        <img src="https://github.com/Chuyuuuu.png?size=64" width="64" alt="Chuyuuuu" /><br />
+        <sub><b>Chuyuuuu</b></sub>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/Kyaron233">
+        <img src="https://github.com/Kyaron233.png?size=64" width="64" alt="Kyaron233" /><br />
+        <sub><b>Kyaron233</b></sub>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/ZherKing">
+        <img src="https://github.com/ZherKing.png?size=64" width="64" alt="ZherKing" /><br />
+        <sub><b>ZherKing</b></sub>
+      </a>
+    </td>
+  </tr>
+</table>
+
 ## License
 
 Licensed under the [GNU General Public License v3.0](LICENSE).

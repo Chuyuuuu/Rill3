@@ -32,6 +32,31 @@
 - **[架构设计](docs/zh-CN/architecture.md)** — 协议拟态、条带 RLNC、拥塞控制机制与仓库目录结构。
 - **[参与贡献](CONTRIBUTING.md)** — 约定式提交（Conventional Commits）规范、测试与 PR 流程。
 
+## 贡献者
+
+<table>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/Chuyuuuu">
+        <img src="https://github.com/Chuyuuuu.png?size=64" width="64" alt="Chuyuuuu" /><br />
+        <sub><b>Chuyuuuu</b></sub>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/Kyaron233">
+        <img src="https://github.com/Kyaron233.png?size=64" width="64" alt="Kyaron233" /><br />
+        <sub><b>Kyaron233</b></sub>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/ZherKing">
+        <img src="https://github.com/ZherKing.png?size=64" width="64" alt="ZherKing" /><br />
+        <sub><b>ZherKing</b></sub>
+      </a>
+    </td>
+  </tr>
+</table>
+
 ## 开源协议
 
 本项目采用 [GNU General Public License v3.0](LICENSE) 协议开源。
