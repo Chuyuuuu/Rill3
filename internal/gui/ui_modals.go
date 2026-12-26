@@ -4,13 +4,14 @@ package gui
 
 import (
 	"fmt"
-	"image"
-	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"gioui.org/f32"
+	"gioui.org/io/key"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -23,14 +24,25 @@ import (
 )
 
 func (g *guiApp) openImportModal() {
+	g.cancelImportFetch()
+	g.impMode = 0
 	g.impNameEd.SetText("")
 	g.impPayloadEd.SetText("")
+	g.impSubURLEd.SetText("")
+	g.impSubSaltEd.SetText("")
+	g.resetEditorAnims(&g.impNameEd, &g.impPayloadEd, &g.impSubURLEd, &g.impSubSaltEd)
 	g.modal = modalImport
 }
 
 func (g *guiApp) openEditModal(name string, cfg *rill.ClientConfig) {
 	g.editOldName = name
 	g.editShowAdv = false
+	g.resetEditorAnims(
+		&g.edName, &g.edServer, &g.edAlternate, &g.edReality,
+		&g.edClientKey, &g.edServerPub, &g.edListen, &g.edSNI,
+		&g.edCover, &g.edTcpRail, &g.edStealth, &g.edLanes,
+		&g.edInitial, &g.edMax, &g.edTarget, &g.edPSK, &g.edIdentity,
+	)
 	g.edName.SetText(name)
 	if cfg != nil {
 		g.edServer.SetText(cfg.Server)
@@ -88,28 +100,61 @@ func (g *guiApp) openExportModal(name string) {
 }
 
 func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
-	if g.modalCancelBtn.Clicked(gtx) {
+	closing := g.modal == modalNone
+	if !closing && g.modal == modalImport && g.consumeImportClose() {
 		g.modal = modalNone
+		gtx.Execute(key.FocusCmd{Tag: nil})
+		closing = true
+	}
+	if !closing && (g.modalCancelBtn.Clicked(gtx) || g.scrimClick.Clicked(gtx)) {
+		if g.modal == modalImport {
+			g.cancelImportFetch()
+		}
+		g.modal = modalNone
+		gtx.Execute(key.FocusCmd{Tag: nil})
+		closing = true
+	}
+
+	kind := g.modal
+	if kind == modalNone {
+		kind = g.modalShown
+	}
+	if kind == modalNone {
 		return
 	}
 
-	mT := g.modalAnim.Value(gtx, 1, 180*time.Millisecond)
-	slideY := int(math.Round(float64((1 - mT) * float32(gtx.Dp(16)))))
+	target := float32(1)
+	dur := 220 * time.Millisecond
+	ease := easeMD3Emphasized
+	if closing {
+		target = 0
+		dur = 180 * time.Millisecond
+		ease = easeMD3EmphasizedAccelerate
+	}
+	mT := g.modalAnim.ValueWith(gtx, target, dur, ease)
+	if closing && mT <= 0.01 {
+		g.modalShown = modalNone
+		return
+	}
 
-	// Backdrop scrim fades smoothly in and blocks pointer events behind modal
+	scale := lerpF32(0.92, 1.0, mT)
+	slideY := lerpF32(float32(gtx.Dp(16)), 0, mT)
+
+	// Backdrop scrim fades smoothly in on open and smoothly out on dismiss.
 	layout.Stack{Alignment: layout.Center}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			return g.scrimClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			drawScrim := func(gtx layout.Context) layout.Dimensions {
 				paint.FillShape(gtx.Ops, scaleAlpha(g.pal.Scrim, mT), clip.Rect{Max: gtx.Constraints.Max}.Op())
 				return layout.Dimensions{Size: gtx.Constraints.Max}
-			})
+			}
+			if closing {
+				return drawScrim(gtx)
+			}
+			return g.scrimClick.Layout(gtx, drawScrim)
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			if slideY > 0 {
-				defer op.Offset(image.Pt(0, slideY)).Push(gtx.Ops).Pop()
-			}
 			maxW := gtx.Dp(520)
-			if g.modal == modalConfirmDelete || g.modal == modalConfirmQuit {
+			if kind == modalConfirmDelete || kind == modalConfirmQuit {
 				maxW = gtx.Dp(380)
 			}
 			if gtx.Constraints.Max.X-gtx.Dp(48) < maxW {
@@ -120,9 +165,30 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 			gtx.Constraints.Max.X = maxW
 			gtx.Constraints.Max.Y = maxH
 
-			return roundedCard(gtx, unit.Dp(28), g.pal.Surface, func(gtx layout.Context) layout.Dimensions {
+			var cardTag any
+			bodyGtx := gtx
+			if closing {
+				bodyGtx = gtx.Disabled()
+			} else {
+				cardTag = &g.modalCardTag
+				for {
+					ev, ok := gtx.Event(pointer.Filter{
+						Target: &g.modalCardTag,
+						Kinds:  pointer.Press,
+					})
+					if !ok {
+						break
+					}
+					if pe, ok := ev.(pointer.Event); ok && pe.Kind == pointer.Press {
+						gtx.Execute(key.FocusCmd{Tag: nil})
+					}
+				}
+			}
+
+			macro := op.Record(gtx.Ops)
+			dims := roundedCardSurface(bodyGtx, unit.Dp(28), g.pal.Surface, cardTag, false, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(24), Bottom: unit.Dp(20), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					switch g.modal {
+					switch kind {
 					case modalImport:
 						return g.layoutImportModalBody(gtx)
 					case modalEdit:
@@ -153,56 +219,179 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 					}
 				})
 			})
+			call := macro.Stop()
+
+			// If a button inside the modal just closed it this frame, immediately
+			// blur any focused input and kick off the exit animation on next frame.
+			if !closing && g.modal == modalNone {
+				gtx.Execute(key.FocusCmd{Tag: nil})
+				gtx.Execute(op.InvalidateCmd{})
+			}
+
+			if mT < 0.999 {
+				center := f32.Pt(float32(dims.Size.X)*0.5, float32(dims.Size.Y)*0.5)
+				tr := op.Affine(f32.AffineId().Scale(center, f32.Pt(scale, scale)).Offset(f32.Pt(0, slideY))).Push(gtx.Ops)
+				opac := paint.PushOpacity(gtx.Ops, mT)
+				call.Add(gtx.Ops)
+				opac.Pop()
+				tr.Pop()
+			} else {
+				call.Add(gtx.Ops)
+			}
+			return dims
 		}),
 	)
-
-	if g.scrimClick.Clicked(gtx) {
-		g.modal = modalNone
-	}
 }
 
 func (g *guiApp) fieldBlock(gtx layout.Context, label string, ed *widget.Editor, hint string, mono bool, minH unit.Dp) layout.Dimensions {
+	st := g.editorState(ed)
+	focusT := st.stepFocus(gtx, gtx.Focused(ed))
+	lblCol := lerpColor(g.pal.OnSurfaceVariant, g.pal.Primary, focusT)
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return labelSingleLine(gtx, g.th, label, unit.Sp(12.5), g.pal.OnSurfaceVariant, fontMedium)
+			return labelSingleLine(gtx, g.th, label, unit.Sp(12.5), lblCol, fontMedium)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(5)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return md3EditorField(gtx, g.th, g.pal, ed, hint, mono, minH)
+			return md3EditorFieldAnimated(gtx, g.th, g.pal, ed, st, focusT, hint, mono, minH)
 		}),
 	)
 }
 
 func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
-	if g.modalPrimaryBtn.Clicked(gtx) {
-		name := strings.TrimSpace(g.impNameEd.Text())
-		payload := strings.TrimSpace(g.impPayloadEd.Text())
-		if payload == "" {
-			g.showSnack("导入内容不能为空")
-		} else {
-			added, err := g.mgr.importPayload(payload, name)
-			if err != nil {
-				g.showSnack(err.Error())
-			} else {
-				g.modal = modalNone
-				g.mgr.notifyChange()
-				g.showSnack("已导入 " + strings.Join(added, "、"))
+	busy := g.isImportBusy()
+	if !busy {
+		if g.impModeRawBtn.Clicked(gtx) {
+			g.impMode = 0
+		}
+		if g.impModeSubBtn.Clicked(gtx) {
+			g.impMode = 1
+		}
+	}
+
+	submit := g.modalPrimaryBtn.Clicked(gtx)
+	if g.impMode == 1 {
+		for {
+			ev, ok := g.impSubURLEd.Update(gtx)
+			if !ok {
+				break
+			}
+			if _, isSub := ev.(widget.SubmitEvent); isSub {
+				submit = true
+			}
+		}
+		for {
+			ev, ok := g.impSubSaltEd.Update(gtx)
+			if !ok {
+				break
+			}
+			if _, isSub := ev.(widget.SubmitEvent); isSub {
+				submit = true
 			}
 		}
 	}
 
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+	if submit && !busy {
+		name := strings.TrimSpace(g.impNameEd.Text())
+		if g.impMode == 1 {
+			subURL := strings.TrimSpace(g.impSubURLEd.Text())
+			subSalt := strings.TrimSpace(g.impSubSaltEd.Text())
+			if subURL == "" {
+				g.showSnack("订阅链接不能为空")
+			} else if !isHTTPSubscriptionURL(subURL) {
+				g.showSnack("请输入有效的 http:// 或 https:// 订阅链接")
+			} else {
+				g.startSubscriptionImport(subURL, name, subSalt)
+			}
+		} else {
+			payload := strings.TrimSpace(g.impPayloadEd.Text())
+			if payload == "" {
+				g.showSnack("导入内容不能为空")
+			} else if isHTTPSubscriptionURL(payload) {
+				g.startSubscriptionImport(payload, name, "")
+			} else {
+				added, err := g.mgr.importPayload(payload, name)
+				if err != nil {
+					g.showSnack(err.Error())
+				} else {
+					g.modal = modalNone
+					g.mgr.notifyChange()
+					g.showSnack(formatImportedSnack(added))
+				}
+			}
+		}
+	}
+
+	primaryLabel := "导入"
+	primaryBg, primaryFg := g.pal.Primary, g.pal.OnPrimary
+	if busy {
+		primaryLabel = "拉取中..."
+		primaryBg, primaryFg = g.pal.SurfaceHigh, g.pal.OnSurfaceVariant
+	}
+
+	children := []layout.FlexChild{
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return labelSingleLine(gtx, g.th, "导入节点", unit.Sp(20), g.pal.OnSurface, fontRegular)
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return labelSingleLine(gtx, g.th, "导入节点", unit.Sp(20), g.pal.OnSurface, fontRegular)
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return roundedCard(gtx, unit.Dp(20), g.pal.DrawerBg, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(3), Right: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							rawBg, rawFg := g.pal.DrawerBg, g.pal.OnSurfaceVariant
+							subBg, subFg := g.pal.DrawerBg, g.pal.OnSurfaceVariant
+							if g.impMode == 0 {
+								rawBg, rawFg = g.pal.PrimaryContainer, g.pal.OnPrimaryContainer
+							} else {
+								subBg, subFg = g.pal.PrimaryContainer, g.pal.OnPrimaryContainer
+							}
+							return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return pillButton(gtx, g.th, g.pal, &g.impModeRawBtn, "链接 / JSON", rawBg, rawFg, unit.Dp(12), unit.Dp(30))
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return pillButton(gtx, g.th, g.pal, &g.impModeSubBtn, "订阅链接", subBg, subFg, unit.Dp(12), unit.Dp(30))
+								}),
+							)
+						})
+					})
+				}),
+			)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return g.fieldBlock(gtx, "节点名称（可选）", &g.impNameEd, "留空自动命名", false, unit.Dp(40))
-		}),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return g.fieldBlock(gtx, "粘贴 rill:// 链接或 JSON 配置", &g.impPayloadEd, "rill://... 或 JSON", true, unit.Dp(120))
-		}),
+	}
+
+	if g.impMode == 1 {
+		children = append(children,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "订阅链接", &g.impSubURLEd, "https://IP:端口/混淆路径", true, unit.Dp(40))
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "专属 Salt / 解密密钥（可选）", &g.impSubSaltEd, "加密订阅必填，明文订阅留空", true, unit.Dp(40))
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return labelText(gtx, g.th, "支持 RILLSUB1 加密订阅及明文/Base64 rill:// 与 JSON；直连 IP 自签 HTTPS 仅信任加密订阅", unit.Sp(12), g.pal.OnSurfaceVariant, fontRegular)
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "节点名称（可选）", &g.impNameEd, "仅单节点生效，留空自动命名", false, unit.Dp(40))
+			}),
+		)
+	} else {
+		children = append(children,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "节点名称（可选）", &g.impNameEd, "留空自动命名", false, unit.Dp(40))
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "粘贴 rill:// 链接、JSON 或订阅链接", &g.impPayloadEd, "rill://... / JSON / https://...", true, unit.Dp(120))
+			}),
+		)
+	}
+
+	children = append(children,
 		layout.Rigid(layout.Spacer{Height: unit.Dp(20)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
@@ -211,11 +400,13 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 				}),
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return pillButton(gtx, g.th, g.pal, &g.modalPrimaryBtn, "导入", g.pal.Primary, g.pal.OnPrimary, unit.Dp(22), unit.Dp(38))
+					return pillButton(gtx, g.th, g.pal, &g.modalPrimaryBtn, primaryLabel, primaryBg, primaryFg, unit.Dp(22), unit.Dp(38))
 				}),
 			)
 		}),
 	)
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 }
 
 func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
