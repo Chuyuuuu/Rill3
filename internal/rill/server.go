@@ -512,6 +512,7 @@ func (s *Server) serveStream(sess *Session, st *Stream, target string) {
 		return
 	}
 	defer app.Close()
+	defer st.Close()
 	sess.queueControl(txItem{kind: FrameStreamAccept, streamID: st.id, status: 0})
 	_ = st.BridgeConn(app)
 }

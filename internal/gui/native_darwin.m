@@ -45,6 +45,17 @@ static NSImage *makeMacTrayIcon(BOOL connected) {
     return img;
 }
 
+static NSImage *cachedMacTrayIcon(BOOL connected) {
+    static NSImage *iconOff = nil;
+    static NSImage *iconOn = nil;
+    if (connected) {
+        if (!iconOn) iconOn = makeMacTrayIcon(YES);
+        return iconOn;
+    }
+    if (!iconOff) iconOff = makeMacTrayIcon(NO);
+    return iconOff;
+}
+
 @implementation RillMacBridge
 - (void)onShow:(id)sender { goMacTrayAction(1); }
 - (void)onToggleConnect:(id)sender { goMacTrayAction(2); }
@@ -92,7 +103,7 @@ void macSetupTray(void) {
                                                    object:nil];
 
         NSStatusItem *item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-        item.button.image = makeMacTrayIcon(NO);
+        item.button.image = cachedMacTrayIcon(NO);
         item.button.toolTip = @"Rill";
 
         NSMenu *menu = [[NSMenu alloc] init];
@@ -135,22 +146,38 @@ void macSetupTray(void) {
 }
 
 void macUpdateTray(int connected, int sysProxyOn, const char *nodeC, const char *addrC) {
-    NSString *node = nodeC ? [NSString stringWithUTF8String:nodeC] : @"";
-    NSString *addr = addrC ? [NSString stringWithUTF8String:addrC] : @"127.0.0.1:18780";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gBridge || !gBridge.statusItem) return;
-        gBridge.statusItem.button.image = makeMacTrayIcon(connected != 0);
-        if (connected) {
-            gBridge.statusTitleItem.title = node.length > 0 ? [NSString stringWithFormat:@"已连接：%@", node] : @"已连接";
-            gBridge.connectItem.title = @"断开连接";
-        } else {
-            gBridge.statusTitleItem.title = @"未连接";
-            gBridge.connectItem.title = @"连接";
-        }
-        gBridge.sysProxyItem.state = sysProxyOn ? NSControlStateValueOn : NSControlStateValueOff;
-        gBridge.sysProxyItem.enabled = (connected || sysProxyOn) ? YES : NO;
-        gBridge.proxyCopyItem.title = [NSString stringWithFormat:@"复制代理地址 (%@)", addr];
-    });
+    @autoreleasepool {
+        NSString *node = nodeC ? [NSString stringWithUTF8String:nodeC] : @"";
+        NSString *addr = addrC ? [NSString stringWithUTF8String:addrC] : @"127.0.0.1:18780";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!gBridge || !gBridge.statusItem) return;
+            static int lastConn = -1;
+            static int lastSP = -1;
+            static NSString *lastNode = nil;
+            static NSString *lastAddr = nil;
+            if (lastConn == connected && lastSP == sysProxyOn &&
+                ((lastNode == nil && node == nil) || [lastNode isEqualToString:node]) &&
+                ((lastAddr == nil && addr == nil) || [lastAddr isEqualToString:addr])) {
+                return;
+            }
+            lastConn = connected;
+            lastSP = sysProxyOn;
+            lastNode = [node copy];
+            lastAddr = [addr copy];
+
+            gBridge.statusItem.button.image = cachedMacTrayIcon(connected != 0);
+            if (connected) {
+                gBridge.statusTitleItem.title = node.length > 0 ? [NSString stringWithFormat:@"已连接：%@", node] : @"已连接";
+                gBridge.connectItem.title = @"断开连接";
+            } else {
+                gBridge.statusTitleItem.title = @"未连接";
+                gBridge.connectItem.title = @"连接";
+            }
+            gBridge.sysProxyItem.state = sysProxyOn ? NSControlStateValueOn : NSControlStateValueOff;
+            gBridge.sysProxyItem.enabled = (connected || sysProxyOn) ? YES : NO;
+            gBridge.proxyCopyItem.title = [NSString stringWithFormat:@"复制代理地址 (%@)", addr];
+        });
+    }
 }
 
 void macRemoveTray(void) {
@@ -181,37 +208,41 @@ void macHideWindow(void) {
 
 void macCopyString(const char *s) {
     if (!s) return;
-    NSString *str = [NSString stringWithUTF8String:s];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents];
-        [pb setString:str forType:NSPasteboardTypeString];
-    });
+    @autoreleasepool {
+        NSString *str = [NSString stringWithUTF8String:s];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:str forType:NSPasteboardTypeString];
+        });
+    }
 }
 
 char *macPickJSONFile(const char *initDirC) {
-    NSString *initDir = initDirC ? [NSString stringWithUTF8String:initDirC] : nil;
-    __block NSString *picked = nil;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        NSOpenPanel *panel = [NSOpenPanel openPanel];
-        panel.title = @"选择 Rill JSON 配置文件";
-        panel.prompt = @"选择并应用";
-        panel.canChooseFiles = YES;
-        panel.canChooseDirectories = NO;
-        panel.allowsMultipleSelection = NO;
-        panel.showsHiddenFiles = YES;
-        panel.allowedContentTypes = @[UTTypeJSON];
-        if (initDir.length > 0) {
-            BOOL isDir = NO;
-            if ([[NSFileManager defaultManager] fileExistsAtPath:initDir isDirectory:&isDir] && isDir) {
-                panel.directoryURL = [NSURL fileURLWithPath:initDir isDirectory:YES];
+    @autoreleasepool {
+        NSString *initDir = initDirC ? [NSString stringWithUTF8String:initDirC] : nil;
+        __block NSString *picked = nil;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.title = @"选择 Rill JSON 配置文件";
+            panel.prompt = @"选择并应用";
+            panel.canChooseFiles = YES;
+            panel.canChooseDirectories = NO;
+            panel.allowsMultipleSelection = NO;
+            panel.showsHiddenFiles = YES;
+            panel.allowedContentTypes = @[UTTypeJSON];
+            if (initDir.length > 0) {
+                BOOL isDir = NO;
+                if ([[NSFileManager defaultManager] fileExistsAtPath:initDir isDirectory:&isDir] && isDir) {
+                    panel.directoryURL = [NSURL fileURLWithPath:initDir isDirectory:YES];
+                }
             }
-        }
-        [NSApp activateIgnoringOtherApps:YES];
-        if ([panel runModal] == NSModalResponseOK && panel.URL) {
-            picked = panel.URL.path;
-        }
-    });
-    if (!picked) return NULL;
-    return strdup([picked UTF8String]);
+            [NSApp activateIgnoringOtherApps:YES];
+            if ([panel runModal] == NSModalResponseOK && panel.URL) {
+                picked = panel.URL.path;
+            }
+        });
+        if (!picked) return NULL;
+        return strdup([picked UTF8String]);
+    }
 }

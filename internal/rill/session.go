@@ -582,10 +582,6 @@ type Session struct {
 func NewSession(parent context.Context, server bool, crypto *SessionCrypto, opts SessionOptions) *Session {
 	opts.normalize()
 	ctx, cancel := context.WithCancel(parent)
-	minFec := opts.FecMinRatio
-	if opts.DisableFec {
-		minFec = 0
-	}
 	now := time.Now()
 	s := &Session{
 		ctx:            ctx,
@@ -608,10 +604,8 @@ func NewSession(parent context.Context, server bool, crypto *SessionCrypto, opts
 		fastStripeEnc:   NewStripeEncoder(StripeFastMaxK, true),
 		stripeDec:       NewStripeDecoder(false),
 		fastStripeDec:   NewStripeDecoder(true),
-		fecEnc:          NewFecEncoderWithConfig(minFec, 24, 4096),
-		fastFecEnc:      NewFecEncoderWithConfig(minFec, 12, 512),
-		fecDec:          NewFecDecoderWithRing(4096),
-		fastFecDec:      NewFecDecoderWithRing(512),
+		// Legacy sliding-window FEC encoders/decoders are allocated lazily on first
+		// legacy frame so normal Rill/3 sessions don't waste ~14 MiB each while idle.
 	}
 	nowNano := now.UnixNano()
 	s.lastActivity.Store(nowNano)
@@ -654,6 +648,31 @@ func (s *Session) Close() {
 	s.stripeDec.Close()
 	s.fastStripeDec.Close()
 	s.stripeRxMu.Unlock()
+	s.fecRxMu.Lock()
+	s.fecDec = nil
+	s.fastFecDec = nil
+	s.fecRxMu.Unlock()
+	s.txQMu.Lock()
+	s.ctrlQ = nil
+	s.retryQ = nil
+	s.dgramQ = nil
+	s.fecRetxQ = nil
+	s.codedRetxQ = nil
+	s.stripeHarqQ = nil
+	s.txQMu.Unlock()
+}
+
+func (s *Session) ensureFecDecLocked(fast bool) (*FecDecoder, *fecRxTracker) {
+	if fast {
+		if s.fastFecDec == nil {
+			s.fastFecDec = NewFecDecoderWithRing(512)
+		}
+		return s.fastFecDec, &s.fastFecAck
+	}
+	if s.fecDec == nil {
+		s.fecDec = NewFecDecoderWithRing(4096)
+	}
+	return s.fecDec, &s.fecAck
 }
 
 func (s *Session) wakeTX() {
@@ -1625,10 +1644,7 @@ func (s *Session) dispatchFrame(l *laneState, f Frame, now time.Time) bool {
 	case FrameFecSource, FrameFastFecSource:
 		fast := f.Type == FrameFastFecSource
 		s.fecRxMu.Lock()
-		dec, tracker := s.fecDec, &s.fecAck
-		if fast {
-			dec, tracker = s.fastFecDec, &s.fastFecAck
-		}
+		dec, tracker := s.ensureFecDecLocked(fast)
 		tracker.mark(f.FecSymID)
 		var recovered [][]byte
 		dec.OnSource(f.FecSymID, f.FecBody, func(symID uint32, body []byte) {
@@ -1655,10 +1671,7 @@ func (s *Session) dispatchFrame(l *laneState, f Frame, now time.Time) bool {
 		fast := f.Type == FrameFastFecRepair
 		s.Stats.FecRepairRx.Add(1)
 		s.fecRxMu.Lock()
-		dec, tracker := s.fecDec, &s.fecAck
-		if fast {
-			dec, tracker = s.fastFecDec, &s.fastFecAck
-		}
+		dec, tracker := s.ensureFecDecLocked(fast)
 		var recovered [][]byte
 		dec.OnRepair(f.FecBase, f.FecWinLen, f.FecSeed, f.FecBody, func(symID uint32, body []byte) {
 			tracker.mark(symID)
@@ -2225,7 +2238,7 @@ func (s *Session) flushFecDeferredRetx(now time.Time) (nextDue time.Time, flushe
 			toRetry = append(toRetry, entry.items...)
 			continue
 		}
-		if !s.opts.DisableFec && entry.attempts == 0 && enc.Contains(entry.symID) {
+		if !s.opts.DisableFec && entry.attempts == 0 && enc != nil && enc.Contains(entry.symID) {
 			codedReqs = append(codedReqs, codedRetxReq{symID: entry.symID, fast: false})
 			if sessLoss >= 0.10 {
 				// Under >=10% loss, emit 2 independent fountain repairs so a single dropped repair
@@ -2411,35 +2424,45 @@ func (s *Session) txLoop() {
 			useFastStripe = effFastLoss >= 0.004 || s.opts.FecMinRatio > 0
 		}
 
-		// Keep legacy FecEncoder ratio synced if any legacy FecAck arrives.
+		// Keep legacy FecEncoder ratio synced if lazily initialized.
 		if !s.opts.DisableFec {
 			r := math.Float64frombits(s.desiredFecBits.Load())
-			s.fecEnc.SetRatio(r)
-			s.fastFecEnc.SetRatio(r)
-		}
-		s.fecAckRxMu.Lock()
-		cumSym, largestSym, mask := s.peerFecCum, s.peerFecLargest, s.peerFecMask
-		fastCum, fastLargest, fastMask := s.peerFastFecCum, s.peerFastFecLargest, s.peerFastFecMask
-		s.fecAckRxMu.Unlock()
-		if cumSym > 0 {
-			s.fecEnc.AckCum(cumSym)
-		}
-		if largestSym > 0 {
-			s.fecEnc.AckSymbol(largestSym)
-			for b := uint32(0); b < 64; b++ {
-				if mask&(uint64(1)<<b) != 0 && largestSym > b+1 {
-					s.fecEnc.AckSymbol(largestSym - 1 - b)
-				}
+			if s.fecEnc != nil {
+				s.fecEnc.SetRatio(r)
+			}
+			if s.fastFecEnc != nil {
+				s.fastFecEnc.SetRatio(r)
 			}
 		}
-		if fastCum > 0 {
-			s.fastFecEnc.AckCum(fastCum)
-		}
-		if fastLargest > 0 {
-			s.fastFecEnc.AckSymbol(fastLargest)
-			for b := uint32(0); b < 64; b++ {
-				if fastMask&(uint64(1)<<b) != 0 && fastLargest > b+1 {
-					s.fastFecEnc.AckSymbol(fastLargest - 1 - b)
+		if s.fecEnc != nil || s.fastFecEnc != nil {
+			s.fecAckRxMu.Lock()
+			cumSym, largestSym, mask := s.peerFecCum, s.peerFecLargest, s.peerFecMask
+			fastCum, fastLargest, fastMask := s.peerFastFecCum, s.peerFastFecLargest, s.peerFastFecMask
+			s.fecAckRxMu.Unlock()
+			if s.fecEnc != nil {
+				if cumSym > 0 {
+					s.fecEnc.AckCum(cumSym)
+				}
+				if largestSym > 0 {
+					s.fecEnc.AckSymbol(largestSym)
+					for b := uint32(0); b < 64; b++ {
+						if mask&(uint64(1)<<b) != 0 && largestSym > b+1 {
+							s.fecEnc.AckSymbol(largestSym - 1 - b)
+						}
+					}
+				}
+			}
+			if s.fastFecEnc != nil {
+				if fastCum > 0 {
+					s.fastFecEnc.AckCum(fastCum)
+				}
+				if fastLargest > 0 {
+					s.fastFecEnc.AckSymbol(fastLargest)
+					for b := uint32(0); b < 64; b++ {
+						if fastMask&(uint64(1)<<b) != 0 && fastLargest > b+1 {
+							s.fastFecEnc.AckSymbol(fastLargest - 1 - b)
+						}
+					}
 				}
 			}
 		}
@@ -3340,6 +3363,9 @@ func (s *Session) sendCodedRetxRepairs(now time.Time) {
 		if req.fast {
 			enc = s.fastFecEnc
 		}
+		if enc == nil {
+			continue
+		}
 		lane := s.pickRepairLane(now, true, 0, s.minUpgradedActiveMTU(MinSafeDatagram))
 		if lane == nil {
 			return
@@ -3830,6 +3856,9 @@ func (s *Session) sendRepairBatch(srcLane *laneState, now time.Time, flags []boo
 		if isFast {
 			enc = s.fastFecEnc
 		}
+		if enc == nil {
+			continue
+		}
 		base, winLen, seed, repair, ok := enc.BuildRepair(maxRepair)
 		if !ok {
 			continue
@@ -3865,6 +3894,9 @@ func (s *Session) sendRepairPacketTrack(lane *laneState, now time.Time, fast boo
 	enc := s.fecEnc
 	if fast {
 		enc = s.fastFecEnc
+	}
+	if enc == nil {
+		return
 	}
 	base, winLen, seed, repair, ok := enc.BuildRepair(maxRepair)
 	if !ok {
@@ -3951,12 +3983,17 @@ func (s *Session) packQueue(q *[]txItem, dst []byte, items []txItem, limit int) 
 				break
 			}
 			// Drop unencodable oversized item.
+			(*q)[0] = txItem{}
 			*q = (*q)[1:]
 			continue
 		}
+		(*q)[0] = txItem{}
 		*q = (*q)[1:]
 		dst = appendItem(dst, it)
 		items = append(items, it)
+	}
+	if len(*q) == 0 {
+		*q = nil
 	}
 	return dst, items
 }
@@ -3971,11 +4008,16 @@ func (s *Session) packDatagrams(dst []byte, limit int) []byte {
 			if len(dst) > 0 {
 				break
 			}
+			s.dgramQ[0] = txItem{}
 			s.dgramQ = s.dgramQ[1:]
 			continue
 		}
+		s.dgramQ[0] = txItem{}
 		s.dgramQ = s.dgramQ[1:]
 		dst = AppendDatagram(dst, it.streamID, it.addr, it.data)
+	}
+	if len(s.dgramQ) == 0 {
+		s.dgramQ = nil
 	}
 	return dst
 }

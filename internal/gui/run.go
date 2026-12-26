@@ -7,9 +7,19 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"runtime/debug"
 )
 
 func Run() {
+	// Keep desktop client RAM lean and promptly return burst sync.Pool buffers to OS
+	// (respecting explicit GOGC / GOMEMLIMIT overrides if set by user).
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(192 << 20)
+	}
+
 	cfgPath := flag.String("c", "", "path to single/multi-node JSON config file")
 	listen := flag.String("listen", "127.0.0.1:18780", "default mixed SOCKS5+HTTP proxy listen address")
 	allowLAN := flag.Bool("lan", false, "allow binding non-loopback proxy listen addresses")

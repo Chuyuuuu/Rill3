@@ -7,13 +7,24 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 
 	"gioui.org/font"
 	"gioui.org/font/gofont"
 	"gioui.org/font/opentype"
+	fontapi "github.com/go-text/typesetting/font"
+	ot "github.com/go-text/typesetting/font/opentype"
 )
+
+type parsedFontFace struct {
+	ft *fontapi.Font
+}
+
+func (p parsedFontFace) Face() *fontapi.Face {
+	return fontapi.NewFace(p.ft)
+}
 
 var (
 	fontColOnce  sync.Once
@@ -32,6 +43,9 @@ func loadAppFontCollection() ([]font.FontFace, bool) {
 		col = append(col, sc...)
 		col = append(col, gofont.Collection()...)
 		fontColData = col
+		// Immediately reclaim transient OpenType table parse buffers back to OS.
+		runtime.GC()
+		debug.FreeOSMemory()
 	})
 	return fontColData, fontColHasSC
 }
@@ -39,41 +53,59 @@ func loadAppFontCollection() ([]font.FontFace, bool) {
 func loadSystemSCFaces() []font.FontFace {
 	var regularFace, mediumFace font.Face
 
+	// Stream TTC/TTF headers directly from disk via *os.File and inspect only the
+	// lightweight name/OS2 tables via fontapi.Describe, then parse glyph outlines
+	// ONLY for the 1-2 selected Simplified Chinese faces. This avoids loading 75+ MiB
+	// PingFang.ttc / 37+ MiB msyh.ttc into heap and parsing all 24 faces (~350 MiB spike!).
 	tryFile := func(path string, preferSubstr string, forceWeight font.Weight) {
 		if path == "" || (regularFace != nil && mediumFace != nil) {
 			return
 		}
-		raw, err := os.ReadFile(path)
+		f, err := os.Open(path)
 		if err != nil {
 			return
 		}
-		faces, err := opentype.ParseCollection(raw)
-		if err != nil || len(faces) == 0 {
-			if f, ferr := opentype.Parse(raw); ferr == nil {
-				faces = []font.FontFace{{Font: font.Font{Weight: forceWeight}, Face: f}}
-			} else {
-				return
-			}
+		defer f.Close()
+
+		lds, err := ot.NewLoaders(f)
+		if err != nil || len(lds) == 0 {
+			return
 		}
 
+		type cand struct {
+			ld *ot.Loader
+			md font.Font
+		}
+		cands := make([]cand, 0, len(lds))
+		var descBuf []byte
+		for _, ld := range lds {
+			var desc fontapi.Description
+			desc, descBuf = fontapi.Describe(ld, descBuf)
+			cands = append(cands, cand{
+				ld: ld,
+				md: opentype.DescriptionToFont(desc),
+			})
+		}
+
+		var regLd, medLd *ot.Loader
 		// First pass: prefer faces matching Simplified Chinese typeface name (e.g. "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC")
 		pickFrom := func(requireMatch bool) {
-			for _, ff := range faces {
-				if ff.Font.Style != font.Regular {
+			for _, c := range cands {
+				if c.md.Style != font.Regular {
 					continue
 				}
-				tf := strings.ToLower(string(ff.Font.Typeface))
+				tf := strings.ToLower(string(c.md.Typeface))
 				if requireMatch && preferSubstr != "" && !strings.Contains(tf, strings.ToLower(preferSubstr)) {
 					continue
 				}
-				w := ff.Font.Weight
+				w := c.md.Weight
 				if forceWeight != 0 {
 					w = forceWeight
 				}
-				if w <= font.Normal && regularFace == nil {
-					regularFace = ff.Face
-				} else if w > font.Normal && w <= font.Bold && mediumFace == nil {
-					mediumFace = ff.Face
+				if w <= font.Normal && regularFace == nil && regLd == nil {
+					regLd = c.ld
+				} else if w > font.Normal && w <= font.Bold && mediumFace == nil && medLd == nil {
+					medLd = c.ld
 				}
 			}
 		}
@@ -81,6 +113,19 @@ func loadSystemSCFaces() []font.FontFace {
 			pickFrom(true)
 		}
 		pickFrom(false)
+
+		if regLd != nil {
+			if ft, err := fontapi.NewFont(regLd); err == nil {
+				regularFace = parsedFontFace{ft: ft}
+			}
+		}
+		if medLd != nil {
+			if medLd == regLd && regularFace != nil {
+				mediumFace = regularFace
+			} else if ft, err := fontapi.NewFont(medLd); err == nil {
+				mediumFace = parsedFontFace{ft: ft}
+			}
+		}
 	}
 
 	switch runtime.GOOS {

@@ -13,8 +13,8 @@ const (
 	StripeFastMaxK        = 48
 	StripeTxRingSize      = 2048 // ring index capacity (pooled -> 0 RAM when idle!)
 	StripeRxRingSize      = 2048
-	StripeMaxBulkInflight = 512 // ~44 MiB max unacked bulk stripes (3.5x BDP @ 500M; strictly < 64 MiB streamMaxInOO -> zero OOO deadlock, never stalls 32 MiB transfers!)
-	StripeMaxFastInflight = 128
+	StripeMaxBulkInflight = 256 // ~22.6 MiB max unacked bulk stripes (2x BDP @ 500M; strictly < 28 MiB streamMaxInOO -> zero OOO deadlock!)
+	StripeMaxFastInflight = 64
 	StripeMaxNacks        = 16
 	StripeMaxRepairs  = 64
 	StripeFlagFast    = 1 << 0

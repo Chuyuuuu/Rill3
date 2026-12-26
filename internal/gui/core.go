@@ -50,12 +50,17 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	msg := strings.TrimRight(string(p), "\r\n")
 	if msg != "" {
 		b.mu.Lock()
-		b.entries = append(b.entries, logEntry{
-			Time: time.Now().Format("15:04:05"),
-			Msg:  msg,
-		})
-		if len(b.entries) > b.max {
-			b.entries = b.entries[len(b.entries)-b.max:]
+		if len(b.entries) < b.max {
+			b.entries = append(b.entries, logEntry{
+				Time: time.Now().Format("15:04:05"),
+				Msg:  msg,
+			})
+		} else if b.max > 0 {
+			copy(b.entries, b.entries[1:])
+			b.entries[b.max-1] = logEntry{
+				Time: time.Now().Format("15:04:05"),
+				Msg:  msg,
+			}
 		}
 		fn := b.onAppend
 		b.mu.Unlock()
@@ -251,13 +256,16 @@ func (m *AppManager) sampleRates(now time.Time) bool {
 	m.downMbps = round2(down)
 	m.upMbps = round2(up)
 
-	m.history = append(m.history, ratePoint{
+	pt := ratePoint{
 		Ts:       now.Unix(),
 		DownMbps: m.downMbps,
 		UpMbps:   m.upMbps,
-	})
-	if len(m.history) > 60 {
-		m.history = m.history[len(m.history)-60:]
+	}
+	if len(m.history) < 60 {
+		m.history = append(m.history, pt)
+	} else {
+		copy(m.history, m.history[1:])
+		m.history[59] = pt
 	}
 	return m.connected
 }

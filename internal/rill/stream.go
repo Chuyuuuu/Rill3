@@ -10,11 +10,11 @@ import (
 )
 
 const (
-	streamInitWindow = 36 << 20 // 36 MiB initial flow control window (covers full 32 MiB HTTP response + headers in 0 RTT window wait!)
-	streamMaxWindow  = 64 << 20 // 64 MiB max auto-tuned window
+	streamInitWindow = 4 << 20  // 4 MiB initial window (keeps 50+ concurrent browser streams lean, auto-tunes rapidly to 28 MiB!)
+	streamMaxWindow  = 28 << 20 // 28 MiB max auto-tuned window (>2x BDP @ 500 Mbps x 180ms)
 	streamChunkSize  = 64 << 10
-	streamMaxOutBuf  = 16 << 20 // 16 MiB per-stream write buffer (>1 BDP @ 500M, keeps multi-stream server RAM lean!)
-	streamMaxInOO    = 64 << 20
+	streamMaxOutBuf  = 4 << 20  // 4 MiB per-stream write buffer
+	streamMaxInOO    = 28 << 20 // 28 MiB out-of-order reassembly cap (strictly > StripeMaxBulkInflight ~22.6 MiB -> zero OOO deadlock!)
 )
 
 var (
@@ -30,7 +30,7 @@ type streamChunk struct {
 
 var (
 	streamChunkPool = sync.Pool{New: func() any { return new(streamChunk) }}
-	bridgeBufPool   = sync.Pool{New: func() any { b := make([]byte, 256<<10); return &b }}
+	bridgeBufPool   = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
 )
 
 func getStreamChunk() *streamChunk {
@@ -182,6 +182,9 @@ func (st *Stream) onReset(err error) {
 	}
 	st.outChunks = nil
 	st.outBytes = 0
+	if err == errSessionClosed {
+		st.freeInChunksLocked()
+	}
 	st.ooSegs = nil
 	st.ooBytes = 0
 	wakeChan(st.readWake)
@@ -189,6 +192,15 @@ func (st *Stream) onReset(err error) {
 	st.mu.Unlock()
 	st.cancel()
 	st.session.removeStream(st.id)
+}
+
+func (st *Stream) freeInChunksLocked() {
+	for i, c := range st.inChunks {
+		streamChunkPool.Put(c)
+		st.inChunks[i] = nil
+	}
+	st.inChunks = nil
+	st.inBytes = 0
 }
 
 func (st *Stream) onWindow(maxOff uint64) {
@@ -336,14 +348,17 @@ func (st *Stream) Read(p []byte) (int, error) {
 			if c.start == c.end {
 				st.inChunks[0] = nil
 				st.inChunks = st.inChunks[1:]
+				if len(st.inChunks) == 0 {
+					st.inChunks = nil
+				}
 				streamChunkPool.Put(c)
 			}
 			sendWin := false
 			var newMax uint64
 			thresh := min(uint64(256<<10), st.recvWindow/4)
 			if st.consumed-st.reported >= thresh {
-				// Auto-tune window up to 16 MiB as stream proves throughput.
-				if st.consumed >= st.recvWindow/2 && st.recvWindow < streamMaxWindow {
+				// Rapidly auto-tune window from 4 MiB up to 28 MiB as active readers drain data.
+				if st.consumed >= 256<<10 && st.recvWindow < streamMaxWindow {
 					st.recvWindow = min(uint64(streamMaxWindow), st.recvWindow*2)
 				}
 				st.reported = st.consumed
@@ -513,6 +528,9 @@ func (st *Stream) popSendInto(dst []byte, maxBytes int) (offset uint64, payload 
 		if c.start == c.end {
 			st.outChunks[0] = nil
 			st.outChunks = st.outChunks[1:]
+			if len(st.outChunks) == 0 {
+				st.outChunks = nil
+			}
 			streamChunkPool.Put(c)
 		}
 	}
@@ -544,9 +562,11 @@ func (st *Stream) CloseWrite() error {
 func (st *Stream) Reset(code byte) {
 	st.mu.Lock()
 	if st.closed {
+		st.freeInChunksLocked()
 		st.mu.Unlock()
 		return
 	}
+	st.freeInChunksLocked()
 	st.mu.Unlock()
 	st.session.queueControl(txItem{kind: FrameStreamReset, streamID: st.id, status: code})
 	st.onReset(errStreamClosed)
@@ -554,7 +574,8 @@ func (st *Stream) Reset(code byte) {
 
 func (st *Stream) Close() error {
 	st.mu.Lock()
-	bothDone := st.remoteFIN && st.finQueued && len(st.inChunks) == 0
+	st.freeInChunksLocked()
+	bothDone := st.remoteFIN && st.finQueued
 	st.mu.Unlock()
 	if bothDone {
 		st.onReset(nil)

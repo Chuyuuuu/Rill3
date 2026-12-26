@@ -182,6 +182,7 @@ type winTrayState struct {
 	mainHWND         uintptr
 	trayHWND         uintptr
 	trayIcon         uintptr
+	lastTip          string
 	wmTaskbarCreated uint32
 	mgr              *AppManager
 	showFn           func()
@@ -589,7 +590,11 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	winTray.mu.Unlock()
 
 	if tbc != 0 && msg == tbc {
-		addOrModifyTrayIcon(hwnd, hIcon, nimAdd, currentTrayTip())
+		tip := currentTrayTip()
+		winTray.mu.Lock()
+		winTray.lastTip = tip
+		winTray.mu.Unlock()
+		addOrModifyTrayIcon(hwnd, hIcon, nimAdd, tip)
 		return 0
 	}
 
@@ -613,7 +618,16 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmAppUpdateTip:
-		addOrModifyTrayIcon(hwnd, hIcon, nimModify, currentTrayTip())
+		tip := currentTrayTip()
+		winTray.mu.Lock()
+		changed := tip != winTray.lastTip
+		if changed {
+			winTray.lastTip = tip
+		}
+		winTray.mu.Unlock()
+		if changed {
+			addOrModifyTrayIcon(hwnd, hIcon, nimModify, tip)
+		}
 		return 0
 
 	case wmQueryEndSess:
