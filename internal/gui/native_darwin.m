@@ -92,6 +92,14 @@ void macAttachView(uintptr_t nsViewPtr) {
     });
 }
 
+void macDetachView(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gBridge) {
+            gBridge.mainWindow = nil;
+        }
+    });
+}
+
 void macSetupTray(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gBridge) gBridge = [[RillMacBridge alloc] init];

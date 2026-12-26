@@ -12,10 +12,12 @@ import (
 	"sync"
 
 	"gioui.org/font"
-	"gioui.org/font/gofont"
 	"gioui.org/font/opentype"
 	fontapi "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
+	"golang.org/x/image/font/gofont/gomedium"
+	"golang.org/x/image/font/gofont/gomono"
+	"golang.org/x/image/font/gofont/goregular"
 )
 
 type parsedFontFace struct {
@@ -27,38 +29,58 @@ func (p parsedFontFace) Face() *fontapi.Face {
 }
 
 var (
-	fontColOnce  sync.Once
-	fontColData  []font.FontFace
-	fontColHasSC bool
+	fontColMu     sync.Mutex
+	fontColLoaded bool
+	fontColData   []font.FontFace
+	fontColHasSC  bool
 )
 
-// loadAppFontCollection combines gofont (for Go Mono / Latin) with the OS's
-// native Simplified Chinese sans-serif fonts (Regular + Medium) so every CJK
-// glyph renders crisply on macOS, Windows, and Linux with zero missing-glyph boxes.
+// loadAppFontCollection combines a lean subset of Go fonts (Regular/Medium/Mono,
+// ~1.1 MiB vs 5.5 MiB for full gofont.Collection) with a single OS Simplified
+// Chinese sans-serif face (~14 MiB vs ~29 MiB for two weights). The cache is
+// released completely when the window closes to tray / menu bar.
 func loadAppFontCollection() ([]font.FontFace, bool) {
-	fontColOnce.Do(func() {
-		sc := loadSystemSCFaces()
-		fontColHasSC = len(sc) > 0
-		col := make([]font.FontFace, 0, len(sc)+16)
-		col = append(col, sc...)
-		col = append(col, gofont.Collection()...)
-		fontColData = col
-		// Immediately reclaim transient OpenType table parse buffers back to OS.
-		runtime.GC()
-		debug.FreeOSMemory()
-	})
+	fontColMu.Lock()
+	defer fontColMu.Unlock()
+	if fontColLoaded {
+		return fontColData, fontColHasSC
+	}
+	sc := loadSystemSCFaces()
+	fontColHasSC = len(sc) > 0
+	col := make([]font.FontFace, 0, len(sc)+3)
+	col = append(col, sc...)
+	for _, ttf := range [][]byte{goregular.TTF, gomedium.TTF, gomono.TTF} {
+		if f, err := opentype.Parse(ttf); err == nil {
+			col = append(col, font.FontFace{Font: f.Font(), Face: f})
+		}
+	}
+	fontColData = col
+	fontColLoaded = true
+	// Immediately reclaim transient OpenType table parse buffers back to OS.
+	runtime.GC()
+	debug.FreeOSMemory()
 	return fontColData, fontColHasSC
 }
 
+// releaseAppFontCollection drops cached OpenType font tables when the desktop
+// window is destroyed to system tray / menu bar so background RAM stays minimal.
+func releaseAppFontCollection() {
+	fontColMu.Lock()
+	fontColData = nil
+	fontColLoaded = false
+	fontColHasSC = false
+	fontColMu.Unlock()
+}
+
 func loadSystemSCFaces() []font.FontFace {
-	var regularFace, mediumFace font.Face
+	var regularFace font.Face
 
 	// Stream TTC/TTF headers directly from disk via *os.File and inspect only the
 	// lightweight name/OS2 tables via fontapi.Describe, then parse glyph outlines
-	// ONLY for the 1-2 selected Simplified Chinese faces. This avoids loading 75+ MiB
-	// PingFang.ttc / 37+ MiB msyh.ttc into heap and parsing all 24 faces (~350 MiB spike!).
+	// ONLY for the single selected Simplified Chinese Regular face (~14 MiB instead
+	// of ~350 MiB parsing all 24 faces of PingFang.ttc).
 	tryFile := func(path string, preferSubstr string, forceWeight font.Weight) {
-		if path == "" || (regularFace != nil && mediumFace != nil) {
+		if path == "" || regularFace != nil {
 			return
 		}
 		f, err := os.Open(path)
@@ -87,10 +109,14 @@ func loadSystemSCFaces() []font.FontFace {
 			})
 		}
 
-		var regLd, medLd *ot.Loader
-		// First pass: prefer faces matching Simplified Chinese typeface name (e.g. "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC")
-		pickFrom := func(requireMatch bool) {
+		var regLd *ot.Loader
+		// First pass: prefer Regular weight matching Simplified Chinese typeface name
+		// (e.g. "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC").
+		pickFrom := func(requireMatch bool, allowAnyWeight bool) {
 			for _, c := range cands {
+				if regLd != nil {
+					return
+				}
 				if c.md.Style != font.Regular {
 					continue
 				}
@@ -102,28 +128,21 @@ func loadSystemSCFaces() []font.FontFace {
 				if forceWeight != 0 {
 					w = forceWeight
 				}
-				if w <= font.Normal && regularFace == nil && regLd == nil {
+				if allowAnyWeight || w <= font.Normal {
 					regLd = c.ld
-				} else if w > font.Normal && w <= font.Bold && mediumFace == nil && medLd == nil {
-					medLd = c.ld
 				}
 			}
 		}
 		if preferSubstr != "" {
-			pickFrom(true)
+			pickFrom(true, false)
+			pickFrom(true, true)
 		}
-		pickFrom(false)
+		pickFrom(false, false)
+		pickFrom(false, true)
 
 		if regLd != nil {
 			if ft, err := fontapi.NewFont(regLd); err == nil {
 				regularFace = parsedFontFace{ft: ft}
-			}
-		}
-		if medLd != nil {
-			if medLd == regLd && regularFace != nil {
-				mediumFace = regularFace
-			} else if ft, err := fontapi.NewFont(medLd); err == nil {
-				mediumFace = parsedFontFace{ft: ft}
 			}
 		}
 	}
@@ -138,7 +157,6 @@ func loadSystemSCFaces() []font.FontFace {
 		}
 		tryFile("/System/Library/Fonts/PingFang.ttc", "pingfang sc", 0)
 		tryFile("/System/Library/Fonts/STHeiti Light.ttc", "", font.Normal)
-		tryFile("/System/Library/Fonts/STHeiti Medium.ttc", "", font.Medium)
 		tryFile("/System/Library/Fonts/Hiragino Sans GB.ttc", "", 0)
 
 	case "windows":
@@ -148,7 +166,6 @@ func loadSystemSCFaces() []font.FontFace {
 		}
 		fdir := filepath.Join(winDir, "Fonts")
 		tryFile(filepath.Join(fdir, "msyh.ttc"), "microsoft yahei", font.Normal)
-		tryFile(filepath.Join(fdir, "msyhbd.ttc"), "microsoft yahei", font.Medium)
 		tryFile(filepath.Join(fdir, "msyh.ttf"), "", font.Normal)
 		tryFile(filepath.Join(fdir, "simhei.ttf"), "", font.Normal)
 
@@ -157,12 +174,6 @@ func loadSystemSCFaces() []font.FontFace {
 			if out, err := exec.Command("fc-match", "-f", "%{file}", ":lang=zh-cn:weight=regular").Output(); err == nil {
 				tryFile(strings.TrimSpace(string(out)), "sc", font.Normal)
 			}
-			if out, err := exec.Command("fc-match", "-f", "%{file}", ":lang=zh-cn:weight=medium").Output(); err == nil {
-				tryFile(strings.TrimSpace(string(out)), "sc", font.Medium)
-			}
-			if out, err := exec.Command("fc-match", "-f", "%{file}", ":lang=zh-cn:weight=bold").Output(); err == nil {
-				tryFile(strings.TrimSpace(string(out)), "sc", font.Medium)
-			}
 		}
 		linuxCandidates := []struct {
 			path string
@@ -170,12 +181,8 @@ func loadSystemSCFaces() []font.FontFace {
 			w    font.Weight
 		}{
 			{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "sc", font.Normal},
-			{"/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc", "sc", font.Medium},
-			{"/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "sc", font.Medium},
 			{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "sc", font.Normal},
-			{"/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc", "sc", font.Medium},
 			{"/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf", "", font.Normal},
-			{"/usr/share/fonts/truetype/noto/NotoSansSC-Medium.ttf", "", font.Medium},
 			{"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "", font.Normal},
 			{"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "", font.Normal},
 		}
@@ -184,30 +191,13 @@ func loadSystemSCFaces() []font.FontFace {
 		}
 	}
 
-	var out []font.FontFace
-	if regularFace != nil {
-		out = append(out, font.FontFace{
-			Font: font.Font{Typeface: "RillSC", Weight: font.Normal},
-			Face: regularFace,
-		})
+	if regularFace == nil {
+		return nil
 	}
-	if mediumFace != nil {
-		out = append(out, font.FontFace{
-			Font: font.Font{Typeface: "RillSC", Weight: font.Medium},
-			Face: mediumFace,
-		})
-	} else if regularFace != nil {
-		// Map Medium to Regular Simplified Chinese rather than falling back to a Japanese font.
-		out = append(out, font.FontFace{
-			Font: font.Font{Typeface: "RillSC", Weight: font.Medium},
-			Face: regularFace,
-		})
+	// Share the single SC face for both Normal and Medium weights so we never
+	// hold two 14+ MiB CJK glyph tables in RAM simultaneously.
+	return []font.FontFace{
+		{Font: font.Font{Typeface: "RillSC", Weight: font.Normal}, Face: regularFace},
+		{Font: font.Font{Typeface: "RillSC", Weight: font.Medium}, Face: regularFace},
 	}
-	if regularFace == nil && mediumFace != nil {
-		out = append(out, font.FontFace{
-			Font: font.Font{Typeface: "RillSC", Weight: font.Normal},
-			Face: mediumFace,
-		})
-	}
-	return out
 }

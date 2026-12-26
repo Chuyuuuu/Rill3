@@ -16,6 +16,8 @@ func showNativeWindow() {}
 
 func hideNativeWindow() {}
 
+func trimNativeProcessMemory() {}
+
 func startNativeTray(_ *AppManager, _ func(), _ func()) {}
 
 func notifyNativeTrayState(_ *AppManager) {}

@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	sentRingSize          = 4096
+	sentRingSize          = 1024
 	packetLossThreshold   = 3 // QUIC RFC 9002: 3 packets on same lane => instant <1ms loss detection
 	maxAckDelay           = 12 * time.Millisecond // Coalesced ACK cadence (~0.8 Mbps uplink even at 450 Mbps download!)
 	fecTailIdleDelay      = 2 * time.Millisecond
@@ -568,11 +568,11 @@ type Session struct {
 	peerFecLargest     uint32
 	peerFecCum         uint32
 	peerFecMask        uint64
-	peerFecRing        [peerFecAckRingSize]uint32
+	peerFecRing        []uint32
 	peerFastFecLargest uint32
 	peerFastFecCum     uint32
 	peerFastFecMask    uint64
-	peerFastFecRing    [peerFecAckRingSize]uint32
+	peerFastFecRing    []uint32
 
 	// Diagnostics & liveness.
 	lastActivity atomic.Int64
@@ -1698,6 +1698,9 @@ func (s *Session) dispatchFrame(l *laneState, f Frame, now time.Time) bool {
 		s.fecAckRxMu.Lock()
 		if fast {
 			if f.FecLargest > 0 {
+				if s.peerFastFecRing == nil {
+					s.peerFastFecRing = make([]uint32, peerFecAckRingSize)
+				}
 				s.peerFastFecRing[f.FecLargest%peerFecAckRingSize] = f.FecLargest
 				for b := uint32(0); b < 64; b++ {
 					if f.FecBitmap&(uint64(1)<<b) != 0 && f.FecLargest > b+1 {
@@ -1715,6 +1718,9 @@ func (s *Session) dispatchFrame(l *laneState, f Frame, now time.Time) bool {
 			}
 		} else {
 			if f.FecLargest > 0 {
+				if s.peerFecRing == nil {
+					s.peerFecRing = make([]uint32, peerFecAckRingSize)
+				}
 				s.peerFecRing[f.FecLargest%peerFecAckRingSize] = f.FecLargest
 				for b := uint32(0); b < 64; b++ {
 					if f.FecBitmap&(uint64(1)<<b) != 0 && f.FecLargest > b+1 {
@@ -1987,10 +1993,10 @@ func (s *Session) isFecSymAckedTrack(symID uint32, fast bool) bool {
 	var cum, largest uint32
 	var mask uint64
 	if fast {
-		inRing = s.peerFastFecRing[symID%peerFecAckRingSize] == symID
+		inRing = len(s.peerFastFecRing) == peerFecAckRingSize && s.peerFastFecRing[symID%peerFecAckRingSize] == symID
 		cum, largest, mask = s.peerFastFecCum, s.peerFastFecLargest, s.peerFastFecMask
 	} else {
-		inRing = s.peerFecRing[symID%peerFecAckRingSize] == symID
+		inRing = len(s.peerFecRing) == peerFecAckRingSize && s.peerFecRing[symID%peerFecAckRingSize] == symID
 		cum, largest, mask = s.peerFecCum, s.peerFecLargest, s.peerFecMask
 	}
 	s.fecAckRxMu.Unlock()

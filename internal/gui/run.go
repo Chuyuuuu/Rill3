@@ -11,13 +11,13 @@ import (
 )
 
 func Run() {
-	// Keep desktop client RAM lean and promptly return burst sync.Pool buffers to OS
-	// (respecting explicit GOGC / GOMEMLIMIT overrides if set by user).
+	// Keep desktop client RAM under 50 MiB resident and promptly return burst
+	// sync.Pool buffers to OS (respecting explicit GOGC / GOMEMLIMIT overrides).
 	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(50)
+		debug.SetGCPercent(35)
 	}
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(192 << 20)
+		debug.SetMemoryLimit(48 << 20)
 	}
 
 	cfgPath := flag.String("c", "", "path to single/multi-node JSON config file")

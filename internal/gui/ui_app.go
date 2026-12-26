@@ -15,6 +15,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -236,11 +238,6 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 		ed.SingleLine = true
 	}
 
-	if img, err := png.Decode(bytes.NewReader(embeddedRillIconPNG)); err == nil {
-		g.logoOp = paint.NewImageOp(img)
-		g.logoOp.Filter = paint.FilterLinear
-	}
-
 	mgr.SetOnChange(func() {
 		g.invalidate()
 		go notifyNativeTrayState(mgr)
@@ -296,9 +293,13 @@ func (g *guiApp) ensureWindow() {
 	g.winMu.Unlock()
 
 	go func() {
-		if g.th == nil {
-			g.th = newMD3MaterialTheme(g.pal)
+		if img, err := png.Decode(bytes.NewReader(embeddedRillIconPNG)); err == nil {
+			opImg := paint.NewImageOp(img)
+			opImg.Filter = paint.FilterLinear
+			g.logoOp = opImg
 		}
+		g.th = newMD3MaterialTheme(g.pal)
+
 		w := new(app.Window)
 		w.Option(
 			app.Title("Rill"),
@@ -309,11 +310,38 @@ func (g *guiApp) ensureWindow() {
 		g.win = w
 		g.winMu.Unlock()
 
-		if err := g.loop(w); err != nil {
+		err := g.loop(w)
+
+		// Release GPU window, shaper, glyph caches, and OpenType font tables when
+		// closing to menu bar / system tray so background resident RAM stays <25 MiB.
+		g.winMu.Lock()
+		g.win = nil
+		g.th = nil
+		g.logoOp = paint.ImageOp{}
+		g.modal = modalNone
+		g.lastModal = modalNone
+		g.winRun = false
+		if hasNativeTray() && !g.isQuitting() {
+			releaseAppFontCollection()
+		}
+		g.winMu.Unlock()
+
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "GUI error: %v\n", err)
 		}
-		g.cleanup()
-		os.Exit(0)
+		if !hasNativeTray() || g.isQuitting() {
+			g.cleanup()
+			os.Exit(0)
+		}
+		go func() {
+			runtime.GC()
+			debug.FreeOSMemory()
+			trimNativeProcessMemory()
+			time.Sleep(150 * time.Millisecond)
+			runtime.GC()
+			debug.FreeOSMemory()
+			trimNativeProcessMemory()
+		}()
 	}()
 }
 
@@ -427,10 +455,9 @@ func (g *guiApp) loop(w *app.Window) error {
 		case app.DestroyEvent:
 			return e.Err
 		case *app.ClosingEvent:
-			if hasNativeTray() && !g.isQuitting() {
-				e.Abort()
-				hideNativeWindow()
-			}
+			// Allow OS window destruction on close so Metal/D3D11 swapchain, shaders,
+			// and CJK font tables are fully released while staying resident in tray.
+			_ = e
 		case app.ViewEvent:
 			handleNativeViewEvent(e)
 		case app.FrameEvent:

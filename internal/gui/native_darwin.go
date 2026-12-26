@@ -10,6 +10,7 @@ package gui
 #include <stdlib.h>
 
 void macAttachView(uintptr_t nsViewPtr);
+void macDetachView(void);
 void macSetupTray(void);
 void macUpdateTray(int connected, int sysProxyOn, const char *nodeC, const char *addrC);
 void macRemoveTray(void);
@@ -41,10 +42,16 @@ func ensureSingleInstance() bool { return false }
 func hasNativeTray() bool { return true }
 
 func handleNativeViewEvent(ev app.ViewEvent) {
-	if ae, ok := ev.(app.AppKitViewEvent); ok && ae.Valid() {
-		C.macAttachView(C.uintptr_t(ae.View))
+	if ae, ok := ev.(app.AppKitViewEvent); ok {
+		if ae.Valid() {
+			C.macAttachView(C.uintptr_t(ae.View))
+		} else {
+			C.macDetachView()
+		}
 	}
 }
+
+func trimNativeProcessMemory() {}
 
 func showNativeWindow() {
 	C.macShowWindow()

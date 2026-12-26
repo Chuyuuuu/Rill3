@@ -143,8 +143,10 @@ var (
 	procGlobalAlloc      = kernel32DLL.NewProc("GlobalAlloc")
 	procGlobalLock       = kernel32DLL.NewProc("GlobalLock")
 	procGlobalUnlock     = kernel32DLL.NewProc("GlobalUnlock")
-	procGlobalFree       = kernel32DLL.NewProc("GlobalFree")
-	procRtlMoveMemory    = kernel32DLL.NewProc("RtlMoveMemory")
+	procGlobalFree              = kernel32DLL.NewProc("GlobalFree")
+	procRtlMoveMemory           = kernel32DLL.NewProc("RtlMoveMemory")
+	procGetCurrentProcess       = kernel32DLL.NewProc("GetCurrentProcess")
+	procSetProcessWorkingSetSz  = kernel32DLL.NewProc("SetProcessWorkingSetSize")
 
 	procRegisterClassExW       = user32DLL.NewProc("RegisterClassExW")
 	procCreateWindowExW        = user32DLL.NewProc("CreateWindowExW")
@@ -275,6 +277,14 @@ func showNativeWindow() {
 		_, _, _ = procShowWindowAsync.Call(hwnd, swRestore)
 	}
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
+}
+
+func trimNativeProcessMemory() {
+	h, _, _ := procGetCurrentProcess.Call()
+	if h != 0 {
+		neg1 := ^uintptr(0)
+		_, _, _ = procSetProcessWorkingSetSz.Call(h, neg1, neg1)
+	}
 }
 
 func startNativeTray(mgr *AppManager, onShow func(), onQuit func()) {

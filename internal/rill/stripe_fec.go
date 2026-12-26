@@ -11,8 +11,8 @@ import (
 const (
 	StripeMaxK            = 64 // 64-pkt L2-cache-resident (93 KiB) disjoint stripes + 4-way AVX2 = 3.7x less 1-vCPU FEC work!
 	StripeFastMaxK        = 48
-	StripeTxRingSize      = 2048 // ring index capacity (pooled -> 0 RAM when idle!)
-	StripeRxRingSize      = 2048
+	StripeTxRingSize      = 512 // ring index capacity (2x StripeMaxBulkInflight, pooled blocks -> 0 RAM when idle!)
+	StripeRxRingSize      = 512
 	StripeMaxBulkInflight = 256 // ~22.6 MiB max unacked bulk stripes (2x BDP @ 500M; strictly < 28 MiB streamMaxInOO -> zero OOO deadlock!)
 	StripeMaxFastInflight = 64
 	StripeMaxNacks        = 16
@@ -547,6 +547,19 @@ func (st *rxStripe) releaseBuffers() {
 	st.repairs = st.repairs[:0]
 }
 
+// stripeSolveBuf holds temporary Gauss-Jordan elimination scratch memory borrowed
+// from sync.Pool ONLY when packet loss triggers RLNC decoding (0 RAM when idle!).
+type stripeSolveBuf struct {
+	pivUsed   [StripeMaxK]bool
+	pivCoeffs [StripeMaxK][StripeMaxK]byte
+	pivLen    [StripeMaxK]int
+	pivData   [StripeMaxK][fecSlotSize]byte
+	rowCoeffs [StripeMaxK]byte
+	rowData   [fecSlotSize]byte
+}
+
+var stripeSolveBufPool = sync.Pool{New: func() any { return new(stripeSolveBuf) }}
+
 // StripeDecoder performs zero-cost systematic source pass-through when packets arrive intact,
 // and compact O(m^2) Gauss-Jordan solving ONLY over the m missing indices when losses occur.
 type StripeDecoder struct {
@@ -557,14 +570,6 @@ type StripeDecoder struct {
 	lastCumAckAt  time.Time
 	lastCumAckVal uint32
 	ring          [StripeRxRingSize]rxStripe
-
-	// Reusable scratch workspace for compact m x m Gauss-Jordan elimination (zero heap alloc!).
-	pivUsed   [StripeMaxK]bool
-	pivCoeffs [StripeMaxK][StripeMaxK]byte
-	pivLen    [StripeMaxK]int
-	pivData   [StripeMaxK][fecSlotSize]byte
-	rowCoeffs [StripeMaxK]byte
-	rowData   [fecSlotSize]byte
 }
 
 func NewStripeDecoder(fast bool) *StripeDecoder {
@@ -752,15 +757,17 @@ func (d *StripeDecoder) trySolve(st *rxStripe, m int, onRecovered func(body []by
 	if mi != m || m <= 0 {
 		return
 	}
+	sb := stripeSolveBufPool.Get().(*stripeSolveBuf)
+	defer stripeSolveBufPool.Put(sb)
 	for i := range m {
-		d.pivUsed[i] = false
+		sb.pivUsed[i] = false
 	}
 	rank := 0
 	blk := st.block
 
 	for _, rep := range st.repairs {
 		rowLen := int(rep.len)
-		copy(d.rowData[:rowLen], rep.data[:rowLen])
+		copy(sb.rowData[:rowLen], rep.data[:rowLen])
 		// Subtract all already-received source packets from this repair equation (2x 64-bit bitset)!
 		if blk != nil {
 			for w := 0; w < 2; w++ {
@@ -777,34 +784,34 @@ func (d *StripeDecoder) trySolve(st *rxStripe, m int, onRecovered func(body []by
 						continue
 					}
 					if slen > rowLen {
-						clear(d.rowData[rowLen:slen])
+						clear(sb.rowData[rowLen:slen])
 						rowLen = slen
 					}
-					gfMulAdd(d.rowData[:slen], blk.slots[i][:slen], rlncCoeff(rep.seed, i))
+					gfMulAdd(sb.rowData[:slen], blk.slots[i][:slen], rlncCoeff(rep.seed, i))
 				}
 			}
 		}
 		for j := range m {
-			d.rowCoeffs[j] = rlncCoeff(rep.seed, miss[j])
+			sb.rowCoeffs[j] = rlncCoeff(rep.seed, miss[j])
 		}
 
 		// Forward eliminate against existing pivots.
 		pivCol := -1
 		for col := range m {
-			c := d.rowCoeffs[col]
+			c := sb.rowCoeffs[col]
 			if c == 0 {
 				continue
 			}
-			if d.pivUsed[col] {
-				pLen := d.pivLen[col]
+			if sb.pivUsed[col] {
+				pLen := sb.pivLen[col]
 				if pLen > rowLen {
-					clear(d.rowData[rowLen:pLen])
+					clear(sb.rowData[rowLen:pLen])
 					rowLen = pLen
 				}
-				gfMulAdd(d.rowData[:pLen], d.pivData[col][:pLen], c)
+				gfMulAdd(sb.rowData[:pLen], sb.pivData[col][:pLen], c)
 				for j := col; j < m; j++ {
-					if pc := d.pivCoeffs[col][j]; pc != 0 {
-						d.rowCoeffs[j] ^= gfMulTable[c][pc]
+					if pc := sb.pivCoeffs[col][j]; pc != 0 {
+						sb.rowCoeffs[j] ^= gfMulTable[c][pc]
 					}
 				}
 				continue
@@ -817,18 +824,18 @@ func (d *StripeDecoder) trySolve(st *rxStripe, m int, onRecovered func(body []by
 		}
 
 		// Normalize pivot row so pivCoeffs[pivCol][pivCol] == 1.
-		c := d.rowCoeffs[pivCol]
+		c := sb.rowCoeffs[pivCol]
 		if c != 1 {
 			inv := gfInv[c]
 			for j := pivCol; j < m; j++ {
-				d.rowCoeffs[j] = gfMulTable[d.rowCoeffs[j]][inv]
+				sb.rowCoeffs[j] = gfMulTable[sb.rowCoeffs[j]][inv]
 			}
-			gfScale(d.rowData[:rowLen], inv)
+			gfScale(sb.rowData[:rowLen], inv)
 		}
-		d.pivUsed[pivCol] = true
-		copy(d.pivCoeffs[pivCol][:m], d.rowCoeffs[:m])
-		d.pivLen[pivCol] = rowLen
-		copy(d.pivData[pivCol][:rowLen], d.rowData[:rowLen])
+		sb.pivUsed[pivCol] = true
+		copy(sb.pivCoeffs[pivCol][:m], sb.rowCoeffs[:m])
+		sb.pivLen[pivCol] = rowLen
+		copy(sb.pivData[pivCol][:rowLen], sb.rowData[:rowLen])
 		rank++
 		if rank == m {
 			break
@@ -842,27 +849,27 @@ func (d *StripeDecoder) trySolve(st *rxStripe, m int, onRecovered func(body []by
 
 	// Full rank! Back-substitute upper triangle to solve every missing symbol cleanly.
 	for col := m - 1; col >= 0; col-- {
-		cLen := d.pivLen[col]
+		cLen := sb.pivLen[col]
 		for row := 0; row < col; row++ {
-			factor := d.pivCoeffs[row][col]
+			factor := sb.pivCoeffs[row][col]
 			if factor == 0 {
 				continue
 			}
-			if cLen > d.pivLen[row] {
-				clear(d.pivData[row][d.pivLen[row]:cLen])
-				d.pivLen[row] = cLen
+			if cLen > sb.pivLen[row] {
+				clear(sb.pivData[row][sb.pivLen[row]:cLen])
+				sb.pivLen[row] = cLen
 			}
-			gfMulAdd(d.pivData[row][:cLen], d.pivData[col][:cLen], factor)
-			d.pivCoeffs[row][col] = 0
+			gfMulAdd(sb.pivData[row][:cLen], sb.pivData[col][:cLen], factor)
+			sb.pivCoeffs[row][col] = 0
 		}
 	}
 
 	// Copy solved symbols out before releasing buffers and invoking callbacks.
 	var solvedLens [StripeMaxK]int
 	for j := range m {
-		rlen := d.pivLen[j]
+		rlen := sb.pivLen[j]
 		if rlen >= 2 {
-			origLen := int(be.Uint16(d.pivData[j][:2]))
+			origLen := int(be.Uint16(sb.pivData[j][:2]))
 			if origLen > 0 && 2+origLen <= rlen && origLen <= MaxPlaintext {
 				solvedLens[j] = origLen
 			}
@@ -875,7 +882,7 @@ func (d *StripeDecoder) trySolve(st *rxStripe, m int, onRecovered func(body []by
 	if onRecovered != nil {
 		for j := range m {
 			if ol := solvedLens[j]; ol > 0 {
-				onRecovered(d.pivData[j][2 : 2+ol])
+				onRecovered(sb.pivData[j][2 : 2+ol])
 			}
 		}
 	}
