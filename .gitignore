@@ -1,0 +1,17 @@
+/bin/
+/.state/
+/dist/
+/bench/
+*.key
+*.pem
+*.crt
+*.p12
+*.log
+*.prof
+*.env
+.env*
+*.yaml
+*.yml
+*.pcap*
+__pycache__/
+.DS_Store
