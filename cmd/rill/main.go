@@ -39,7 +39,7 @@ func main() {
 	var remote, alternate, iface, realityAddr, tcpRail string
 	var fallbackAddr, realityListen, realityFallback string
 	var lanes, workers, bufferMiB, originFamily int
-	var fixture, dual, elastic, strictOpen, probeSite bool
+	var fixture, dual, elastic, fastOpen, strictOpen, probeSite bool
 
 	defListen := "0.0.0.0:443"
 	if !server {
@@ -51,7 +51,8 @@ func main() {
 		fs.StringVar(&iface, "interface", "", "bind outbound sockets to a network interface")
 		fs.IntVar(&lanes, "lanes", 4, "concurrent UDP lanes (1..16)")
 		fs.BoolVar(&elastic, "elastic", false, "elastic lazy lane scaling (1-2 lanes idle, scales to -lanes on demand)")
-		fs.BoolVar(&strictOpen, "strict-open", false, "wait for upstream connect confirmation before SOCKS5 reply")
+		fs.BoolVar(&fastOpen, "fast-open", false, "optimistically reply SOCKS5 OK before upstream connect confirmation (0-RTT)")
+		fs.BoolVar(&strictOpen, "strict-open", false, "wait for upstream connect confirmation before SOCKS5 reply (default; overrides -fast-open)")
 	} else {
 		fs.BoolVar(&dual, "dual", false, "also listen on [::] at the IPv4 wildcard port")
 		fs.StringVar(&fallbackAddr, "fallback", "", "UDP fallback target for unrecognized QUIC/DTLS probes (e.g. www.apple.com:443 or 127.0.0.1:8443)")
@@ -67,7 +68,7 @@ func main() {
 	listenAddr := fs.String("listen", defListen, "listen address")
 	portRange := fs.String("port-range", "", "optional UDP port list or range (e.g. 443,8443 or 20000-20031)")
 	initMbps := fs.Float64("initial", 40, "starting aggregate send rate in Mbps")
-	maxMbps := fs.Float64("mbps", 400, "maximum aggregate send rate in Mbps")
+	maxMbps := fs.Float64("mbps", 1000, "maximum aggregate send rate in Mbps")
 	targetMbps := fs.Float64("target-mbps", 0, "optional Brutal-style floor bandwidth in Mbps (0 = pure adaptive)")
 	fecMin := fs.Float64("fec-min", 0, "minimum sliding-window RLNC FEC ratio (0..0.35)")
 	noFec := fs.Bool("no-fec", false, "disable sliding-window RLNC FEC")
@@ -130,7 +131,7 @@ func main() {
 		Cover:           coverMode,
 		Stealth:         stealthLevel,
 		ElasticLanes:    elastic,
-		FastOpen:        !strictOpen,
+		FastOpen:        fastOpen && !strictOpen,
 		RotateInterval:  *rotateInterval,
 		MimicServerName: *sni,
 		Stats:           *stats,

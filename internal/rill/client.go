@@ -725,8 +725,9 @@ func (c *Client) handleSocks(app net.Conn) error {
 		return err
 	}
 
-	// 0-RTT FastOpen: reply SOCKS5 OK immediately, snag first app write (e.g., HTTP GET / TLS ClientHello)
-	// within 2ms and ship it INSIDE FrameStreamOpen -> 1 RTT TTFB matching/beating Hysteria2!
+	// Optional 0-RTT FastOpen (disabled by default): when explicitly enabled, reply SOCKS5 OK
+	// immediately and coalesce the first app write into FrameStreamOpen. By default, wait for
+	// remote StreamAccept below so SOCKS5 clients observe real upstream connect status and latency.
 	if c.Options.FastOpen {
 		if err := writeSocksReply(app, 0, netip.AddrPort{}); err != nil {
 			return err

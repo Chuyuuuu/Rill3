@@ -41,6 +41,7 @@ type ClientConfig struct {
 	Cover       string  `json:"cover,omitempty"`
 	Stealth     string  `json:"stealth,omitempty"`
 	Elastic     bool    `json:"elastic,omitempty"`
+	FastOpen    bool    `json:"fast_open,omitempty"`
 	StrictOpen  bool    `json:"strict_open,omitempty"`
 	Rotate      string  `json:"rotate,omitempty"`
 	Interface   string  `json:"interface,omitempty"`
@@ -240,6 +241,9 @@ func FormatClientURI(cfg ClientConfig) (string, error) {
 	if cfg.Elastic {
 		q.Set("elastic", "1")
 	}
+	if cfg.FastOpen && !cfg.StrictOpen {
+		q.Set("fastopen", "1")
+	}
 	if cfg.StrictOpen {
 		q.Set("strict", "1")
 	}
@@ -291,9 +295,13 @@ func ParseClientURI(raw string) (ClientConfig, error) {
 		Rotate:    q.Get("rotate"),
 		ClientKey: base64.RawURLEncoding.EncodeToString(blob[:32]),
 		ServerPub: base64.RawURLEncoding.EncodeToString(blob[32:]),
-		NoFec:     parseBoolQuery(q.Get("nofec")),
-		Elastic:   parseBoolQuery(q.Get("elastic")),
+		NoFec:      parseBoolQuery(q.Get("nofec")),
+		Elastic:    parseBoolQuery(q.Get("elastic")),
+		FastOpen:   parseBoolQuery(q.Get("fastopen")) || parseBoolQuery(q.Get("fast_open")),
 		StrictOpen: parseBoolQuery(q.Get("strict")),
+	}
+	if cfg.StrictOpen {
+		cfg.FastOpen = false
 	}
 	if v := q.Get("lanes"); v != "" {
 		n, err := strconv.Atoi(v)

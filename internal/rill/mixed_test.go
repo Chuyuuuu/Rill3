@@ -267,9 +267,24 @@ func TestClientConfigURIAndInlineKeysRoundTrip(t *testing.T) {
 	if parsed.Server != cfg.Server || parsed.Alternate != cfg.Alternate ||
 		parsed.PSK != cfg.PSK || parsed.PortRange != cfg.PortRange ||
 		parsed.Lanes != cfg.Lanes || parsed.Cover != cfg.Cover ||
-		parsed.Stealth != cfg.Stealth || !parsed.Elastic || parsed.Rotate != cfg.Rotate ||
+		parsed.Stealth != cfg.Stealth || !parsed.Elastic || parsed.FastOpen || parsed.Rotate != cfg.Rotate ||
 		parsed.InitialMbps != cfg.InitialMbps || parsed.TargetMbps != cfg.TargetMbps {
 		t.Fatalf("URI round-trip mismatch:\ngot:  %+v\nwant: %+v", parsed, cfg)
+	}
+	// Verify opt-in FastOpen round-trips and StrictOpen overrides it.
+	cfgFO := cfg
+	cfgFO.FastOpen = true
+	uriFO, err := FormatClientURI(cfgFO)
+	if err != nil {
+		t.Fatalf("FormatClientURI(FastOpen): %v", err)
+	}
+	parsedFO, err := ParseClientURI(uriFO)
+	if err != nil || !parsedFO.FastOpen {
+		t.Fatalf("expected FastOpen=true from URI %q, got %+v err=%v", uriFO, parsedFO, err)
+	}
+	parsedOverride, err := ParseClientURI(uriFO + "&strict=1")
+	if err != nil || parsedOverride.FastOpen || !parsedOverride.StrictOpen {
+		t.Fatalf("expected strict=1 to override fastopen=1, got %+v err=%v", parsedOverride, err)
 	}
 
 	// JSON file round-trip + BuildClientIdentity -> verify identical ObfsKey to server!
@@ -323,5 +338,66 @@ func TestClientConfigURIAndInlineKeysRoundTrip(t *testing.T) {
 	activeCfg, err := LoadClientConfig(bundlePath)
 	if err != nil || activeCfg.Server != "192.0.2.2:443" {
 		t.Fatalf("LoadClientConfig(bundle) got %+v err=%v", activeCfg, err)
+	}
+}
+
+func TestStrictOpenDefaultRejectsRefusedUpstreamBeforeSocksReply(t *testing.T) {
+	cliID, srvID := testIdentities(t, "strict-default-refused")
+	srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvSock.Close()
+	srvPort := srvSock.LocalAddr().(*net.UDPAddr).Port
+
+	srv := &Server{
+		Identity: srvID,
+		Options:  SessionOptions{Lanes: 2, Cover: CoverMimicQUIC},
+		DialFunc: func(_ context.Context, _ string) (net.Conn, error) {
+			return nil, fmt.Errorf("connection refused")
+		},
+	}
+	go func() { _ = srv.Serve(srvSock) }()
+	defer srv.Close()
+
+	cliLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliLn.Close()
+
+	// Default SessionOptions has FastOpen == false -> must NOT reply SOCKS5 OK before upstream connects!
+	cli := &Client{
+		Identity: cliID,
+		Server:   fmt.Sprintf("127.0.0.1:%d", srvPort),
+		Options:  SessionOptions{Lanes: 2, Cover: CoverMimicQUIC},
+	}
+	go func() { _ = cli.Serve(cliLn) }()
+	defer cli.Close()
+
+	conn, err := net.DialTimeout("tcp4", cliLn.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(conn, greet[:]); err != nil || greet[0] != 5 || greet[1] != 0 {
+		t.Fatalf("bad socks5 greeting reply: %v err=%v", greet, err)
+	}
+	// Request CONNECT 127.0.0.1:9 (refused by DialFunc).
+	if _, err := conn.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1, 0, 9}); err != nil {
+		t.Fatal(err)
+	}
+	var rep [10]byte
+	if _, err := io.ReadFull(conn, rep[:]); err != nil {
+		t.Fatalf("read socks5 connect reply: %v", err)
+	}
+	if rep[0] != 5 || rep[1] == 0 {
+		t.Fatalf("expected non-zero SOCKS5 refusal code when FastOpen is off, got %v", rep)
 	}
 }

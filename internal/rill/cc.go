@@ -273,18 +273,20 @@ type LaneCC struct {
 	owdHistN      int
 
 	// Delivery rate & round tracking.
-	DeliveredBytes  uint64
-	DeliveredTime   time.Time
-	LastSentPkt     uint64
-	AppLimitedUntil uint64 // BBR RFC: packets <= AppLimitedUntil belong to an app-limited flight (never lower BtlBw!)
-	Round           uint64
-	RoundEndPkt     uint64
-	bwFilter        BtlBwFilter
+	DeliveredBytes   uint64
+	DeliveredTime    time.Time
+	flightFirstAckAt time.Time // first ACK arrival of current flight (fixes BBR first-flight 2x underestimate!)
+	LastSentPkt      uint64
+	AppLimitedUntil  uint64 // BBR RFC: packets <= AppLimitedUntil belong to an app-limited flight (never lower BtlBw!)
+	Round            uint64
+	RoundEndPkt      uint64
+	bwFilter         BtlBwFilter
 
 	// Startup plateau detection.
-	startupFullBw float64
-	startupNoGrow int
-	drainUntil    time.Time
+	startupFullBw   float64
+	startupNoGrow   int
+	lastPaceRaiseAt time.Time
+	drainUntil      time.Time
 
 	// ProbeBW, Elasticity (d(delivered)/d(sent)), and cross-round bursty mood variance.
 	roundStart       time.Time
@@ -296,15 +298,18 @@ type LaneCC struct {
 	prevSentRate     float64
 	prevDelivRate    float64
 	prevLoss         float64
-	probingUp       bool
-	consecProbeGrow int
-	probeUntil      time.Time
-	nextProbeAt     time.Time
+	probingUp        bool
+	probeBaseBw      float64
+	consecProbeGrow  int
+	probeUntil       time.Time
+	nextProbeAt      time.Time
 	policerStrikes    int
+	policerLossRounds int       // consecutive rounds with >=6% loss inside CCPolicerLock (escapes floor deadlock -> random loss!)
 	policerGraceUntil time.Time // waits 1.5 RTT for pre-cut inflight & sibling shared-policer convergence before exit test
 
-	// Set by Session's synchronized multi-lane shared cap-overflow probe (breaks 1/(1-p) feedback loop!).
+	// Set by Session's synchronized multi-lane shared cap-overflow probe / learned shared cap.
 	capProbing bool
+	capLocked  bool
 
 	// Trial-before-trust promotion for newly joined replacement lanes on ECMP-divergent links.
 	TrialMode    bool
@@ -340,7 +345,7 @@ type LaneCC struct {
 }
 
 const (
-	minLaneRateBytes = 64 * 1024 // 0.5 Mbps minimum per lane
+	minLaneRateBytes = 24 * 1024 // ~0.19 Mbps minimum per lane (allows 8 lanes to strictly obey a 10 Mbps shared cap!)
 	startupGain      = 2.0       // true BBR startup gain gated strictly by measured BtlBw
 	probeUpGain      = 1.25
 	drainGain        = 0.78
@@ -361,12 +366,12 @@ func NewLaneCC(initialMbps, ceilingMbps, targetFloorMbps float64, now time.Time)
 		TargetFloor:   floorBps,
 		PacingRate:    initBps,
 		BtlBw:         initBps,
-		MinRTTFilter:  NewMinRTTFilter(10 * time.Second),
-		owdFilter:     NewMinSignedFilter(10 * time.Second),
+		MinRTTFilter:  NewMinRTTFilter(45 * time.Second),
+		owdFilter:     NewMinSignedFilter(45 * time.Second),
 		DeliveredTime: now,
 		roundStart:    now,
 		LastElastic:   1.0,
-		InflightCap:   int64(max(512*1024, min(8*1024*1024, initBps*0.60))),
+		InflightCap:   int64(max(256*1024, min(4*1024*1024, initBps*0.50))),
 		NextSend:      now,
 	}
 	cc.bwFilter.Reset(initBps, 0)
@@ -453,12 +458,27 @@ func (c *LaneCC) InheritWarmRate(warmBps float64, sharedPoliced bool) {
 	}
 }
 
+// ApplyBatchFastLoss replaces per-packet order-dependent FastLoss updates with an exact
+// order-independent batch EWMA over (acked, lost) packets decided in one ACK frame.
+// Prevents ack-then-loss processing from artificially spiking FastLoss to 60-80% at 20% loss!
+func (c *LaneCC) ApplyBatchFastLoss(prevFast float64, acked, lost int) {
+	decided := acked + lost
+	if decided <= 0 {
+		return
+	}
+	batchLoss := float64(lost) / float64(decided)
+	w := 1.0 - math.Pow(0.95, float64(decided))
+	c.FastLoss = prevFast*(1.0-w) + batchLoss*w
+	c.maybePromoteTrial()
+}
+
 // OnPacketSent records transmission of a datagram and updates pacing deadline.
 func (c *LaneCC) OnPacketSent(now time.Time, pktNum uint64, wireBytes int) time.Time {
 	// Reset DeliveredTime whenever launching from idle (Inflight == 0 or gap > 250ms) so the
 	// very first returning ACK never divides 45 KB by a multi-second idle pause and poisons BtlBw!
 	if c.Inflight == 0 {
 		c.DeliveredTime = now
+		c.flightFirstAckAt = time.Time{}
 	}
 	// If lane woke up from an idle gap (>400ms), defer roundStart until first returning
 	// ACK so idle/RTT time is NEVER included in delivRate = roundAckBytes / elapsed.
@@ -466,6 +486,7 @@ func (c *LaneCC) OnPacketSent(now time.Time, pktNum uint64, wireBytes int) time.
 	if !c.LastSentAt.IsZero() && now.Sub(c.LastSentAt) > 400*time.Millisecond {
 		gap := now.Sub(c.LastSentAt)
 		c.DeliveredTime = now
+		c.flightFirstAckAt = time.Time{}
 		c.roundAwaitingAck = true
 		c.roundStart = now
 		c.roundSentBytes = 0
@@ -474,8 +495,8 @@ func (c *LaneCC) OnPacketSent(now time.Time, pktNum uint64, wireBytes int) time.
 		c.roundLostPkts = 0
 		c.prevSentRate = 0
 		c.prevDelivRate = 0
-		if gap < 60*time.Second && c.BtlBw > c.InitialRate && c.State != CCPolicerLock {
-			comp := 1.0 / (1.0 - min(c.RandomLoss, 0.55))
+		if gap < 60*time.Second && c.BtlBw > c.InitialRate && c.State != CCPolicerLock && !c.capProbing && !c.capLocked {
+			comp := 1.0 / (1.0 - min(c.RandomLoss, 0.48))
 			c.PacingRate = min(c.CeilingRate, max(c.PacingRate, c.BtlBw*1.02*comp))
 		} else if gap >= 3*time.Second && c.State == CCPolicerLock && c.HadCleanHighBw {
 			// A lane that previously proved high clean bandwidth shouldn't stay stuck at a tiny
@@ -548,6 +569,9 @@ func (c *LaneCC) OnAckPacket(now time.Time, meta *SentPktMeta, ackDelay time.Dur
 // OnAckPacketOWD processes a newly acknowledged packet with optional receiver monotonic microsecond
 // arrival timestamp (rxMonoUS) to compute pure forward one-way queue delay.
 func (c *LaneCC) OnAckPacketOWD(now time.Time, meta *SentPktMeta, ackDelay time.Duration, isLargest bool, rxMonoUS uint32, txEpoch time.Time) {
+	if c.flightFirstAckAt.IsZero() {
+		c.flightFirstAckAt = now
+	}
 	if c.roundAwaitingAck {
 		c.roundAwaitingAck = false
 		c.roundStart = now
@@ -643,8 +667,12 @@ func (c *LaneCC) OnAckPacketOWD(now time.Time, meta *SentPktMeta, ackDelay time.
 		c.AppLimitedUntil = 0
 	}
 	isAppLim := meta.AppLimited || (c.AppLimitedUntil > 0 && meta.PktNum <= c.AppLimitedUntil)
-	ackElapsed := now.Sub(meta.DeliveredTime)
-	minAckSpan := max(25*time.Millisecond, c.MinRTT/4)
+	baseDelivTime := meta.DeliveredTime
+	if !c.flightFirstAckAt.IsZero() && baseDelivTime.Before(c.flightFirstAckAt) {
+		baseDelivTime = c.flightFirstAckAt
+	}
+	ackElapsed := now.Sub(baseDelivTime)
+	minAckSpan := max(35*time.Millisecond, c.MinRTT/3)
 	maxAckSpan := max(600*time.Millisecond, c.SRTT*3)
 	if ackElapsed >= minAckSpan && ackElapsed <= maxAckSpan && c.DeliveredBytes > meta.DeliveredAtSnd {
 		deliveredDelta := c.DeliveredBytes - meta.DeliveredAtSnd
@@ -653,8 +681,12 @@ func (c *LaneCC) OnAckPacketOWD(now time.Time, meta *SentPktMeta, ackDelay time.
 		if sampleBW > maxPhysical {
 			sampleBW = maxPhysical
 		}
+		minBytes := uint64(32 * 1024)
+		if c.BtlBw > 8*1e6 {
+			minBytes = 64 * 1024
+		}
 		if sampleBW > 0 {
-			if (!isAppLim && deliveredDelta >= 32*1024) || sampleBW >= c.BtlBw {
+			if (!isAppLim && deliveredDelta >= minBytes) || sampleBW >= c.BtlBw {
 				c.BtlBw = c.bwFilter.Update(sampleBW, c.Round)
 			}
 		}
@@ -706,9 +738,9 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 	if rtt < 20*time.Millisecond {
 		rtt = 20 * time.Millisecond
 	}
-	evalPeriod := max(40*time.Millisecond, min(180*time.Millisecond, rtt))
+	evalPeriod := max(45*time.Millisecond, min(260*time.Millisecond, rtt))
 	elapsed := now.Sub(c.roundStart)
-	if elapsed > max(1200*time.Millisecond, 6*evalPeriod) {
+	if elapsed > max(1400*time.Millisecond, 6*evalPeriod) {
 		c.roundStart = now
 		c.roundSentBytes = 0
 		c.roundAckBytes = 0
@@ -717,7 +749,12 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 		return
 	}
 	minDecided := 24
-	if elapsed >= 2*evalPeriod {
+	if c.State == CCStartup && c.startupFullBw == 0 {
+		// Fast cold-start first startup tick: confirm 0-queue after 1/3 RTT of ACKs (~70ms)
+		// instead of sitting at InitialRate for 2 full RTTs (400ms)!
+		evalPeriod = max(45*time.Millisecond, rtt/3)
+		minDecided = 16
+	} else if elapsed >= 2*evalPeriod {
 		minDecided = 10
 	}
 	if elapsed < evalPeriod || decided < minDecided {
@@ -728,13 +765,15 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 	sentRate := float64(c.roundSentBytes) / elapsed.Seconds()
 	delivRate := float64(c.roundAckBytes) / elapsed.Seconds()
 	effQ := c.EffectiveQueueDelay()
-	qHigh := max(35*time.Millisecond, c.MinRTT/3)
-	qLow := max(18*time.Millisecond, c.MinRTT/6)
+	// Physical router queue thresholds: cap qHigh at 40ms (peering buffers are 35-55ms deep even on
+	// 200ms intercontinental links!) so CC catches congestion BEFORE tail-drop overflow!
+	qHigh := min(40*time.Millisecond, max(22*time.Millisecond, c.MinRTT/5))
+	qLow := min(18*time.Millisecond, max(10*time.Millisecond, c.MinRTT/12))
 
 	// True BBR app-limited detection: if sender offered < 45% of its pacing rate with low queue
-	// and low loss (interactive 64 KiB burst or download tail), the application — not the network! —
-	// limited throughput; never evict warm BtlBw or poison LastDelivBW with a 1 Mbps tail sample!
-	if !appLimited && sentRate < c.EffectivePacingRate()*0.45 && effQ < qLow && loss < 0.05 {
+	// and normal WAN loss (interactive burst, webpage asset load, or download tail), the application
+	// — not the network! — limited throughput; never evict warm BtlBw or exit Startup prematurely!
+	if !appLimited && sentRate < c.EffectivePacingRate()*0.45 && effQ < qLow && loss < max(0.15, c.RandomLoss+0.08) {
 		appLimited = true
 	}
 
@@ -783,33 +822,34 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 	// Guard with kneeCooldown (2*RTT) and never re-trigger while already stepping rate down!
 	kneeAllowed := now.After(c.kneeCooldown) && (c.prevSentRate == 0 || sentRate >= c.prevSentRate*0.92)
 	baseDeliv := max(0.30, 1.0-c.prevLoss)
+	lossFloor := max(c.prevLoss, c.moodMean)
 	kneeHit := kneeAllowed && !appLimited && driving && effQ < qHigh &&
 		c.prevSentRate > 0 && sentRate > c.prevSentRate*1.10 &&
-		((elasticity < 0.35 && loss > c.prevLoss+max(0.04, sigJump*0.65) && loss >= 0.12) ||
-			(elasticity < baseDeliv*0.55 && loss > c.prevLoss+max(0.08, sigJump) && loss >= 0.20))
+		((c.moodN >= 2 && elasticity < 0.30 && loss > lossFloor+max(0.06, sigJump*0.85) && loss >= 0.16) ||
+			(elasticity < 0.25 && loss > lossFloor+max(0.10, sigJump) && loss >= 0.26) ||
+			(c.moodN >= 2 && elasticity < baseDeliv*0.50 && loss > lossFloor+max(0.10, sigJump) && loss >= 0.24))
 	if !kneeHit && kneeAllowed && !appLimited && sentRate >= c.EffectivePacingRate()*0.75 && effQ < qHigh && c.moodN >= 3 &&
-		loss > max(c.RandomLoss+0.09, c.moodMean+0.08) && loss >= 0.22 && delivRate > 0 &&
-		sentRate > delivRate*(1.0/(1.0-min(c.RandomLoss, 0.50)))*1.18 {
+		loss > max(c.RandomLoss+max(0.11, sigJump), c.moodMean+max(0.10, sigJump)) && loss >= 0.24 && delivRate > 0 &&
+		sentRate > delivRate*(1.0/(1.0-min(c.RandomLoss, 0.55)))*1.25 {
 		kneeHit = true
 	}
 
-	// Hard token-bucket policer guard ONLY applies to genuine low-rate policers (NOT high-BW WAN sessions
-	// already delivering >= 40 Mbps aggregate across sibling lanes, and NOT links proven to have random loss!).
-	// On cold-start low-rate links hitting >=35% loss with >=1.45x overshoot (e.g. starting 20 Mbps into a 10 Mbps
-	// hard policer on Round 1!), probe CCPolicerLock for 1 RTT: if it's a real hard policer, loss collapses to ~0%
-	// at 100% cap; if it's genuine 40% random loss, CCPolicerLock's exit test proves it in 1 RTT and sets ProvenRandomLoss!
-	lowRatePolicer := !c.SessionHighBw && !c.ProvenRandomLoss && delivRate > 0 && delivRate < 3.8*1e6
-	severePolicer := lowRatePolicer && !appLimited && driving && effQ < qLow &&
+	// Scale-invariant hard token-bucket policer detector (applies at ANY link speed, e.g. 10/50/200 Mbps).
+	// Requires sustained traffic (>=96 KiB/round), zero standing queue, and flat non-growing delivery across
+	// consecutive rounds (prevDelivRate > 0 && delivRate <= prevDelivRate*1.05): on random-loss links,
+	// raising send rate increases delivery proportionally so CCPolicerLock never false-trips!
+	policerCandidate := !c.ProvenRandomLoss && delivRate > 0 && c.roundSentBytes >= 96*1024
+	flatDeliv := c.prevDelivRate > 0 && delivRate <= c.prevDelivRate*1.05
+	severePolicer := policerCandidate && !appLimited && driving && effQ < qLow && flatDeliv &&
 		((loss >= 0.50 && sentRate > delivRate*2.0 &&
 			(c.RandomLoss < 0.04 || (c.Round <= 3 && c.DeliveredBytes < 1<<20 && c.prevSentRate > 0 && sentRate > c.prevSentRate*1.15 && elasticity < 0.15 && loss > c.prevLoss+0.12))) ||
-			(loss >= 0.35 && sentRate > delivRate*1.45 && (c.Round <= 4 || (c.prevDelivRate > 0 && delivRate <= c.prevDelivRate*1.05))))
+			(loss >= 0.35 && sentRate > delivRate*1.45 && (c.prevSentRate > 0 && sentRate >= c.prevSentRate*1.08 && elasticity < 0.25)))
 
 	var policerHit bool
 	if severePolicer {
 		policerHit = true
-	} else if lowRatePolicer && c.RandomLoss < 0.04 {
-		// Require genuine rate-increase + flat-delivery elasticity proof (or >=30% flat-delivery cap),
-		// NEVER falsely locking a high-speed or lossy WAN link!
+	} else if policerCandidate && c.RandomLoss < 0.04 {
+		// Require genuine rate-increase + flat-delivery elasticity proof (or >=30% flat-delivery cap).
 		policerHit = !appLimited && driving && effQ < qLow && loss >= 0.10 &&
 			((c.prevSentRate > 0 && sentRate > c.prevSentRate*1.15 && elasticity < 0.22 && loss > c.prevLoss+0.08) ||
 				(loss >= 0.30 && c.prevDelivRate > 0 && delivRate <= c.prevDelivRate*1.02 && sentRate > delivRate*1.50))
@@ -830,7 +870,24 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 		}
 	}
 
-	switch c.State {
+	if c.capProbing {
+		// Synchronized multi-lane shared cap probe active (in ANY CC state, including CCStartup!):
+		// hold coordinator-assigned AggCap strictly with 0% FEC so startup gain never pollutes the probe.
+		if c.AggCap > 0 {
+			c.PacingRate = c.AggCap
+		}
+		c.FecRatio = 0
+	} else if c.capLocked {
+		// Session coordinator owns shared-cap rate and proven base random loss:
+		// hold assigned AggCap without per-lane probingUp, RandomLoss creep, or CCPolicerLock churn.
+		if c.AggCap > 0 {
+			c.PacingRate = c.AggCap
+		}
+		c.probingUp = false
+		c.consecProbeGrow = 0
+		c.updateFecForRandomLoss()
+	} else {
+		switch c.State {
 	case CCStartup:
 		if policerHit {
 			c.enterPolicerLock(now, delivRate, rtt)
@@ -858,16 +915,17 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 			} else if delivRate > c.BtlBw {
 				c.BtlBw = delivRate
 			}
-			// Bufferbloat tail-drop loss is congestion, NOT random backbone loss!
-			c.RandomLoss *= 0.55
-			c.State = CCDrain
+	// Bufferbloat tail-drop loss is congestion, NOT random backbone loss; however on a proven
+	// random-loss WAN (moodMean >= 8%), never crush RandomLoss below baseline mood floor!
+	c.decayRandomLossOnQueue(0.55)
+	c.State = CCDrain
 			c.drainUntil = now.Add(max(140*time.Millisecond, rtt*2))
 			drainBase := c.BtlBw
 			if driving && delivRate > minLaneRateBytes && delivRate < drainBase {
 				drainBase = delivRate
 			}
 			c.PacingRate = max(minLaneRateBytes, drainBase*drainGain)
-			if c.RandomLoss < 0.03 {
+			if c.RandomLoss < 0.015 {
 				c.FecRatio = 0
 			} else {
 				c.updateFecForRandomLoss()
@@ -876,27 +934,33 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 			if c.BtlBw >= c.startupFullBw*1.12 {
 				c.startupFullBw = c.BtlBw
 				c.startupNoGrow = 0
-			} else if delivRate > 0 {
+			} else if delivRate > 0 && c.AggCap == 0 && sentRate >= c.EffectivePacingRate()*0.68 &&
+				(c.lastPaceRaiseAt.IsZero() || now.Sub(c.lastPaceRaiseAt) >= rtt) {
+				// Only count a startup plateau round AFTER waiting a full RTT since our last pace raise
+				// while actively saturating the lane (never exit startup prematurely at 27 Mbps!).
 				c.startupNoGrow++
 			}
 			updateBaselineLoss(0.45)
-			if c.startupNoGrow >= 3 {
+			if c.startupNoGrow >= 3 || (effQ >= qLow && c.BtlBw >= c.InitialRate*1.5) {
+				// Exit Startup cleanly into ProbeBW either on plateau OR once standing queue >= qLow (~16ms)
+				// proves the physical pipe is already full (avoids 2x overshoot into tail-drop cliff!).
 				c.State = CCProbeBW
 				c.nextProbeAt = now.Add(max(250*time.Millisecond, 2*rtt))
 				c.updateCruiseRate()
 				c.updateFecForRandomLoss()
 			} else {
-				comp := 1.0 / (1.0 - min(c.RandomLoss, 0.60))
-				sGain := startupGain
-				// High-speed sessions (>=100 Mbps aggregate initial) glide smoothly (+18%) onto
-				// the physical capacity knee instead of doubling 540 Mbps -> 1000 Mbps!
-				// Low-initial lossy WAN links ramp cleanly at 1.25x per RTT without overshoot spikes.
-				if c.SessionHighBw {
-					sGain = 1.18
-				} else if c.RandomLoss >= 0.02 || loss >= 0.05 {
-					sGain = 1.25
+				comp := 1.0 / (1.0 - min(c.RandomLoss, 0.48))
+				sGain := 2.25 // brisk BBRv3 startup when queue is zero
+				if effQ >= qLow/2 {
+					sGain = 1.40
+				} else if c.RandomLoss >= 0.15 {
+					sGain = 2.05
 				}
-				c.PacingRate = min(c.CeilingRate, max(minLaneRateBytes, c.BtlBw*sGain*comp))
+				newPace := min(c.CeilingRate, max(minLaneRateBytes, c.BtlBw*sGain*comp))
+				if newPace >= c.PacingRate*1.12 {
+					c.lastPaceRaiseAt = now
+				}
+				c.PacingRate = newPace
 				c.updateFecForRandomLoss()
 			}
 		}
@@ -907,10 +971,7 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 			c.bwFilter.Reset(c.BtlBw, c.Round)
 		}
 		if effQ >= qLow {
-			c.RandomLoss *= 0.70
-			if c.RandomLoss < 0.01 {
-				c.RandomLoss = 0
-			}
+			c.decayRandomLossOnQueue(0.70)
 		}
 		if effQ <= qLow/2 || now.After(c.drainUntil) {
 			c.State = CCProbeBW
@@ -959,7 +1020,7 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 				c.BtlBw = max(delivRate, c.BtlBw*0.75)
 				c.bwFilter.Reset(c.BtlBw, c.Round)
 			}
-			c.RandomLoss *= 0.55
+			c.decayRandomLossOnQueue(0.55)
 			c.State = CCDrain
 			c.drainUntil = now.Add(max(140*time.Millisecond, rtt*2))
 			c.probingUp = false
@@ -969,7 +1030,7 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 				drainBase = delivRate
 			}
 			c.PacingRate = max(minLaneRateBytes, drainBase*drainGain)
-			if c.RandomLoss < 0.03 {
+			if c.RandomLoss < 0.015 {
 				c.FecRatio = 0
 			} else {
 				c.updateFecForRandomLoss()
@@ -978,28 +1039,37 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 			updateBaselineLoss(0.35)
 			if c.probingUp && now.After(c.probeUntil) {
 				c.probingUp = false
-				if delivRate > c.BtlBw*1.06 && effQ < qLow {
+				baseBw := c.probeBaseBw
+				if baseBw <= 0 {
+					baseBw = c.BtlBw
+				}
+				observedBw := max(delivRate, c.BtlBw)
+				if observedBw > baseBw*1.06 && effQ < qLow {
 					c.BtlBw = max(c.BtlBw, delivRate)
+					c.probeBaseBw = c.BtlBw
 					c.probingUp = true
 					if c.consecProbeGrow < 4 {
 						c.consecProbeGrow++
 					}
-					c.probeUntil = now.Add(max(80*time.Millisecond, rtt))
+					c.probeUntil = now.Add(max(120*time.Millisecond, rtt*3/2))
 				} else {
 					if delivRate > c.BtlBw {
 						c.BtlBw = delivRate
 					}
 					c.consecProbeGrow = 0
 					waitMult := 4 * rtt
-					if effQ < qLow/2 && c.LossRate < 0.03 {
+					if effQ < qLow/2 && (c.LossRate < 0.03 || (c.RandomLoss > 0.02 && loss <= c.RandomLoss+0.05)) {
 						waitMult = rtt * 2
 					}
-					c.nextProbeAt = now.Add(max(240*time.Millisecond, waitMult))
+					c.nextProbeAt = now.Add(max(220*time.Millisecond, waitMult))
 				}
 			} else if !c.probingUp && !appLimited && now.After(c.nextProbeAt) && effQ < qLow {
 				c.probingUp = true
+				c.probeBaseBw = c.BtlBw
 				c.consecProbeGrow = 0
-				c.probeUntil = now.Add(max(80*time.Millisecond, rtt))
+				// Hold probe-up for 1.75 RTT so packets sent at elevated rate actually cross the link
+				// AND return as ACKs before evaluating growth!
+				c.probeUntil = now.Add(max(120*time.Millisecond, rtt*7/4))
 			}
 			c.updateCruiseRate()
 			c.updateFecForRandomLoss()
@@ -1008,23 +1078,31 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 	case CCPolicerLock:
 		// Ironclad Policer vs Backbone-Random-Loss test:
 		// Under a REAL hard token-bucket policer at C, cutting sendRate <= C makes loss collapse (~0%).
-		// Under 10-45% backbone random loss, cutting sendRate significantly (>=15% while actively driving!)
-		// leaves loss >= 6% while delivRate falls proportionally!
-		if now.After(c.policerGraceUntil) && !appLimited && driving && effQ < qLow && loss >= 0.06 &&
-			c.prevSentRate > 0 && sentRate <= c.prevSentRate*0.86 &&
-			c.prevDelivRate > 0 && delivRate < c.prevDelivRate*0.88 {
-			c.State = CCProbeBW
-			c.ProvenRandomLoss = true
-			c.policerStrikes = 0
-			c.RandomLoss = min(loss, 0.55)
-			c.BtlBw = max(c.InitialRate*0.75, max(c.prevDelivRate, delivRate)/(1.0-min(loss, 0.55)))
-			c.bwFilter.Reset(c.BtlBw, c.Round)
-			c.probingUp = true
-			c.probeUntil = now.Add(max(80*time.Millisecond, rtt))
-			c.nextProbeAt = now.Add(max(240*time.Millisecond, rtt*2))
-			c.updateCruiseRate()
-			c.updateFecForRandomLoss()
-			break
+		// Under 10-45% backbone random loss, EITHER cutting sendRate leaves loss >= 6% with proportional
+		// delivery drop, OR loss remains >= 6% for 2 consecutive rounds even after stepping down (escapes
+		// any minLaneRateBytes floor deadlock cleanly!).
+		if loss < 0.05 {
+			c.policerLossRounds = 0
+		} else if now.After(c.policerGraceUntil) && !appLimited && (driving || c.EffectivePacingRate() <= float64(minLaneRateBytes)*1.25) && effQ < qLow && loss >= 0.06 {
+			c.policerLossRounds++
+			propDrop := c.prevSentRate > 0 && sentRate <= c.prevSentRate*0.86 &&
+				c.prevDelivRate > 0 && delivRate < c.prevDelivRate*0.88
+			if propDrop || c.policerLossRounds >= 2 {
+				c.State = CCProbeBW
+				c.ProvenRandomLoss = true
+				c.policerStrikes = 0
+				c.policerLossRounds = 0
+				c.AggCap = 0
+				c.RandomLoss = min(loss, 0.55)
+				c.BtlBw = max(c.InitialRate, max(c.prevDelivRate, delivRate)/(1.0-min(loss, 0.55)))
+				c.bwFilter.Reset(c.BtlBw, c.Round)
+				c.probingUp = true
+				c.probeUntil = now.Add(max(80*time.Millisecond, rtt))
+				c.nextProbeAt = now.Add(max(240*time.Millisecond, rtt*2))
+				c.updateCruiseRate()
+				c.updateFecForRandomLoss()
+				break
+			}
 		}
 		c.FecRatio = 0
 		c.RandomLoss = 0
@@ -1087,28 +1165,35 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 			c.updateFecForRandomLoss()
 		}
 	}
+	}
 
-	// Update per-lane inflight BDP cap: 2.4-2.6x BDP keeps 500 Mbps x 210ms WAN pipes 100% saturated,
-	// while tightening immediately to 1.25-1.5x BDP during real bufferbloat (CCDrain / effQ >= qHigh)!
+	// Update per-lane inflight BDP cap: anchor to true wire BDP = BtlBw/(1-RandomLoss) so
+	// high-BDP WAN pipes stay 100% saturated while preventing single lanes from dumping 5+ MB
+	// inflight and blowing a 110ms peering router queue!
 	if !c.TrialMode {
-		refBw := max(c.BtlBw, c.EffectivePacingRate()*0.85)
+		wireBw := c.BtlBw / (1.0 - min(c.RandomLoss, 0.48))
+		effPace := c.EffectivePacingRate()
+		refBw := min(effPace*1.05, max(c.BtlBw, wireBw))
+		if refBw < effPace*0.75 {
+			refBw = effPace * 0.75
+		}
 		if effQ >= qHigh && delivRate > minLaneRateBytes && delivRate < refBw {
 			refBw = max(delivRate*1.15, c.BtlBw*0.65)
 		}
 		bdp := refBw * max(0.04, rtt.Seconds())
-		gainCap := 2.4
+		gainCap := 1.85
 		if c.State == CCStartup {
-			gainCap = 2.6
+			gainCap = 2.10
 		} else if c.State == CCDrain || c.capProbing {
-			gainCap = 1.25
+			gainCap = 1.20
 		} else if c.State == CCPolicerLock {
-			gainCap = 1.5
+			gainCap = 1.50
 		} else if effQ >= qHigh {
-			gainCap = 1.5
+			gainCap = 1.35
 		} else if c.State == CCProbeBW && c.LossRate < 0.04 {
-			gainCap = 2.6
+			gainCap = 2.20
 		}
-		c.InflightCap = int64(max(128*1024, min(20*1024*1024, bdp*gainCap)))
+		c.InflightCap = int64(max(128*1024, min(14*1024*1024, bdp*gainCap)))
 	}
 
 	if !appLimited {
@@ -1123,12 +1208,24 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 	c.roundLostPkts = 0
 }
 
+func (c *LaneCC) decayRandomLossOnQueue(factor float64) {
+	floor := 0.0
+	if c.moodN >= 3 && c.moodMean >= 0.03 {
+		floor = min(0.35, c.moodMean*0.75)
+	}
+	c.RandomLoss = max(floor, c.RandomLoss*factor)
+	if c.RandomLoss < 0.01 {
+		c.RandomLoss = 0
+	}
+}
+
 func (c *LaneCC) enterPolicerLock(now time.Time, delivRate float64, rtt time.Duration) {
 	c.State = CCPolicerLock
 	c.probingUp = false
+	c.policerLossRounds = 0
 	// Snap directly to measured delivered rate (never retain stale pre-policer burst prevDelivRate!).
-	if delivRate > minLaneRateBytes {
-		c.BtlBw = delivRate
+	if delivRate > 0 {
+		c.BtlBw = max(float64(minLaneRateBytes), delivRate)
 	}
 	c.bwFilter.Reset(c.BtlBw, c.Round)
 	c.PacingRate = max(minLaneRateBytes, c.BtlBw*0.98)
@@ -1140,32 +1237,41 @@ func (c *LaneCC) enterPolicerLock(now time.Time, delivRate float64, rtt time.Dur
 }
 
 func (c *LaneCC) updateCruiseRate() {
-	// Near-uncapped non-congestion random loss compensation (up to 65% loss -> 2.85x),
-	// guarded by forward OWD queue & cap-knee checks!
-	comp := 1.0 / (1.0 - min(c.RandomLoss, 0.65))
+	// Cap random-loss pacing compensation at p<=48% (1.92x max) so zero-queue peering shapers
+	// on 40%+ loss links NEVER enter a 60%->2.5x->720M->62% positive-feedback overflow spiral!
+	comp := 1.0 / (1.0 - min(c.RandomLoss, 0.48))
 	gain := 1.03
 	if c.probingUp {
-		if c.RandomLoss >= 0.03 || c.BtlBw >= 4*1e6 {
-			// On lossy or already high-speed (>=32 Mbps/lane) links, probe in clean +12..22% steps
-			// so we hug the exact physical capacity knee without slamming +80% into overshoot drops!
+		if c.EffectiveQueueDelay() >= max(10*time.Millisecond, c.MinRTT/10) {
+			// Mild queue present -> probe cautiously (+8..16%) without building bufferbloat.
 			switch c.consecProbeGrow {
 			case 0:
-				gain = 1.12
+				gain = 1.08
 			case 1:
-				gain = 1.18
+				gain = 1.12
 			default:
+				gain = 1.16
+			}
+		} else if c.EffectiveQueueDelay() < 8*time.Millisecond && c.LossRate <= c.RandomLoss+0.05 {
+			// Zero standing queue & steady baseline loss -> brisk ProbeBW ramp (+24..52%) for wide 600-1000M pipes
+			// (guarded by session aggCeil = 1.25x whenever a shallow buffer has recently been seen!).
+			switch c.consecProbeGrow {
+			case 0:
 				gain = 1.24
+			case 1:
+				gain = 1.38
+			default:
+				gain = 1.52
 			}
 		} else {
+			// Light queue or mild excess loss -> probe cleanly (+16..32%) without queue blowups!
 			switch c.consecProbeGrow {
 			case 0:
-				gain = 1.18
+				gain = 1.16
 			case 1:
-				gain = 1.35
-			case 2:
-				gain = 1.55
+				gain = 1.24
 			default:
-				gain = 1.80
+				gain = 1.32
 			}
 		}
 	}
@@ -1173,9 +1279,13 @@ func (c *LaneCC) updateCruiseRate() {
 }
 
 func (c *LaneCC) updateFecForRandomLoss() {
+	if c.capProbing {
+		c.FecRatio = 0
+		return
+	}
 	eff := c.RandomLoss
-	if c.State != CCPolicerLock && c.LossRate > eff {
-		qHigh := max(35*time.Millisecond, c.MinRTT/3)
+	if !c.capLocked && c.State != CCPolicerLock && c.LossRate > eff {
+		qHigh := min(40*time.Millisecond, max(22*time.Millisecond, c.MinRTT/5))
 		if c.EffectiveQueueDelay() < qHigh {
 			// Cap FecRatio basis to smooth baseline loss rather than transient overshoot spikes.
 			eff = min(c.LossRate, max(c.RandomLoss*1.35, 0.08))
@@ -1396,9 +1506,18 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 	}
 
 	if len(active) == 1 {
-		active[0].CC.AggCap = 0
-		active[0].CC.Quarantined = false
-		dec.RecommendedFec = active[0].CC.FecRatio
+		c := active[0].CC
+		c.Quarantined = false
+		if c.capProbing || c.capLocked {
+			if ceilingBps > 0 {
+				c.AggCap = max(float64(minLaneRateBytes), ceilingBps)
+			}
+		} else if ceilingBps > 0 && c.PacingRate > ceilingBps {
+			c.AggCap = max(float64(minLaneRateBytes), ceilingBps)
+		} else {
+			c.AggCap = 0
+		}
+		dec.RecommendedFec = c.FecRatio
 		return dec
 	}
 
@@ -1427,7 +1546,7 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 		if c.State == CCPolicerLock {
 			policedCnt++
 		}
-		qThresh := max(25*time.Millisecond, c.MinRTT/4)
+		qThresh := min(24*time.Millisecond, max(14*time.Millisecond, c.MinRTT/10))
 		if q >= qThresh {
 			queuedCnt++
 		}
@@ -1452,30 +1571,45 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 
 	if hasProvenLoss {
 		for _, l := range active {
-			if !l.IsTCP && (l.CC.FastDecided >= 10 || l.CC.DeliveredBytes >= 16*1024) && l.CC.EffectiveLoss() <= minLoss+0.05 {
+			// Require >= 40 decided packets (full statistical sample, never 10 lucky packets on a brand-new
+			// rotated lane!) to count as a proven clean ECMP winner!
+			if !l.IsTCP && (l.CC.FastDecided >= 40 || l.CC.DeliveredBytes >= 64*1024) && l.CC.EffectiveLoss() <= minLoss+0.05 {
 				cleanCount++
 			}
 		}
 	}
 
-	// Mark lanes with SessionHighBw once aggregate session delivery/capacity proves >= 40 Mbps (5 MB/s)
-	// across sibling lanes -> prevents individual lanes on 8-16 lane WAN pipes from falsely tripping
-	// low-rate CCPolicerLock or false RotateQoS!
-	sessionHighBw := sumDeliv >= 5*1e6
+	// If any active lane already proved genuine backbone random loss (escaped CCPolicerLock),
+	// propagate ProvenRandomLoss across siblings and release any lanes still stuck in CCPolicerLock
+	// so Coordinate Case 1 never traps siblings in a low-rate 0%-FEC spiral (works at any bandwidth).
+	anyProvenRandom := false
 	for _, l := range active {
-		if l.CC.SessionHighBw {
-			sessionHighBw = true
+		if l.CC.ProvenRandomLoss {
+			anyProvenRandom = true
 			break
 		}
 	}
-	if sessionHighBw {
+	if anyProvenRandom {
 		for _, l := range active {
-			l.CC.SessionHighBw = true
+			l.CC.ProvenRandomLoss = true
+			if l.CC.State == CCPolicerLock {
+				l.CC.State = CCProbeBW
+				l.CC.policerStrikes = 0
+				l.CC.policerLossRounds = 0
+				l.CC.AggCap = 0
+				if l.CC.BtlBw < l.CC.InitialRate {
+					l.CC.BtlBw = l.CC.InitialRate
+					l.CC.bwFilter.Reset(l.CC.BtlBw, l.CC.Round)
+				}
+				l.CC.updateCruiseRate()
+				l.CC.updateFecForRandomLoss()
+			}
 		}
 	}
 
-	// Case 1: Correlated shared HARD POLICER across >= 50% of active lanes (minimum 2 lanes),
-	// OR >= 2 policed lanes on a low-BW (<32 Mbps) link experiencing >= 25% average loss!
+	// Case 1: Correlated shared HARD POLICER across >= 50% of active lanes (minimum 2 lanes).
+	// Never engage if any lane proved genuine backbone random loss (sharedCap in Session handles
+	// multi-lane shared hard caps cleanly without disabling Stripe RLNC on high-loss WANs!).
 	activePolicedCnt := 0
 	sumLoss := 0.0
 	for _, l := range active {
@@ -1485,7 +1619,7 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 		sumLoss += l.CC.EffectiveLoss()
 	}
 	avgLoss := sumLoss / float64(len(active))
-	if activePolicedCnt >= 2 && (activePolicedCnt*2 >= len(active) || (!sessionHighBw && sumDeliv < 4*1e6 && avgLoss >= 0.25)) {
+	if !anyProvenRandom && activePolicedCnt >= 2 && activePolicedCnt*2 >= len(active) {
 		dec.SharedBottleneck = true
 		// Give 10% headroom when policed lanes are running clean (<3% loss) so CCPolicerLock can
 		// climb smoothly up to the exact policer cap (e.g. 9.5 -> 10.4 Mbps) instead of getting trapped!
@@ -1540,18 +1674,45 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 		dec.SharedQueue = true
 	}
 
+	// Also track provenMinLoss strictly across well-sampled lanes (>=40 decided pkts & smoothed LossRate)
+	// so a single lucky 10-packet new lane on a high-loss link NEVER falsely triggers
+	// clean-winner quarantine of 7 healthy high-throughput lanes!
+	provenMinLoss := 1.0
+	provenCleanCount := 0
+	for _, l := range active {
+		c := l.CC
+		if !l.IsTCP && c.FastDecided >= 40 && (c.LossRate > 0 || c.DeliveredBytes >= 64*1024) {
+			el := c.EffectiveLoss()
+			if el < provenMinLoss {
+				provenMinLoss = el
+			}
+		}
+	}
+	if provenMinLoss < 0.12 {
+		for _, l := range active {
+			c := l.CC
+			if !l.IsTCP && c.FastDecided >= 40 && (c.LossRate > 0 || c.DeliveredBytes >= 64*1024) && c.EffectiveLoss() <= provenMinLoss+0.05 {
+				provenCleanCount++
+			}
+		}
+	}
+
 	// Case 1c: Quarantine ONLY persistently broken ECMP outlier lanes (smoothed LossRate >= 28%
-	// AND low throughput vs best sibling) when genuinely clean (<12% loss) sibling paths exist!
-	// Never quarantine a high-throughput lane on a transient FastLoss congestion burst!
+	// AND low throughput vs best sibling) when genuinely proven clean (<12% loss, >=40 pkts) sibling paths exist!
+	// On extreme >=30%-average-loss links, require >=2 proven clean lanes before quarantining siblings!
 	const quarantineRate = 192 * 1024 // tiny probe trickle while awaiting replacement
 	sumCleanPace := 0.0
 	cleanOrUnproven := 0
+	minCleanNeeded := 1
+	if avgLoss >= 0.30 {
+		minCleanNeeded = 2
+	}
 	for _, l := range active {
 		c := l.CC
 		el := c.EffectiveLoss()
-		isOutlier := !l.IsTCP && hasProvenLoss && cleanCount >= 1 && minLoss < 0.12 &&
-			(c.FastDecided >= 16 || c.DeliveredBytes >= 32*1024) &&
-			(l.RetirePending || (c.LossRate >= 0.28 && el > minLoss+0.25 && el >= 0.38 && (bestBw <= 0 || c.LastDelivBW < bestBw*0.60)))
+		isOutlier := !l.IsTCP && provenCleanCount >= minCleanNeeded && provenMinLoss < 0.12 &&
+			(c.FastDecided >= 40 || c.DeliveredBytes >= 64*1024) &&
+			(l.RetirePending || (c.LossRate >= 0.28 && el > provenMinLoss+0.25 && el >= 0.38 && (bestBw <= 0 || c.LastDelivBW < bestBw*0.60)))
 		c.Quarantined = isOutlier
 		if isOutlier {
 			c.AggCap = max(float64(minLaneRateBytes), quarantineRate)
@@ -1561,7 +1722,23 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 		}
 	}
 
-	// Enforce process-wide ceilingBps proportionally across active non-quarantined lanes.
+	// Enforce process-wide ceilingBps proportionally across active non-quarantined lanes,
+	// with a per-lane anti-hog cap (<=1.85x fair share when >=4 lanes share a ceiling) so no single
+	// lane can spike to 215 Mbps and blow a 110ms per-flow router queue while siblings cruise smoothly!
+	maxFairLane := 0.0
+	if ceilingBps > 0 && cleanOrUnproven >= 4 {
+		maxFairLane = (ceilingBps / float64(cleanOrUnproven)) * 1.85
+		sumCleanPace = 0
+		for _, l := range active {
+			if !l.CC.Quarantined {
+				p := l.CC.PacingRate
+				if p > maxFairLane {
+					p = maxFairLane
+				}
+				sumCleanPace += p
+			}
+		}
+	}
 	scale := 1.0
 	if ceilingBps > 0 && sumCleanPace > ceilingBps {
 		scale = ceilingBps / sumCleanPace
@@ -1575,8 +1752,20 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 		if l.CC.Quarantined {
 			continue
 		}
-		if scale < 1.0 {
-			l.CC.AggCap = max(float64(minLaneRateBytes), l.CC.PacingRate*scale)
+		effP := l.CC.PacingRate
+		capped := false
+		if maxFairLane > 0 && effP > maxFairLane {
+			effP = maxFairLane
+			capped = true
+		}
+		if l.CC.capProbing || l.CC.capLocked {
+			// Preserve coordinator-owned shared-cap AggCap strictly (never wipe to 0 when sumPace == ceilingBps!).
+			if ceilingBps > 0 && cleanOrUnproven > 0 {
+				fairCap := ceilingBps / float64(cleanOrUnproven)
+				l.CC.AggCap = max(float64(minLaneRateBytes), min(effP*scale, fairCap))
+			}
+		} else if scale < 1.0 || capped {
+			l.CC.AggCap = max(float64(minLaneRateBytes), effP*scale)
 		} else {
 			l.CC.AggCap = 0
 		}
@@ -1596,7 +1785,15 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 		dec.RecommendedFec = fecVals[idx]
 	}
 	if queuedCnt*4 >= len(active)*3 {
-		dec.RecommendedFec = 0
+		// On clean buffered links, drop FEC to 0 while draining; on links with proven backbone
+		// random loss (>=5%), keep baseline RandomLoss FEC so draining never causes HARQ storms!
+		sumRL := 0.0
+		for _, l := range active {
+			sumRL += l.CC.RandomLoss
+		}
+		if sumRL/float64(len(active)) < 0.025 {
+			dec.RecommendedFec = 0
+		}
 	}
 
 	// Case 2: Uncorrelated single-lane blackhole / severe bad-ECMP hunting / stateful per-flow QoS throttle.
@@ -1626,12 +1823,11 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 			continue
 		} else if l.DeadPTO || (l.OldestUnackAge > max(3000*time.Millisecond, c.SRTT*8) && l.LastAckAge > max(3000*time.Millisecond, c.SRTT*8) && c.Inflight > 16*1024) {
 			score = 10.0
-		} else if hasProvenLoss && cleanCount >= 1 && minLoss < 0.12 && c.FastDecided >= 40 &&
-			c.LossRate >= 0.30 && el > minLoss+0.30 && el >= 0.42 &&
+		} else if provenCleanCount >= minCleanNeeded && provenMinLoss < 0.12 && c.FastDecided >= 40 &&
+			c.State != CCDrain && c.LossRate >= 0.30 && el > provenMinLoss+0.30 && el >= 0.42 &&
 			(bestBw <= 0 || c.LastDelivBW < bestBw*0.60) {
-			// Severe ECMP loss outlier compared to an ACTUALLY clean sibling (<12% loss), verified
-			// by smoothed round LossRate AND degraded throughput (never kills a healthy 85 Mbps lane
-			// on a transient congestion burst!).
+			// Severe ECMP loss outlier compared to proven clean sibling(s) (<12% loss), verified
+			// by smoothed round LossRate AND degraded throughput.
 			score = 6.0 + el*2.0
 			isECMP = true
 		} else if activeTxLanes >= 2 && minLoss < 0.04 && c.RandomLoss < 0.03 && c.DeliveredBytes >= 256*1024 && l.Age >= 2500*time.Millisecond &&
@@ -1654,8 +1850,10 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 			score = 4.0
 			isQoS = true
 		}
-		// Severe all-lanes-lossy discovery probe: ONLY when ALL active lanes lose >=45%!
+		// Severe all-lanes-lossy discovery probe: ONLY when ALL active lanes lose >=45%
+		// and loss is NOT caused by a shared bottleneck policer.
 		if score == 0 && hasProvenLoss && minLoss >= 0.45 && len(active) >= 2 &&
+			!dec.SharedBottleneck && activePolicedCnt == 0 &&
 			l.Age >= 8*time.Second && c.FastDecided >= 40 && el >= 0.48 {
 			score = 1.5 + el
 			isECMP = true

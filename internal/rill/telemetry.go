@@ -35,9 +35,11 @@ type ClientTelemetry struct {
 	MinRTTMs      float64         `json:"min_rtt_ms"`
 	AvgRTTMs      float64         `json:"avg_rtt_ms"`
 	LossPct       float64         `json:"loss_pct"`
-	WireTxBytes   uint64          `json:"wire_tx_bytes"`
-	WireRxBytes   uint64          `json:"wire_rx_bytes"`
-	FecRecovered  uint64          `json:"fec_recovered"`
+	WireTxBytes    uint64          `json:"wire_tx_bytes"`
+	WireRxBytes    uint64          `json:"wire_rx_bytes"`
+	PayloadTxBytes uint64          `json:"payload_tx_bytes"`
+	PayloadRxBytes uint64          `json:"payload_rx_bytes"`
+	FecRecovered   uint64          `json:"fec_recovered"`
 	CodedARQTx    uint64          `json:"coded_arq_tx"`
 	RacedPackets  uint64          `json:"raced_packets"`
 	Retransmits   uint64          `json:"retransmits"`
@@ -84,6 +86,8 @@ func (c *Client) Snapshot() ClientTelemetry {
 	out.FecPct = round1(math.Float64frombits(s.desiredFecBits.Load()) * 100)
 	out.WireTxBytes = s.Stats.WireTxBytes.Load()
 	out.WireRxBytes = s.Stats.WireRxBytes.Load()
+	out.PayloadTxBytes = s.Stats.PayloadTxBytes.Load()
+	out.PayloadRxBytes = s.Stats.PayloadRxBytes.Load()
 	out.FecRecovered = s.Stats.FecRecovered.Load()
 	out.CodedARQTx = s.Stats.CodedARQTx.Load()
 	out.RacedPackets = s.Stats.RacedPackets.Load()

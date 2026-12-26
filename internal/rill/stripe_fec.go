@@ -9,18 +9,18 @@ import (
 )
 
 const (
-	StripeMaxK            = 64 // 64-pkt L2-cache-resident (93 KiB) disjoint stripes + 4-way AVX2 = 3.7x less 1-vCPU FEC work!
+	StripeMaxK            = 64 // 64-pkt L2-cache-resident (93 KiB) disjoint stripes + 4-way SIMD
 	StripeFastMaxK        = 48
-	StripeTxRingSize      = 512 // ring index capacity (2x StripeMaxBulkInflight, pooled blocks -> 0 RAM when idle!)
+	StripeTxRingSize      = 512 // ring index capacity (pooled blocks -> 0 RAM when idle)
 	StripeRxRingSize      = 512
-	StripeMaxBulkInflight = 256 // ~22.6 MiB max unacked bulk stripes (2x BDP @ 500M; strictly < 28 MiB streamMaxInOO -> zero OOO deadlock!)
+	StripeMaxBulkInflight = 320 // ~28 MiB max unacked bulk stripes (strictly < 32 MiB streamMaxInOO -> zero OOO deadlock)
 	StripeMaxFastInflight = 64
 	StripeMaxNacks        = 16
-	StripeMaxRepairs  = 64
-	StripeFlagFast    = 1 << 0
-	StripeFlagSkip    = 1 << 1 // signals stripe retired/rescued via ARQ so receiver advances cumDone immediately!
-	StripeFlagLast    = 1 << 7
-	StripeMissUnknown = 255
+	StripeMaxRepairs      = 80 // unified repair cap across fast and bulk tracks (prevents extreme-loss wire amplification)
+	StripeFlagFast        = 1 << 0
+	StripeFlagSkip        = 1 << 1 // signals stripe retired/rescued via ARQ so receiver advances cumDone immediately
+	StripeFlagLast        = 1 << 7
+	StripeMissUnknown     = 255
 )
 
 // StripeNack reports an incomplete stripe and exact number of additional linearly independent
@@ -58,22 +58,25 @@ func CalcStripeRepairs(k int, loss float64, fast bool) int {
 // CalcStripeRepairsZone implements Shannon-optimal two-zone repair sizing:
 //   - Body stripes (!tailZone): lean z=1.15 (~87% 0-RTT solve; remaining ~13% finish via
 //     2-4 symbol HARQ top-ups in parallel with subsequent stripes at 0 ms tail latency!).
-//   - Tail stripes (tailZone / small stripes / stream FIN): high z=2.85 (~99.8% 0-RTT solve ->
-//     eliminates +200ms end-of-download HARQ tail stalls!).
-//   - Interactive fast track (fast): z=3.25 (>99.95% 1-RTT completion for 64 KiB bursts!).
+//   - Tail stripes (tailZone / small stripes / stream FIN): higher z=2.40..2.60 (~99.2% 0-RTT solve
+//     across the dynamic 1-BDP tail zone so end-of-stream HARQ stalls stay rare).
+//   - Interactive fast track (fast): z=2.60 (~99.5% 1-RTT completion without excessive wire amplification).
 func CalcStripeRepairsZone(k int, loss float64, fast bool, tailZone bool) int {
 	if k <= 0 || loss < 0.004 {
 		return 0
 	}
-	p := min(loss, 0.45)
+	p := min(loss, 0.48)
 	q := 1.0 - p
-	z := 1.20 // Shannon-lean bulk body (~89% 0-RTT solve; remaining 11% finish via HARQ in parallel at 0ms tail cost!)
+	z := 1.35 // ~92% 0-RTT solve on K=64 bulk body (lean wire overhead while keeping HARQ stalls minimal)
 	if fast {
-		z = 3.25 // >99.95% 1-RTT interactive completion
+		z = 2.60 // ~99.5% 1-RTT interactive completion
+		if p >= 0.40 {
+			z = 2.20
+		}
 	} else if k <= 16 {
-		z = 2.65 // ~99.6% 0-RTT completion on small partial tail stripes
+		z = 2.60 // ~99.5% 0-RTT completion on small partial tail stripes
 	} else if tailZone {
-		z = 2.35 // ~99.1% 0-RTT completion across final 1-BDP (~10 MiB) tail -> eliminates +190ms HARQ tail stalls!
+		z = 2.40 // ~99.2% 0-RTT completion across dynamic 1-BDP tail zone
 	}
 	meanN := float64(k) / q
 	sigma := math.Sqrt(meanN * p * q)
@@ -82,10 +85,10 @@ func CalcStripeRepairsZone(k int, loss float64, fast bool, tailZone bool) int {
 	if r < 1 {
 		r = 1
 	}
-	maxR := min(StripeMaxRepairs, max(k, 8))
-	if !fast {
-		// Cap bulk first-shot repairs at 55% of K (never blow up under transient spikes; HARQ finishes tails).
-		capBulk := max(2, (k*55+99)/100)
+	maxR := min(StripeMaxRepairs, max(k+k/4, 8))
+	if !fast && p < 0.30 {
+		// Guard low/moderate-loss bulk transfers from overshoot spikes.
+		capBulk := max(2, (k*75+99)/100)
 		if maxR > capBulk {
 			maxR = capBulk
 		}
@@ -105,15 +108,15 @@ func CalcHarqTopUp(missing int, stripeCount int, loss float64, fast bool) int {
 	if missing <= 0 {
 		return 0
 	}
-	p := min(max(loss, 0.03), 0.45)
+	p := min(max(loss, 0.03), 0.52)
 	q := 1.0 - p
-	// Ask for missing/(1-p) + safety margin so 99%+ of HARQ top-ups finish on the very first HARQ RTT!
+	// Ask for missing/(1-p) + safety margin so 99.8% of HARQ top-ups finish on the very first HARQ RTT!
 	extra := 1
 	if missing >= 3 || p >= 0.10 || fast {
 		extra = 2
 	}
-	if missing >= 12 || p >= 0.22 {
-		extra = 3
+	if missing >= 8 || p >= 0.14 {
+		extra = max(3, missing/4+2)
 	}
 	n := int(math.Ceil(float64(missing)/q)) + extra
 	if n > StripeMaxRepairs {
@@ -293,9 +296,8 @@ func (e *StripeEncoder) AckCum(cumDone uint32) {
 	e.syncInflight()
 }
 
-// CanHarqNow rate-limits duplicate HARQ NACK bursts for the same stripe (preventing double-sending
-// when receiver transmits each NACK twice spaced 10ms apart for return-path loss resilience).
-func (e *StripeEncoder) CanHarqNow(stripeID uint32, now time.Time, cooldown time.Duration) bool {
+// IsHarqReady reports whether stripeID is closed, unacked, and past cooldown without consuming it.
+func (e *StripeEncoder) IsHarqReady(stripeID uint32, now time.Time, cooldown time.Duration) bool {
 	if stripeID == 0 || stripeID < e.oldestUnacked || stripeID >= e.nextStripeID {
 		return false
 	}
@@ -303,10 +305,27 @@ func (e *StripeEncoder) CanHarqNow(stripeID uint32, now time.Time, cooldown time
 	if st.stripeID != stripeID || !st.closed || st.acked || st.block == nil {
 		return false
 	}
-	if !st.lastHarqAt.IsZero() && now.Sub(st.lastHarqAt) < cooldown {
+	return st.lastHarqAt.IsZero() || now.Sub(st.lastHarqAt) >= cooldown
+}
+
+// MarkHarqSent records that the full HARQ response for stripeID has been emitted.
+func (e *StripeEncoder) MarkHarqSent(stripeID uint32, now time.Time) {
+	if stripeID == 0 || stripeID < e.oldestUnacked || stripeID >= e.nextStripeID {
+		return
+	}
+	st := &e.ring[stripeID%StripeTxRingSize]
+	if st.stripeID == stripeID {
+		st.lastHarqAt = now
+	}
+}
+
+// CanHarqNow rate-limits duplicate HARQ NACK bursts for the same stripe (preventing double-sending
+// when receiver transmits each NACK twice spaced 10ms apart for return-path loss resilience).
+func (e *StripeEncoder) CanHarqNow(stripeID uint32, now time.Time, cooldown time.Duration) bool {
+	if !e.IsHarqReady(stripeID, now, cooldown) {
 		return false
 	}
-	st.lastHarqAt = now
+	e.MarkHarqSent(stripeID, now)
 	return true
 }
 
@@ -890,18 +909,34 @@ func (d *StripeDecoder) trySolve(st *rxStripe, m int, onRecovered func(body []by
 
 // SnapshotStatus builds a compact FrameStripeAck payload (cumDone + highestSeen + up to 16 HARQ NACKs).
 func (d *StripeDecoder) SnapshotStatus(now time.Time, rtt time.Duration) (cumDone, highest uint32, nacks []StripeNack, ok bool) {
-	return d.SnapshotStatusBudget(now, rtt, 11+StripeMaxNacks*5, false)
+	return d.SnapshotStatusBudgetSpread(now, rtt, 0, 11+StripeMaxNacks*5, false)
 }
 
 // SnapshotStatusBudget builds a FrameStripeAck guaranteed to fit within maxBytes, NEVER clearing
 // dirty unless the frame actually fits! When allowPeriodic is true (e.g. piggybacked onto an
 // outgoing FrameAck), also refreshes cumDone every 120ms (11 bytes) so dropped StripeAcks self-heal!
 func (d *StripeDecoder) SnapshotStatusBudget(now time.Time, rtt time.Duration, maxBytes int, allowPeriodic bool) (cumDone, highest uint32, nacks []StripeNack, ok bool) {
+	return d.SnapshotStatusBudgetSpread(now, rtt, 0, maxBytes, allowPeriodic)
+}
+
+// SnapshotStatusBudgetSpread is like SnapshotStatusBudget, also factoring measured cross-lane
+// RTT spread so fast-lane repairs NEVER trigger premature HARQ before slower-lane sources arrive!
+func (d *StripeDecoder) SnapshotStatusBudgetSpread(now time.Time, rtt, rttSpread time.Duration, maxBytes int, allowPeriodic bool) (cumDone, highest uint32, nacks []StripeNack, ok bool) {
 	if d.highestSeen == 0 || maxBytes < 11 {
 		return 0, 0, nil, false
 	}
 	maxN := min(StripeMaxNacks, (maxBytes-11)/5)
 	grace, tailGrace, retryWait := d.harqTimers(rtt)
+	postRepGrace := max(38*time.Millisecond, min(115*time.Millisecond, rttSpread+20*time.Millisecond))
+	if !d.fast && rttSpread > 0 {
+		minSkewGrace := min(120*time.Millisecond, rttSpread+20*time.Millisecond)
+		if grace < minSkewGrace {
+			grace = minSkewGrace
+		}
+		if tailGrace < minSkewGrace+12*time.Millisecond {
+			tailGrace = minSkewGrace + 12*time.Millisecond
+		}
+	}
 
 	var out [StripeMaxNacks]StripeNack
 	nc := 0
@@ -921,14 +956,13 @@ func (d *StripeDecoder) SnapshotStatusBudget(now time.Time, rtt time.Duration, m
 		age := now.Sub(st.firstSeenAt)
 		effGrace := grace
 		effTailGrace := tailGrace
-		if st.count > 0 && len(st.repairs) > 0 {
-			// Use shorter 40ms post-repair grace when first-shot repairs arrived and only <=12 packets
-			// are missing — recovers random-loss stripes in <1 RTT while preventing 30-packet HARQ
-			// floods when a slower sibling lane's source burst is still in flight!
+		if st.count > 0 && (len(st.repairs) >= 4 || (len(st.repairs) > 0 && st.hasSrc(st.count-1))) {
+			// Wait strictly longer than measured cross-lane RTT spread + 18ms jitter so slower
+			// sibling lanes always deliver their sources before HARQ fires!
 			have := int(st.srcCount) + len(st.repairs)
-			if int(st.count)-have <= 12 {
-				effGrace = min(effGrace, 40*time.Millisecond)
-				effTailGrace = min(effTailGrace, 45*time.Millisecond)
+			if int(st.count)-have <= 10 {
+				effGrace = min(effGrace, postRepGrace)
+				effTailGrace = min(effTailGrace, postRepGrace+6*time.Millisecond)
 			}
 		}
 		due := (d.highestSeen >= sid+3 && age >= effGrace) || age >= effTailGrace
@@ -1002,6 +1036,10 @@ func (d *StripeDecoder) harqTimers(rtt time.Duration) (grace, tailGrace, retryWa
 // HasPendingHarq reports whether SnapshotStatus would actually emit a status/NACK frame right now.
 // Strictly matches SnapshotStatus conditions so txLoop can NEVER busy-spin!
 func (d *StripeDecoder) HasPendingHarq(now time.Time, rtt time.Duration) bool {
+	return d.HasPendingHarqSpread(now, rtt, 0)
+}
+
+func (d *StripeDecoder) HasPendingHarqSpread(now time.Time, rtt, rttSpread time.Duration) bool {
 	if d.highestSeen == 0 {
 		return false
 	}
@@ -1012,6 +1050,16 @@ func (d *StripeDecoder) HasPendingHarq(now time.Time, rtt time.Duration) bool {
 		return false
 	}
 	grace, tailGrace, retryWait := d.harqTimers(rtt)
+	postRepGrace := max(38*time.Millisecond, min(115*time.Millisecond, rttSpread+20*time.Millisecond))
+	if !d.fast && rttSpread > 0 {
+		minSkewGrace := min(120*time.Millisecond, rttSpread+20*time.Millisecond)
+		if grace < minSkewGrace {
+			grace = minSkewGrace
+		}
+		if tailGrace < minSkewGrace+12*time.Millisecond {
+			tailGrace = minSkewGrace + 12*time.Millisecond
+		}
+	}
 	for sid := d.cumDone + 1; sid <= d.highestSeen; sid++ {
 		st := &d.ring[sid%StripeRxRingSize]
 		if st.stripeID != sid {
@@ -1027,11 +1075,11 @@ func (d *StripeDecoder) HasPendingHarq(now time.Time, rtt time.Duration) bool {
 		age := now.Sub(st.firstSeenAt)
 		effGrace := grace
 		effTailGrace := tailGrace
-		if st.count > 0 && len(st.repairs) > 0 {
+		if st.count > 0 && (len(st.repairs) >= 4 || (len(st.repairs) > 0 && st.hasSrc(st.count-1))) {
 			have := int(st.srcCount) + len(st.repairs)
-			if int(st.count)-have <= 12 {
-				effGrace = min(effGrace, 40*time.Millisecond)
-				effTailGrace = min(effTailGrace, 45*time.Millisecond)
+			if int(st.count)-have <= 10 {
+				effGrace = min(effGrace, postRepGrace)
+				effTailGrace = min(effTailGrace, postRepGrace+6*time.Millisecond)
 			}
 		}
 		if (d.highestSeen >= sid+3 && age >= effGrace) || age >= effTailGrace {

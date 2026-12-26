@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"sync"
@@ -1513,21 +1514,22 @@ func TestRill3_MTUGuard_StripeInflightCap_And_BufferbloatDrain(t *testing.T) {
 		})
 		return pn
 	}
-	// Send 100 large packets (1..100) followed by 3 large packets (101..103) and ACK only 103.
+	// Send 100 large packets (1..100) followed by packetLossThreshold large packets and ACK only the last.
 	// Pkt-threshold marks 1..100 lost (100 consecutive large losses, smallAckSinceLarge == 0).
-	for range 103 {
-		recordSent(1437)
+	var lastLarge uint64
+	for range 100 + packetLossThreshold {
+		lastLarge = recordSent(1437)
 	}
 	sess.processAckFrame(Frame{
 		Type:         FrameAck,
 		LaneID:       1,
-		LargestAcked: 103,
+		LargestAcked: lastLarge,
 	}, now.Add(50*time.Millisecond))
 	if got := int(lane.mtu.Load()); got != 1437 {
 		t.Fatalf("verified MTU dropped to %d on pure congestion loss (smallAckSinceLarge=0)", got)
 	}
 	// Now simulate a genuine mid-session path-MTU blackhole: 12 small packets (<=1200B) get ACKed,
-	// while 96 consecutive large packets drop before a final small packet is ACKed.
+	// while 96 consecutive large packets drop before packetLossThreshold trailing small packets are ACKed.
 	for range 12 {
 		pn := recordSent(1100)
 		sess.processAckFrame(Frame{
@@ -1539,10 +1541,11 @@ func TestRill3_MTUGuard_StripeInflightCap_And_BufferbloatDrain(t *testing.T) {
 	for range 96 {
 		recordSent(1437)
 	}
-	// Add 3 small packets so largestAcked >= lastLarge + packetLossThreshold (3).
-	recordSent(1100)
-	recordSent(1100)
-	finalSmall := recordSent(1100)
+	// Add packetLossThreshold small packets so largestAcked >= lastLarge + packetLossThreshold.
+	var finalSmall uint64
+	for range packetLossThreshold {
+		finalSmall = recordSent(1100)
+	}
 	sess.processAckFrame(Frame{
 		Type:         FrameAck,
 		LaneID:       1,
@@ -1550,5 +1553,662 @@ func TestRill3_MTUGuard_StripeInflightCap_And_BufferbloatDrain(t *testing.T) {
 	}, now.Add(120*time.Millisecond))
 	if got := int(lane.mtu.Load()); got != MinSafeDatagram {
 		t.Fatalf("expected genuine MTU blackhole (12+ small ACKs, 96+ large drops) to fall back to %d, got %d", MinSafeDatagram, got)
+	}
+}
+
+// 13. Regressions for order-independent batch FastLoss, 24-range SACK, large spread repair batching
+// (>BatchMax), random-loss mood floor, cold-start SessionHighBw/PolicerLock release, and bulk-vs-interactive gate.
+func TestRill3_HighLossWANAndSharedCapRegressions(t *testing.T) {
+	now := time.Now()
+
+	// 1. ApplyBatchFastLoss: 20% batch loss (60 acked, 15 lost) stays near 20% (never spikes to 65%+).
+	cc := NewLaneCC(40, 400, 0, now)
+	cc.FastLoss = 0.20
+	for range 10 {
+		cc.ApplyBatchFastLoss(cc.FastLoss, 60, 15)
+	}
+	if cc.FastLoss < 0.18 || cc.FastLoss > 0.22 {
+		t.Fatalf("expected order-independent FastLoss ~0.20, got %.4f", cc.FastLoss)
+	}
+
+	// 2. 24-range SACK round-trip through AppendAck / ParseFrames.
+	var wantRanges []AckRange
+	for i := range MaxAckRanges {
+		wantRanges = append(wantRanges, AckRange{Gap: uint16(1 + i%5), Len: uint16(2 + i%7)})
+	}
+	wireAck := AppendAck(nil, 3, 5000, 1000, 420, 999999, 0xAAAA5555AAAA5555, wantRanges)
+	var parsedAck Frame
+	if err := ParseFrames(wireAck, func(f Frame) error {
+		parsedAck = f
+		return nil
+	}); err != nil {
+		t.Fatalf("ParseFrames(24-range Ack) failed: %v", err)
+	}
+	if len(parsedAck.AckRanges) != MaxAckRanges {
+		t.Fatalf("expected %d AckRanges, got %d", MaxAckRanges, len(parsedAck.AckRanges))
+	}
+	for i := range MaxAckRanges {
+		if parsedAck.AckRanges[i] != wantRanges[i] {
+			t.Fatalf("AckRange[%d]=%+v want %+v", i, parsedAck.AckRanges[i], wantRanges[i])
+		}
+	}
+
+	// 3. sendStripeRepairsSpread with n > BatchMax (56 > 40) on 1 fastest lane must flush safely with zero panic.
+	_, srvID := testIdentities(t, "spread-batch")
+	sc, err := NewSessionCrypto(srvID, true, CipherAES128GCM, 77, make([]byte, 32), [12]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := NewSession(context.Background(), true, sc, SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 400})
+	defer sess.Close()
+	sentPkts := 0
+	lFast := sess.AddLane(1, 2001, nil, netip.MustParseAddrPort("127.0.0.1:42001"), false, SocketCaps{}, laneActive)
+	lSlow := sess.AddLane(2, 2002, nil, netip.MustParseAddrPort("127.0.0.1:42002"), false, SocketCaps{}, laneActive)
+	sess.stateMu.Lock()
+	lFast.cc.SRTT = 180 * time.Millisecond
+	lSlow.cc.SRTT = 215 * time.Millisecond
+	lFast.mtu.Store(1432)
+	lSlow.mtu.Store(1432)
+	lFast.railSend = func([]byte) error { sentPkts++; return nil }
+	lSlow.railSend = func([]byte) error { sentPkts++; return nil }
+	sess.stateMu.Unlock()
+
+	var sid uint32
+	for i := range 32 {
+		payload := bytes.Repeat([]byte{byte(i)}, 400)
+		sID, _, _, _ := sess.fastStripeEnc.AddSource(payload, i == 31, now)
+		sid = sID
+	}
+	sess.sendStripeRepairsSpread(0, now, sid, BatchMax+16, true)
+	if sentPkts != BatchMax+16 {
+		t.Fatalf("expected %d fast spread repair packets emitted without panic, got %d", BatchMax+16, sentPkts)
+	}
+
+	// 4. decayRandomLossOnQueue preserves proven WAN random-loss mood floor while clearing clean bufferbloat.
+	wanCC := NewLaneCC(40, 400, 0, now)
+	for range 6 {
+		wanCC.updateMood(0.20)
+	}
+	wanCC.RandomLoss = 0.22
+	wanCC.decayRandomLossOnQueue(0.55)
+	if wanCC.RandomLoss < 0.15 {
+		t.Fatalf("proven 20%% WAN random loss crushed too low on queue drain: %.3f", wanCC.RandomLoss)
+	}
+	cleanCC := NewLaneCC(40, 400, 0, now)
+	for range 6 {
+		cleanCC.updateMood(0.01)
+	}
+	cleanCC.RandomLoss = 0.08
+	cleanCC.decayRandomLossOnQueue(0.55)
+	if cleanCC.RandomLoss > 0.05 {
+		t.Fatalf("clean-link bufferbloat RandomLoss failed to decay: %.3f", cleanCC.RandomLoss)
+	}
+
+	// 5. Scale-invariant hard policer works at 100 Mbps (no hardcoded 30/40 Mbps cutoff),
+	//    and ProvenRandomLoss on any lane releases stuck CCPolicerLock siblings at any speed.
+	hiPol := NewLaneCC(160, 1000, 0, now)
+	curP := now
+	pol100 := 100e6 / 8
+	for round := range 12 {
+		step := 60 * time.Millisecond
+		sendRate := hiPol.EffectivePacingRate()
+		deliv := min(sendRate, pol100)
+		lossFrac := max(0.0, 1.0-deliv/sendRate)
+		lostPkts := int(lossFrac * 100)
+		ackedPkts := 100 - lostPkts
+		curP = curP.Add(step)
+		hiPol.MinRTT = hiPol.MinRTTFilter.Update(80*time.Millisecond, curP)
+		hiPol.SRTT, hiPol.LatestRTT = 80*time.Millisecond, 82*time.Millisecond
+		hiPol.QueueDelay = 2 * time.Millisecond
+		hiPol.roundSentBytes += uint64(sendRate * step.Seconds())
+		hiPol.roundAckBytes += uint64(deliv * step.Seconds())
+		hiPol.roundAckPkts += ackedPkts
+		hiPol.roundLostPkts += lostPkts
+		hiPol.BtlBw = hiPol.bwFilter.Update(deliv, uint64(round+1))
+		hiPol.OnRoundTick(curP, false)
+	}
+	if hiPol.State != CCPolicerLock {
+		t.Fatalf("expected scale-invariant 100 Mbps hard policer to lock, got state=%s pace=%.1f Mbps", hiPol.State, hiPol.EffectivePacingRate()*8/1e6)
+	}
+	provenLane := NewLaneCC(40, 1000, 0, now)
+	provenLane.ProvenRandomLoss = true
+	provenLane.BtlBw = 8 * 1e6
+	stuckLane := NewLaneCC(40, 1000, 0, now)
+	stuckLane.State = CCPolicerLock
+	stuckLane.BtlBw = 2 * 1e6
+	Coordinate([]LaneSnapshot{
+		{LaneID: 1, Active: true, Age: 3 * time.Second, CC: provenLane},
+		{LaneID: 2, Active: true, Age: 3 * time.Second, CC: stuckLane},
+	}, 1000*1e6/8)
+	if !stuckLane.ProvenRandomLoss || stuckLane.State != CCProbeBW {
+		t.Fatalf("expected stuck CCPolicerLock lane released when sibling proved random loss, got st=%s provenRand=%v", stuckLane.State, stuckLane.ProvenRandomLoss)
+	}
+
+	// 6. Bulk stream (>256 KiB queued or sent) must NEVER be misclassified as interactive after recentBytes decay.
+	bulkSt := newStream(sess, 9, true)
+	bulkSt.sendOff = 512 << 10
+	bulkSt.recentBytes = 0 // decayed during slow 10 Mbps upload
+	bulkSt.lastDecayAt = now
+	_, _ = bulkSt.Write(bytes.Repeat([]byte{'U'}, 4096))
+	_, _, _, isSmall, ready := bulkSt.priorityInfo(now, 200*time.Millisecond)
+	if !ready || isSmall {
+		t.Fatalf("expected 512 KiB bulk stream ready=true isSmall=false, got ready=%v isSmall=%v", ready, isSmall)
+	}
+
+	// 7. High-BW sharedCap false-lock release: a >=28 Mbps lock tightening twice with proportional delivery drop
+	//    must unlock immediately (never spiral 58M -> 8.8M across 43 seconds on 45%-loss links!).
+	hbSess := NewSession(context.Background(), true, sc, SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 1000})
+	defer hbSess.Close()
+	hl1 := hbSess.AddLane(1, 3001, nil, netip.MustParseAddrPort("127.0.0.1:43001"), false, SocketCaps{}, laneActive)
+	hl2 := hbSess.AddLane(2, 3002, nil, netip.MustParseAddrPort("127.0.0.1:43002"), false, SocketCaps{}, laneActive)
+	t0 := now
+	hbSess.stateMu.Lock()
+	hl1.cc.SRTT, hl2.cc.SRTT = 80*time.Millisecond, 80*time.Millisecond
+	hl1.cc.LastSentAt, hl2.cc.LastSentAt = t0, t0
+	hbSess.lastDataActivity.Store(t0.UnixNano())
+	hbSess.sharedCapBps = 7_000_000 // 56 Mbps false lock
+	hbSess.sharedCapInitBps = 7_000_000
+	hbSess.sharedCapBaseRand = 0.08
+	hbSess.sharedCapPrevDeliv = 4_000_000
+	hbSess.sharedCapLastAdjustAt = t0.Add(-1 * time.Second)
+	hbSess.sharedCapAccAt0 = t0.Add(-500 * time.Millisecond)
+	hbSess.sharedCapLastAt = t0.Add(-200 * time.Millisecond)
+	hbSess.stateMu.Unlock()
+	// Simulate 2 tighten windows where delivery falls proportionally (-5% each) and loss remains 40%:
+	var nextRot time.Time
+	for step := range 2 {
+		ts := t0.Add(time.Duration(step) * 600 * time.Millisecond)
+		hbSess.lastDataActivity.Store(ts.UnixNano())
+		hbSess.stateMu.Lock()
+		hl1.cc.LastSentAt, hl2.cc.LastSentAt = ts, ts
+		deliv := uint64(float64(1_800_000) * math.Pow(0.94, float64(step)))
+		hl1.cc.DeliveredBytes += deliv
+		hbSess.Stats.WireTxBytes.Add(3_000_000)
+		hbSess.Stats.PktsAcked.Add(60)
+		hbSess.Stats.PktsLost.Add(40)
+		hbSess.sharedCapLastAt = ts.Add(-200 * time.Millisecond)
+		hbSess.stateMu.Unlock()
+		hbSess.runCoordinator(ts, &nextRot, false)
+	}
+	hbSess.stateMu.Lock()
+	hbScb, hbRand := hbSess.sharedCapBps, hbSess.sharedCapProvenRandom
+	hbSess.stateMu.Unlock()
+	if hbScb != 0 || !hbRand {
+		t.Fatalf("expected high-BW sharedCap false lock released immediately, got scb=%.0f provenRand=%v", hbScb, hbRand)
+	}
+
+	// 8. Low-BW sharedCap + genuine 10% random loss self-heal: raises sharedCapBaseRand & restores cap near 10M
+	//    instead of spiraling 10M -> 1.2M!
+	lbSess := NewSession(context.Background(), false, sc, SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 1000})
+	defer lbSess.Close()
+	ll1 := lbSess.AddLane(1, 3003, nil, netip.MustParseAddrPort("127.0.0.1:43003"), false, SocketCaps{}, laneActive)
+	ll2 := lbSess.AddLane(2, 3004, nil, netip.MustParseAddrPort("127.0.0.1:43004"), false, SocketCaps{}, laneActive)
+	lbSess.stateMu.Lock()
+	ll1.cc.SRTT, ll2.cc.SRTT = 190*time.Millisecond, 190*time.Millisecond
+	ll1.cc.LastSentAt, ll2.cc.LastSentAt = t0, t0
+	lbSess.lastDataActivity.Store(t0.UnixNano())
+	lbSess.sharedCapBps = 1_250_000 // 10 Mbps hard uplink cap
+	lbSess.sharedCapInitBps = 1_250_000
+	lbSess.sharedCapBaseRand = 0.0
+	lbSess.sharedCapPrevDeliv = 1_150_000
+	lbSess.sharedCapLastAdjustAt = t0.Add(-1 * time.Second)
+	lbSess.sharedCapAccAt0 = t0.Add(-500 * time.Millisecond)
+	lbSess.sharedCapLastAt = t0.Add(-200 * time.Millisecond)
+	lbSess.stateMu.Unlock()
+	for step := range 3 {
+		ts := t0.Add(time.Duration(step) * 600 * time.Millisecond)
+		lbSess.lastDataActivity.Store(ts.UnixNano())
+		lbSess.stateMu.Lock()
+		ll1.cc.LastSentAt, ll2.cc.LastSentAt = ts, ts
+		deliv := uint64(float64(540_000) * math.Pow(0.94, float64(step))) // ~1.08 -> 1.01 -> 0.95 MB/s over 0.5s
+		ll1.cc.DeliveredBytes += deliv
+		lbSess.Stats.WireTxBytes.Add(600_000)
+		lbSess.Stats.PktsAcked.Add(90)
+		lbSess.Stats.PktsLost.Add(10) // 10% extra random loss on 10M hard policer
+		lbSess.sharedCapLastAt = ts.Add(-200 * time.Millisecond)
+		lbSess.stateMu.Unlock()
+		lbSess.runCoordinator(ts, &nextRot, false)
+	}
+	lbSess.stateMu.Lock()
+	lbScb, lbRand := lbSess.sharedCapBps, lbSess.sharedCapBaseRand
+	lbSess.stateMu.Unlock()
+	if lbScb < 1_100_000 || lbRand < 0.08 {
+		t.Fatalf("expected low-BW lossy policer self-heal (scb>=1.1M, baseRand>=0.08), got scb=%.0f baseRand=%.3f", lbScb, lbRand)
+	}
+
+	// 8b. Tightening after climbing ABOVE sharedCapInitBps on a clean 0%-loss policer must NOT raise sharedCapBaseRand!
+	cleanPolSess := NewSession(context.Background(), false, sc, SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 1000})
+	defer cleanPolSess.Close()
+	cl1 := cleanPolSess.AddLane(1, 3006, nil, netip.MustParseAddrPort("127.0.0.1:43006"), false, SocketCaps{}, laneActive)
+	cleanPolSess.stateMu.Lock()
+	cl1.cc.SRTT = 180 * time.Millisecond
+	cl1.cc.LastSentAt = t0
+	cleanPolSess.lastDataActivity.Store(t0.UnixNano())
+	cleanPolSess.sharedCapInitBps = 1_200_000
+	cleanPolSess.sharedCapBps = 1_400_000 // climbed above 1.2M cap -> policer overshoot drops!
+	cleanPolSess.sharedCapBaseRand = 0.0
+	cleanPolSess.sharedCapPrevDeliv = 1_250_000
+	cleanPolSess.sharedCapLastAdjustAt = t0.Add(-1 * time.Second)
+	cleanPolSess.sharedCapAccAt0 = t0.Add(-500 * time.Millisecond)
+	cleanPolSess.sharedCapLastAt = t0.Add(-200 * time.Millisecond)
+	cleanPolSess.stateMu.Unlock()
+	for step := range 2 {
+		ts := t0.Add(time.Duration(step) * 600 * time.Millisecond)
+		cleanPolSess.lastDataActivity.Store(ts.UnixNano())
+		cleanPolSess.stateMu.Lock()
+		cl1.cc.LastSentAt = ts
+		cl1.cc.DeliveredBytes += uint64(560_000 - step*30_000)
+		cleanPolSess.Stats.WireTxBytes.Add(700_000)
+		cleanPolSess.Stats.PktsAcked.Add(88)
+		cleanPolSess.Stats.PktsLost.Add(12)
+		cleanPolSess.sharedCapLastAt = ts.Add(-200 * time.Millisecond)
+		cleanPolSess.stateMu.Unlock()
+		cleanPolSess.runCoordinator(ts, &nextRot, false)
+	}
+	cleanPolSess.stateMu.Lock()
+	cleanBaseRand := cleanPolSess.sharedCapBaseRand
+	cleanPolSess.stateMu.Unlock()
+	if cleanBaseRand != 0 {
+		t.Fatalf("policer overshoot above sharedCapInitBps falsely raised sharedCapBaseRand=%.3f", cleanBaseRand)
+	}
+
+	// 9. checkPTO must NOT mark ptoBlackholes immediately after waking from a 4-second idle pause!
+	ptoSess := NewSession(context.Background(), true, sc, SessionOptions{Lanes: 1, InitialMbps: 80, MaxMbps: 1000})
+	defer ptoSess.Close()
+	pl := ptoSess.AddLane(1, 3005, nil, netip.MustParseAddrPort("127.0.0.1:43005"), false, SocketCaps{}, laneActive)
+	ptoSess.stateMu.Lock()
+	pl.cc.SRTT = 180 * time.Millisecond
+	pl.cc.LastSentAt = now
+	pl.txBurstStartAt = now.Add(-150 * time.Millisecond) // just woke up 150ms ago after 4s idle!
+	pl.lastRxNano.Store(now.Add(-4 * time.Second).UnixNano())
+	pl.nextPktNum = 2
+	pl.oldestUnacked = 1
+	pl.storeSent(sentSlot{
+		meta:     SentPktMeta{PktNum: 1, SentAt: now.Add(-1 * time.Second), Bytes: 1200},
+		hadItems: true,
+	})
+	ptoSess.stateMu.Unlock()
+	ptoSess.checkPTO(now)
+	ptoSess.stateMu.Lock()
+	ptoBH := pl.ptoBlackholes
+	ptoSess.stateMu.Unlock()
+	if ptoBH != 0 {
+		t.Fatalf("expected ptoBlackholes=0 on idle-wakeup burst, got %d", ptoBH)
+	}
+
+	// 10. Cold-start 45% random-loss WAN must NEVER enter CCPolicerLock death spiral,
+	//     and even if forced into CCPolicerLock at minLaneRateBytes, must exit within 2 rounds and release siblings!
+	hkCC := NewLaneCC(10, 1000, 0, now)
+	curT := now
+	for round := range 8 {
+		step := 80 * time.Millisecond
+		sendRate := hkCC.EffectivePacingRate()
+		deliv := sendRate * 0.55 // 45% pure random loss (scales proportionally with sendRate!)
+		curT = curT.Add(step)
+		hkCC.MinRTT = hkCC.MinRTTFilter.Update(76*time.Millisecond, curT)
+		hkCC.SRTT, hkCC.LatestRTT = 76*time.Millisecond, 76*time.Millisecond
+		hkCC.QueueDelay = 2 * time.Millisecond
+		hkCC.roundSentBytes += uint64(sendRate * step.Seconds())
+		hkCC.roundAckBytes += uint64(deliv * step.Seconds())
+		hkCC.roundAckPkts += 55
+		hkCC.roundLostPkts += 45
+		hkCC.BtlBw = hkCC.bwFilter.Update(deliv, uint64(round+1))
+		hkCC.OnRoundTick(curT, false)
+	}
+	if hkCC.State == CCPolicerLock {
+		t.Fatalf("cold-start 45%% random-loss WAN falsely tripped CCPolicerLock (pace=%.1f Mbps)", hkCC.EffectivePacingRate()*8/1e6)
+	}
+	// Force a lane into CCPolicerLock at minLaneRateBytes under 45% loss -> must escape within 2 rounds!
+	trapped := NewLaneCC(10, 1000, 0, now)
+	trapped.MinRTT, trapped.SRTT, trapped.LatestRTT = 76*time.Millisecond, 76*time.Millisecond, 76*time.Millisecond
+	trapped.enterPolicerLock(now, float64(minLaneRateBytes), 76*time.Millisecond)
+	trapped.policerGraceUntil = now
+	curT = now
+	for range 3 {
+		step := 100 * time.Millisecond
+		curT = curT.Add(step)
+		trapped.roundSentBytes += uint64(float64(minLaneRateBytes) * step.Seconds())
+		trapped.roundAckBytes += uint64(float64(minLaneRateBytes) * 0.55 * step.Seconds())
+		trapped.roundAckPkts += 55
+		trapped.roundLostPkts += 45
+		trapped.OnRoundTick(curT, false)
+	}
+	if trapped.State == CCPolicerLock || !trapped.ProvenRandomLoss {
+		t.Fatalf("expected trapped min-rate CCPolicerLock under 45%% loss to escape, got st=%s provenRand=%v", trapped.State, trapped.ProvenRandomLoss)
+	}
+	sibTrapped := NewLaneCC(10, 1000, 0, now)
+	sibTrapped.State = CCPolicerLock
+	sibTrapped.BtlBw = float64(minLaneRateBytes)
+	decEsc := Coordinate([]LaneSnapshot{
+		{LaneID: 1, Active: true, Age: 2 * time.Second, CC: trapped},
+		{LaneID: 2, Active: true, Age: 2 * time.Second, CC: sibTrapped},
+	}, 1000*1e6/8)
+	if decEsc.SharedBottleneck || sibTrapped.State == CCPolicerLock {
+		t.Fatalf("expected Coordinate to release all siblings once one proved random loss, got shared=%v sibSt=%s", decEsc.SharedBottleneck, sibTrapped.State)
+	}
+
+	// 11. Unified Stripe RLNC repair cap (<=80 on both fast and bulk tracks): covers 45% loss cleanly
+	//     without extreme-loss wire amplification storms.
+	bulk45 := CalcStripeRepairsZone(StripeMaxK, 0.45, false, false)
+	bulk56 := CalcStripeRepairsZone(StripeMaxK, 0.56, false, false)
+	fast45 := CalcStripeRepairsZone(StripeFastMaxK, 0.45, true, true)
+	fast56 := CalcStripeRepairsZone(StripeFastMaxK, 0.56, true, true)
+	if float64(StripeMaxK+bulk45)*0.55 < float64(StripeMaxK)+4 {
+		t.Fatalf("bulk K=64 repairs at 45%% loss too low for 0-RTT solve: r=%d", bulk45)
+	}
+	if bulk56 > StripeMaxRepairs || fast56 > StripeMaxRepairs {
+		t.Fatalf("repairs exceeded unified %d anti-amplification cap: bulk=%d fast=%d", StripeMaxRepairs, bulk56, fast56)
+	}
+	if float64(StripeFastMaxK+fast45)*0.55 < float64(StripeFastMaxK)+4 {
+		t.Fatalf("fast K=48 repairs at 45%% loss too low for 1-RTT solve: r=%d", fast45)
+	}
+
+	// 12. A single 10-packet lucky new lane on a 55%-loss WAN must NEVER quarantine 7 healthy siblings!
+	lucky := NewLaneCC(40, 1000, 0, now)
+	lucky.FastDecided, lucky.FastLoss, lucky.LossRate = 10, 0.0, 0.0
+	var hkSnaps []LaneSnapshot
+	hkSnaps = append(hkSnaps, LaneSnapshot{LaneID: 1, Active: true, Age: 2 * time.Second, CC: lucky})
+	var hkSibs []*LaneCC
+	for i := uint32(2); i <= 8; i++ {
+		c := NewLaneCC(40, 1000, 0, now)
+		c.FastDecided, c.FastLoss, c.LossRate, c.RandomLoss = 100, 0.52, 0.52, 0.52
+		c.BtlBw, c.LastDelivBW, c.PacingRate = 5*1e6, 3*1e6, 10*1e6
+		c.DeliveredBytes = 1 << 20
+		hkSibs = append(hkSibs, c)
+		hkSnaps = append(hkSnaps, LaneSnapshot{LaneID: i, Active: true, Age: 5 * time.Second, CC: c})
+	}
+	Coordinate(hkSnaps, 1000*1e6/8)
+	for i, c := range hkSibs {
+		if c.Quarantined {
+			t.Fatalf("lucky 10-packet lane falsely quarantined active 52%%-loss sibling #%d", i+2)
+		}
+	}
+
+	// 13. High-BW sharedCap dead-zone escape: a 114 Mbps lock under 3.0% steady WAN loss MUST
+	//     climb (no 2.0%-4.5% dead-zone freeze!) and auto-release once it climbs cleanly past 1.45x!
+	dzSess := NewSession(context.Background(), true, sc, SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 1000})
+	defer dzSess.Close()
+	dz1 := dzSess.AddLane(1, 3011, nil, netip.MustParseAddrPort("127.0.0.1:43011"), false, SocketCaps{}, laneActive)
+	dz2 := dzSess.AddLane(2, 3012, nil, netip.MustParseAddrPort("127.0.0.1:43012"), false, SocketCaps{}, laneActive)
+	dzSess.stateMu.Lock()
+	dz1.cc.SRTT, dz2.cc.SRTT = 150*time.Millisecond, 150*time.Millisecond
+	dz1.cc.LastSentAt, dz2.cc.LastSentAt = t0, t0
+	dzSess.lastDataActivity.Store(t0.UnixNano())
+	dzSess.sharedCapInitBps = 14_250_000 // 114 Mbps
+	dzSess.sharedCapBps = 14_250_000
+	dzSess.sharedCapBaseRand = 0.0
+	dzSess.sharedCapClimbStreak = 1
+	dzSess.sharedCapLastAdjustAt = t0.Add(-1 * time.Second)
+	dzSess.sharedCapAccAt0 = t0.Add(-900 * time.Millisecond)
+	dzSess.sharedCapLastAt = t0.Add(-200 * time.Millisecond)
+	dzSess.stateMu.Unlock()
+	for step := range 8 {
+		ts := t0.Add(time.Duration(step) * 950 * time.Millisecond)
+		dzSess.lastDataActivity.Store(ts.UnixNano())
+		dzSess.stateMu.Lock()
+		curCap := dzSess.sharedCapBps
+		if curCap == 0 {
+			dzSess.stateMu.Unlock()
+			break
+		}
+		dz1.cc.LastSentAt, dz2.cc.LastSentAt = ts, ts
+		txWin := uint64(curCap * 0.80 * 0.90)
+		delivWin := uint64(curCap * 0.76 * 0.90)
+		dz1.cc.DeliveredBytes += delivWin
+		dzSess.Stats.WireTxBytes.Add(txWin)
+		dzSess.Stats.PktsAcked.Add(97)
+		dzSess.Stats.PktsLost.Add(3) // 3.0% steady China<->US loss (previously froze scb forever!)
+		dzSess.sharedCapLastAt = ts.Add(-200 * time.Millisecond)
+		dzSess.stateMu.Unlock()
+		dzSess.runCoordinator(ts, &nextRot, false)
+	}
+	dzSess.stateMu.Lock()
+	dzScb := dzSess.sharedCapBps
+	dzSess.stateMu.Unlock()
+	if dzScb != 0 {
+		t.Fatalf("expected high-BW scb under 3%% loss to climb and auto-release, still stuck at %.1f Mbps", dzScb*8/1e6)
+	}
+
+	// 14. Buffered 24 Mbps home uplink (maxLaneQ=65ms, 65% loss, 90 Mbps pace) MUST trigger cap_probe
+	//     instead of running away for 25s with 45% FEC!
+	upSess := NewSession(context.Background(), false, sc, SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 1000})
+	defer upSess.Close()
+	ul1 := upSess.AddLane(1, 3013, nil, netip.MustParseAddrPort("127.0.0.1:43013"), false, SocketCaps{}, laneActive)
+	ul2 := upSess.AddLane(2, 3014, nil, netip.MustParseAddrPort("127.0.0.1:43014"), false, SocketCaps{}, laneActive)
+	upSess.stateMu.Lock()
+	ul1.cc.MinRTT, ul2.cc.MinRTT = 150*time.Millisecond, 150*time.Millisecond
+	ul1.cc.SRTT, ul2.cc.SRTT = 215*time.Millisecond, 215*time.Millisecond
+	ul1.cc.LatestRTT, ul2.cc.LatestRTT = 215*time.Millisecond, 215*time.Millisecond // 65ms home ONT queue!
+	ul1.cc.PacingRate, ul2.cc.PacingRate = 5_625_000, 5_625_000                    // 90 Mbps aggregate
+	ul1.cc.LastSentAt, ul2.cc.LastSentAt = t0, t0
+	upSess.lastDataActivity.Store(t0.UnixNano())
+	upSess.aggBwPrevActive = true
+	upSess.sharedCapLastAt = t0.Add(-250 * time.Millisecond)
+	upSess.stateMu.Unlock()
+	for step := range 2 {
+		ts := t0.Add(time.Duration(step) * 250 * time.Millisecond)
+		upSess.lastDataActivity.Store(ts.UnixNano())
+		upSess.stateMu.Lock()
+		ul1.cc.LastSentAt, ul2.cc.LastSentAt = ts, ts
+		ul1.cc.DeliveredBytes += 750_000 // 3.0 MB/s = 24 Mbps over 250ms
+		upSess.Stats.WireTxBytes.Add(2_250_000)
+		upSess.Stats.PktsAcked.Add(35)
+		upSess.Stats.PktsLost.Add(65) // 65% policer/buffer loss
+		upSess.sharedCapLastAt = ts.Add(-250 * time.Millisecond)
+		upSess.stateMu.Unlock()
+		upSess.runCoordinator(ts, &nextRot, false)
+	}
+	upSess.stateMu.Lock()
+	upProbing := upSess.sharedCapActive
+	upSess.stateMu.Unlock()
+	if !upProbing {
+		t.Fatal("expected buffered 24 Mbps uplink (65ms ONT queue, 65% loss, 90M pace) to trigger cap_probe")
+	}
+
+	// 15. BDP-adaptive client Stream.maxOutBuf() & dynamic aggregate 1-BDP tail zone!
+	upSess.stateMu.Lock()
+	upSess.sharedCapBps = 3_000_000 // 24 Mbps
+	upSess.stateMu.Unlock()
+	upSess.activeOutStreams.Store(4)
+	upSess.runCoordinator(t0.Add(600*time.Millisecond), &nextRot, false)
+	cliSt := newStream(upSess, 77, true)
+	if got := cliSt.maxOutBuf(); got < streamClientMinOutBuf || got > 1<<20 {
+		t.Fatalf("expected BDP-adaptive client outBuf in [256KiB, 1MiB] for 4x 24Mbps streams, got %d", got)
+	}
+	if bdp := upSess.aggBdpBytes.Load(); bdp < 500<<10 || bdp > 800<<10 {
+		t.Fatalf("expected dynamic 1-BDP ~645 KiB for 24 Mbps x 215ms, got %d", bdp)
+	}
+	srvSt := newStream(dzSess, 78, true)
+	if got := srvSt.maxOutBuf(); got != streamMaxOutBuf {
+		t.Fatalf("expected server stream outBuf=%d, got %d", streamMaxOutBuf, got)
+	}
+
+	// 16. App-limited webpage loading (e.g. loading www.speedtest.net assets at 20 Mbps while pacing=80 Mbps
+	//     with 6% WAN loss) must NEVER increment aggBwSamples to choke aggCeil to 59 Mbps, and must NEVER
+	//     exit CCStartup prematurely!
+	webSess := NewSession(context.Background(), true, sc, SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 1000})
+	defer webSess.Close()
+	wl1 := webSess.AddLane(1, 3015, nil, netip.MustParseAddrPort("127.0.0.1:43015"), false, SocketCaps{}, laneActive)
+	wl2 := webSess.AddLane(2, 3016, nil, netip.MustParseAddrPort("127.0.0.1:43016"), false, SocketCaps{}, laneActive)
+	webSess.stateMu.Lock()
+	wl1.cc.PacingRate, wl2.cc.PacingRate = 5_000_000, 5_000_000 // 80 Mbps aggregate
+	wl1.cc.SRTT, wl2.cc.SRTT = 150*time.Millisecond, 150*time.Millisecond
+	wl1.cc.LastSentAt, wl2.cc.LastSentAt = t0, t0
+	webSess.lastDataActivity.Store(t0.UnixNano())
+	webSess.aggBwPrevActive = true
+	webSess.sharedCapLastAt = t0.Add(-250 * time.Millisecond)
+	webSess.stateMu.Unlock()
+	for step := range 4 {
+		ts := t0.Add(time.Duration(step) * 250 * time.Millisecond)
+		webSess.lastDataActivity.Store(ts.UnixNano())
+		webSess.stateMu.Lock()
+		wl1.cc.LastSentAt, wl2.cc.LastSentAt = ts, ts
+		wl1.cc.DeliveredBytes += 600_000 // 2.4 MB/s = 19.2 Mbps app-limited webpage assets (<65% of 80 Mbps!)
+		webSess.Stats.WireTxBytes.Add(640_000)
+		webSess.Stats.PktsAcked.Add(140)
+		webSess.Stats.PktsLost.Add(10) // 6.7% WAN loss during app-limited webpage load
+		webSess.sharedCapLastAt = ts.Add(-250 * time.Millisecond)
+		webSess.stateMu.Unlock()
+		webSess.runCoordinator(ts, &nextRot, false)
+	}
+	webSess.stateMu.Lock()
+	webSamples := webSess.aggBwSamples
+	webSess.stateMu.Unlock()
+	if webSamples != 0 {
+		t.Fatalf("app-limited webpage load falsely poisoned aggBwSamples=%d (would choke aggCeil!)", webSamples)
+	}
+	// Per-lane OnRoundTick under 20% pacing rate and 8% WAN loss must also detect appLimited and keep CCStartup:
+	wl1.cc.roundStart = t0
+	wl1.cc.roundSentBytes = 200_000 // 800 KB/s vs 5 MB/s pace (16%!)
+	wl1.cc.roundAckBytes = 184_000
+	wl1.cc.roundAckPkts = 23
+	wl1.cc.roundLostPkts = 2 // 8% loss (>= old 5% cap!)
+	wl1.cc.OnRoundTick(t0.Add(250*time.Millisecond), false)
+	if wl1.cc.State != CCStartup {
+		t.Fatalf("app-limited lane exited CCStartup under 8%% WAN loss: state=%s", wl1.cc.State)
+	}
+
+	// 17. capProbing & capLocked state-machine invariants:
+	//     (a) During capProbing in CCStartup, OnRoundTick and Coordinate must hold AggCap strictly with 0% FEC.
+	//     (b) During capLocked with baseRand=0, policer-edge LossRate=0.12 must NEVER trigger 13.9% FEC or escape AggCap.
+	probeCC := NewLaneCC(40, 1000, 0, now)
+	probeCC.BtlBw = 5_000_000
+	probeCC.capProbing = true
+	probeCC.AggCap = 125_000
+	probeCC.PacingRate = 125_000
+	Coordinate([]LaneSnapshot{
+		{LaneID: 1, Active: true, Age: 2 * time.Second, CC: probeCC},
+	}, 125_000)
+	if probeCC.AggCap == 0 || probeCC.AggCap > 130_000 {
+		t.Fatalf("Coordinate wiped capProbing AggCap: got %.0f", probeCC.AggCap)
+	}
+	probeCC.roundStart = now
+	probeCC.roundSentBytes = 32_000
+	probeCC.roundAckBytes = 20_000
+	probeCC.roundAckPkts = 20
+	probeCC.roundLostPkts = 10
+	probeCC.OnRoundTick(now.Add(200*time.Millisecond), false)
+	if probeCC.EffectivePacingRate() > 130_000 || probeCC.FecRatio != 0 {
+		t.Fatalf("CCStartup escaped capProbing: pace=%.0f fec=%.3f", probeCC.EffectivePacingRate(), probeCC.FecRatio)
+	}
+
+	lockCC := NewLaneCC(40, 1000, 0, now)
+	lockCC.State = CCProbeBW
+	lockCC.capLocked = true
+	lockCC.RandomLoss = 0
+	lockCC.LossRate = 0.12
+	lockCC.BtlBw = 180_000
+	lockCC.AggCap = 180_000
+	lockCC.PacingRate = 180_000
+	Coordinate([]LaneSnapshot{
+		{LaneID: 1, Active: true, Age: 2 * time.Second, CC: lockCC},
+	}, 180_000)
+	if lockCC.AggCap == 0 {
+		t.Fatal("Coordinate wiped capLocked AggCap to 0")
+	}
+	lockCC.roundStart = now
+	lockCC.roundSentBytes = 36_000
+	lockCC.roundAckBytes = 31_000
+	lockCC.roundAckPkts = 22
+	lockCC.roundLostPkts = 3
+	lockCC.OnRoundTick(now.Add(200*time.Millisecond), false)
+	if lockCC.FecRatio != 0 || lockCC.EffectivePacingRate() > 185_000 {
+		t.Fatalf("capLocked lane leaked FEC or pacing on policer-edge drop: fec=%.3f pace=%.0f", lockCC.FecRatio, lockCC.EffectivePacingRate())
+	}
+
+	// 18. Application-layer goodput stats (PayloadTxBytes / PayloadRxBytes): strictly count unique
+	//     payload bytes (immune to duplicate segments, out-of-order reassembly, and wire/FEC overhead).
+	gpSess := NewSession(context.Background(), false, sc, SessionOptions{Lanes: 2, InitialMbps: 40, MaxMbps: 1000})
+	defer gpSess.Close()
+	gpSt := newStream(gpSess, 91, true)
+	gpSt.onData(500, bytes.Repeat([]byte{'B'}, 1000), false)
+	if got := gpSess.Stats.PayloadRxBytes.Load(); got != 0 {
+		t.Fatalf("out-of-order buffered bytes should not count before contiguous delivery, got %d", got)
+	}
+	gpSt.onData(500, bytes.Repeat([]byte{'B'}, 1000), false) // duplicate OOO
+	gpSt.onData(0, bytes.Repeat([]byte{'A'}, 500), false)    // fills gap -> delivers exact 1500B
+	gpSt.onData(0, bytes.Repeat([]byte{'A'}, 1500), false)   // full duplicate -> must add 0
+	if got := gpSess.Stats.PayloadRxBytes.Load(); got != 1500 {
+		t.Fatalf("expected exact deduplicated PayloadRxBytes=1500, got %d", got)
+	}
+	gpSt.peerMaxOff = 1 << 20
+	_, _ = gpSt.Write(bytes.Repeat([]byte{'C'}, 2048))
+	_, popData, _, ok := gpSt.popSend(2048)
+	if !ok || len(popData) != 2048 {
+		t.Fatalf("expected 2048B popSend, got ok=%v len=%d", ok, len(popData))
+	}
+	if got := gpSess.Stats.PayloadTxBytes.Load(); got != 2048 {
+		t.Fatalf("expected exact PayloadTxBytes=2048, got %d", got)
+	}
+	if got := gpSess.Stats.WireTxBytes.Load(); got != 0 {
+		t.Fatalf("expected WireTxBytes independent of PayloadTxBytes, got %d", got)
+	}
+
+	// 19. Multi-path Conservation of InflightCap: 8 independent lanes with 5 MiB InflightCap each
+	//     (40 MiB total) sharing a queued 300 Mbps x 190ms pipe (~7.1 MiB BDP) must be conserved
+	//     to ~1.65x wire BDP (~12-14 MiB total) so bursts don't overflow shallow peering buffers.
+	infSess := NewSession(context.Background(), true, sc, SessionOptions{Lanes: 8, InitialMbps: 80, MaxMbps: 1000})
+	defer infSess.Close()
+	var infLanes []*laneState
+	for i := uint32(1); i <= 8; i++ {
+		l := infSess.AddLane(i, 4000+uint64(i), nil, netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", 44000+i)), false, SocketCaps{}, laneActive)
+		infLanes = append(infLanes, l)
+	}
+	infSess.stateMu.Lock()
+	for _, l := range infLanes {
+		l.cc.SRTT = 190 * time.Millisecond
+		l.cc.MinRTT = 185 * time.Millisecond
+		l.cc.PacingRate = 6_000_000
+		l.cc.InflightCap = 5 << 20 // 8 x 5 MiB = 40 MiB over-summed!
+		l.cc.LastSentAt = t0
+	}
+	infSess.aggBwSamples = 4
+	infSess.aggBwBuckets[0].bps = 37_500_000 // 300 Mbps aggregate delivered
+	infSess.aggBwBuckets[0].at = t0
+	infSess.aggQueueSeenAt = t0 // shallow buffer recently observed
+	infSess.sharedCapLastAt = t0.Add(-200 * time.Millisecond)
+	infSess.stateMu.Unlock()
+	infSess.runCoordinator(t0, &nextRot, false)
+	infSess.stateMu.Lock()
+	var totalInfCap int64
+	for _, l := range infLanes {
+		totalInfCap += l.cc.InflightCap
+	}
+	infSess.stateMu.Unlock()
+	if totalInfCap > 15<<20 || totalInfCap < 9<<20 {
+		t.Fatalf("expected conserved aggregate InflightCap in [9MiB, 15MiB], got %d MiB", totalInfCap>>20)
+	}
+
+	// 20. Elastic soft-RED link (non-flat delivery growth under rising loss) must release sharedCapBps
+	//     immediately rather than throttling throughput below an elastic shaper curve.
+	redSess := NewSession(context.Background(), true, sc, SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 1000})
+	defer redSess.Close()
+	rl1 := redSess.AddLane(1, 5001, nil, netip.MustParseAddrPort("127.0.0.1:45001"), false, SocketCaps{}, laneActive)
+	rl2 := redSess.AddLane(2, 5002, nil, netip.MustParseAddrPort("127.0.0.1:45002"), false, SocketCaps{}, laneActive)
+	redSess.stateMu.Lock()
+	rl1.cc.SRTT, rl2.cc.SRTT = 76*time.Millisecond, 76*time.Millisecond
+	rl1.cc.LastSentAt, rl2.cc.LastSentAt = t0, t0
+	redSess.lastDataActivity.Store(t0.UnixNano())
+	redSess.sharedCapInitBps = 16_000_000   // 128 Mbps initial lock
+	redSess.sharedCapBps = 20_000_000       // climbed to 160 Mbps
+	redSess.sharedCapBaseRand = 0.03        // 3% low-rate loss
+	redSess.sharedCapPrevDeliv = 17_000_000 // previous 136 Mbps delivered
+	redSess.sharedCapLastAdjustAt = t0.Add(-1 * time.Second)
+	redSess.sharedCapAccAt0 = t0.Add(-500 * time.Millisecond)
+	redSess.sharedCapLastAt = t0.Add(-200 * time.Millisecond)
+	redSess.stateMu.Unlock()
+	redSess.lastDataActivity.Store(t0.UnixNano())
+	redSess.stateMu.Lock()
+	rl1.cc.DeliveredBytes += 9_300_000 // 18.6 MB/s = 148.8 Mbps delivered (+9.4% > prevDeliv AND >1.12x init!)
+	redSess.Stats.WireTxBytes.Add(10_500_000)
+	redSess.Stats.PktsAcked.Add(88)
+	redSess.Stats.PktsLost.Add(12) // 12% soft-RED loss (exceeds baseRand+4.5%)
+	redSess.stateMu.Unlock()
+	redSess.runCoordinator(t0, &nextRot, false)
+	redSess.stateMu.Lock()
+	redScb, redRand := redSess.sharedCapBps, redSess.sharedCapProvenRandom
+	redSess.stateMu.Unlock()
+	if redScb != 0 || !redRand {
+		t.Fatalf("expected elastic soft-RED link with growing delivery to release sharedCap, got scb=%.1f Mbps provenRand=%v", redScb*8/1e6, redRand)
 	}
 }

@@ -234,8 +234,9 @@ func (m *AppManager) sampleRates(now time.Time) bool {
 	var totalTx, totalRx uint64
 	for _, r := range m.runners {
 		snap := r.cli.Snapshot()
-		totalTx += snap.WireTxBytes
-		totalRx += snap.WireRxBytes
+		// Measure application-layer goodput (excluding FEC repairs, retransmits, and framing/padding overhead).
+		totalTx += snap.PayloadTxBytes
+		totalRx += snap.PayloadRxBytes
 	}
 
 	var down, up float64
@@ -498,7 +499,7 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 			Cover:           coverMode,
 			Stealth:         stealthLevel,
 			ElasticLanes:    cfg.Elastic,
-			FastOpen:        !cfg.StrictOpen,
+			FastOpen:        cfg.FastOpen && !cfg.StrictOpen,
 			RotateInterval:  rotateDur,
 			MimicServerName: cfg.SNI,
 			Stats:           false,
@@ -1161,7 +1162,7 @@ func applyDefaults(cfg *rill.ClientConfig) {
 		cfg.InitialMbps = 40
 	}
 	if cfg.MaxMbps <= 0 {
-		cfg.MaxMbps = 400
+		cfg.MaxMbps = 1000
 	}
 	if cfg.Cover == "" {
 		cfg.Cover = "mimic"

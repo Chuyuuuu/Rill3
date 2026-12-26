@@ -10,11 +10,13 @@ import (
 )
 
 const (
-	streamInitWindow = 4 << 20  // 4 MiB initial window (keeps 50+ concurrent browser streams lean, auto-tunes rapidly to 28 MiB!)
-	streamMaxWindow  = 28 << 20 // 28 MiB max auto-tuned window (>2x BDP @ 500 Mbps x 180ms)
-	streamChunkSize  = 64 << 10
-	streamMaxOutBuf  = 4 << 20  // 4 MiB per-stream write buffer
-	streamMaxInOO    = 28 << 20 // 28 MiB out-of-order reassembly cap (strictly > StripeMaxBulkInflight ~22.6 MiB -> zero OOO deadlock!)
+	streamInitWindow       = 8 << 20   // 8 MiB initial window (lazy 64 KiB pooled chunks; auto-tunes smoothly to 32 MiB)
+	streamMaxWindow        = 32 << 20  // 32 MiB max auto-tuned window (>2x BDP @ 600 Mbps x 200ms)
+	streamChunkSize        = 64 << 10
+	streamMaxOutBuf        = 8 << 20   // 8 MiB max per-stream write buffer (lazy pooled chunks)
+	streamClientMinOutBuf  = 256 << 10 // 256 KiB floor for BDP-adaptive client upload buffer
+	streamClientInitOutBuf = 512 << 10 // 512 KiB initial per-stream client upload buffer before BDP is measured
+	streamMaxInOO          = 32 << 20  // 32 MiB out-of-order reassembly cap (strictly > StripeMaxBulkInflight ~28 MiB -> zero OOO deadlock)
 )
 
 var (
@@ -30,7 +32,7 @@ type streamChunk struct {
 
 var (
 	streamChunkPool = sync.Pool{New: func() any { return new(streamChunk) }}
-	bridgeBufPool   = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
+	bridgeBufPool   = sync.Pool{New: func() any { b := make([]byte, 128<<10); return &b }}
 )
 
 func getStreamChunk() *streamChunk {
@@ -63,6 +65,7 @@ type Stream struct {
 	// Outgoing stream data awaiting transmission.
 	outChunks   []*streamChunk
 	outBytes    int
+	hasOut      bool
 	sendOff     uint64
 	peerMaxOff  uint64
 	recentBytes uint64 // decayed bytes sent recently -> SRPT / interactive stream priority!
@@ -182,6 +185,10 @@ func (st *Stream) onReset(err error) {
 	}
 	st.outChunks = nil
 	st.outBytes = 0
+	if st.hasOut {
+		st.hasOut = false
+		st.session.activeOutStreams.Add(-1)
+	}
 	if err == errSessionClosed {
 		st.freeInChunksLocked()
 	}
@@ -248,17 +255,22 @@ func (st *Stream) onData(offset uint64, data []byte, fin bool) {
 	}
 
 	if offset == st.recvNext {
+		prevNext := st.recvNext
 		if len(data) > 0 {
 			st.appendInLocked(data)
 			st.recvNext += uint64(len(data))
 		}
 		st.drainOOLocked()
+		delivered := st.recvNext - prevNext
 		if st.hasFinOff && st.recvNext >= st.finOffset {
 			st.remoteFIN = true
 		}
 		wakeChan(st.readWake)
 		st.maybeCleanupLocked()
 		st.mu.Unlock()
+		if delivered > 0 && st.session != nil {
+			st.session.Stats.PayloadRxBytes.Add(delivered)
+		}
 		return
 	}
 
@@ -407,6 +419,23 @@ func (st *Stream) Read(p []byte) (int, error) {
 	}
 }
 
+func (st *Stream) maxOutBuf() int {
+	if st.session == nil || st.session.server {
+		return streamMaxOutBuf
+	}
+	c := int(st.session.clientOutBufCap.Load())
+	if c <= 0 {
+		return streamClientInitOutBuf
+	}
+	if c < streamClientMinOutBuf {
+		return streamClientMinOutBuf
+	}
+	if c > streamMaxOutBuf {
+		return streamMaxOutBuf
+	}
+	return c
+}
+
 func (st *Stream) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
@@ -419,7 +448,8 @@ func (st *Stream) Write(p []byte) (int, error) {
 			}
 			return total, err
 		}
-		if st.outBytes >= streamMaxOutBuf {
+		maxOut := st.maxOutBuf()
+		if st.outBytes >= maxOut {
 			st.mu.Unlock()
 			select {
 			case <-st.writeWake:
@@ -428,7 +458,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 				return total, errStreamClosed
 			}
 		}
-		space := streamMaxOutBuf - st.outBytes
+		space := maxOut - st.outBytes
 		take := min(len(p), space)
 		chunkData := p[:take]
 		for len(chunkData) > 0 {
@@ -441,6 +471,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 			st.outBytes += n
 			chunkData = chunkData[n:]
 		}
+		if !st.hasOut && st.outBytes > 0 {
+			st.hasOut = true
+			st.session.activeOutStreams.Add(1)
+		}
 		p = p[take:]
 		total += take
 		st.mu.Unlock()
@@ -451,20 +485,20 @@ func (st *Stream) Write(p []byte) (int, error) {
 
 // priorityScore returns the decayed recent bytes sent by this stream (lower = higher priority),
 // remaining buffered outBytes, and whether localEOF has been reached (used for two-zone tail FEC!).
-func (st *Stream) priorityScore(now time.Time, rtt time.Duration) (recent uint64, ready bool) {
-	recent, _, _, ready = st.priorityInfo(now, rtt)
-	return recent, ready
+func (st *Stream) priorityScore(now time.Time, rtt time.Duration) (recent uint64, isSmall bool, ready bool) {
+	recent, _, _, isSmall, ready = st.priorityInfo(now, rtt)
+	return recent, isSmall, ready
 }
 
-func (st *Stream) priorityInfo(now time.Time, rtt time.Duration) (recent uint64, remOut int, eof bool, ready bool) {
+func (st *Stream) priorityInfo(now time.Time, rtt time.Duration) (recent uint64, remOut int, eof bool, isSmall bool, ready bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed || st.finQueued {
-		return 0, 0, false, false
+		return 0, 0, false, false, false
 	}
 	ready = (len(st.outChunks) > 0 && st.sendOff < st.peerMaxOff) || (len(st.outChunks) == 0 && st.localEOF)
 	if !ready {
-		return 0, 0, false, false
+		return 0, 0, false, false, false
 	}
 	if rtt < 25*time.Millisecond {
 		rtt = 25 * time.Millisecond
@@ -478,7 +512,10 @@ func (st *Stream) priorityInfo(now time.Time, rtt time.Duration) (recent uint64,
 		}
 		st.lastDecayAt = now
 	}
-	return st.recentBytes, st.outBytes, st.localEOF, true
+	// A stream is truly interactive/small ONLY when its total lifetime bytes + queued output stay <= 256 KiB;
+	// prevents an 8 MiB bulk upload on a 10 Mbps link from decaying into interactive fastTrack Stripe RLNC!
+	isSmall = st.sendOff+uint64(st.outBytes) <= 256<<10
+	return st.recentBytes, st.outBytes, st.localEOF, isSmall, true
 }
 
 // popSend pulls up to maxBytes of stream data for TX framing, respecting peer flow-control window.
@@ -536,7 +573,14 @@ func (st *Stream) popSendInto(dst []byte, maxBytes int) (offset uint64, payload 
 	}
 	st.sendOff += uint64(copied)
 	st.recentBytes += uint64(copied)
-	if st.outBytes < streamMaxOutBuf/2 {
+	if copied > 0 && st.session != nil {
+		st.session.Stats.PayloadTxBytes.Add(uint64(copied))
+	}
+	if st.hasOut && st.outBytes == 0 {
+		st.hasOut = false
+		st.session.activeOutStreams.Add(-1)
+	}
+	if st.outBytes < st.maxOutBuf()/2 {
 		wakeChan(st.writeWake)
 	}
 	if len(st.outChunks) == 0 && st.localEOF {

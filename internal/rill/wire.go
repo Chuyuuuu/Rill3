@@ -156,9 +156,11 @@ func AppendStreamReset(dst []byte, streamID uint32, code byte) []byte {
 	return dst
 }
 
+const MaxAckRanges = 24
+
 func AppendAck(dst []byte, laneID uint32, largest, cumAck uint64, delayUS, rxMonoUS uint32, bitmap uint64, ranges []AckRange) []byte {
-	if len(ranges) > 8 {
-		ranges = ranges[:8]
+	if len(ranges) > MaxAckRanges {
+		ranges = ranges[:MaxAckRanges]
 	}
 	dst = append(dst, FrameAck)
 	dst = be.AppendUint32(dst, laneID)
@@ -327,7 +329,7 @@ func AppendPadding(dst []byte, n int) []byte {
 func ParseFrames(plain []byte, fn func(Frame) error) error {
 	pos := 0
 	n := len(plain)
-	var rangeBuf [8]AckRange
+	var rangeBuf [MaxAckRanges]AckRange
 	var nackBuf [StripeMaxNacks]StripeNack
 	for pos < n {
 		kind := plain[pos]
@@ -413,7 +415,7 @@ func ParseFrames(plain []byte, fn func(Frame) error) error {
 			bitmap := be.Uint64(plain[pos+28:])
 			rc := int(plain[pos+36])
 			pos += 37
-			if rc > 8 || pos+rc*4 > n {
+			if rc > MaxAckRanges || pos+rc*4 > n {
 				return errWire
 			}
 			for i := range rc {

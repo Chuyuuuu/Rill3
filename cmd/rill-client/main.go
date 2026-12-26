@@ -99,6 +99,7 @@ type flagBag struct {
 	cover      string
 	stealth    string
 	elastic    bool
+	fastOpen   bool
 	strictOpen bool
 	rotate     time.Duration
 	iface      string
@@ -125,7 +126,7 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.StringVar(&b.psk, "psk", "", "optional extra pre-shared obfuscation key")
 	fs.IntVar(&b.lanes, "lanes", 4, "concurrent UDP lanes (1..16)")
 	fs.Float64Var(&b.initial, "initial", 40, "starting aggregate UDP send rate in Mbps")
-	fs.Float64Var(&b.mbps, "mbps", 400, "maximum aggregate UDP send rate in Mbps")
+	fs.Float64Var(&b.mbps, "mbps", 1000, "maximum aggregate UDP send rate in Mbps")
 	fs.Float64Var(&b.targetMbps, "target-mbps", 0, "optional Brutal-style floor bandwidth in Mbps (0 = pure adaptive)")
 	fs.Float64Var(&b.fecMin, "fec-min", 0, "minimum sliding-window RLNC FEC ratio (0..0.35)")
 	fs.BoolVar(&b.noFec, "no-fec", false, "disable sliding-window RLNC FEC")
@@ -133,7 +134,8 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.StringVar(&b.cover, "cover", "mimic", "outer protocol cover: mimic (Chrome QUIC + ML-KEM-768), webrtc, raw, or auto")
 	fs.StringVar(&b.stealth, "stealth", "standard", "traffic shaping level: off, standard, or high")
 	fs.BoolVar(&b.elastic, "elastic", false, "elastic lazy lane scaling (1-2 lanes idle, scales on demand)")
-	fs.BoolVar(&b.strictOpen, "strict-open", false, "wait for upstream connect confirmation before proxy reply")
+	fs.BoolVar(&b.fastOpen, "fast-open", false, "optimistically reply before upstream connect confirmation (0-RTT)")
+	fs.BoolVar(&b.strictOpen, "strict-open", false, "wait for upstream connect confirmation before proxy reply (default; overrides -fast-open)")
 	fs.DurationVar(&b.rotate, "rotate", 0, "optional proactive staggered lane rotation interval (e.g. 30s)")
 	fs.StringVar(&b.iface, "interface", "", "bind outbound UDP sockets to a specific network interface")
 	fs.BoolVar(&b.stats, "stats", false, "print periodic transport stats")
@@ -381,7 +383,7 @@ func buildClientRunner(label string, cfg rill.ClientConfig) (net.Listener, *rill
 			Cover:           coverMode,
 			Stealth:         stealthLevel,
 			ElasticLanes:    cfg.Elastic,
-			FastOpen:        !cfg.StrictOpen,
+			FastOpen:        cfg.FastOpen && !cfg.StrictOpen,
 			RotateInterval:  rotateDur,
 			MimicServerName: cfg.SNI,
 			Stats:           cfg.Stats,
@@ -472,6 +474,7 @@ func runExport(args []string, asJSON bool) {
 		Cover:       b.cover,
 		Stealth:     b.stealth,
 		Elastic:     b.elastic,
+		FastOpen:    b.fastOpen && !b.strictOpen,
 		StrictOpen:  b.strictOpen,
 		Interface:   b.iface,
 		Stats:       b.stats,
@@ -572,8 +575,12 @@ func mergeConfig(dst *rill.ClientConfig, src rill.ClientConfig) {
 	if src.Elastic {
 		dst.Elastic = true
 	}
+	if src.FastOpen {
+		dst.FastOpen = true
+	}
 	if src.StrictOpen {
 		dst.StrictOpen = true
+		dst.FastOpen = false
 	}
 	if src.Rotate != "" {
 		dst.Rotate = src.Rotate
@@ -648,8 +655,14 @@ func applyFlagOverrides(cfg *rill.ClientConfig, b *flagBag, set map[string]bool)
 	if set["elastic"] {
 		cfg.Elastic = b.elastic
 	}
+	if set["fast-open"] {
+		cfg.FastOpen = b.fastOpen
+	}
 	if set["strict-open"] {
 		cfg.StrictOpen = b.strictOpen
+		if b.strictOpen {
+			cfg.FastOpen = false
+		}
 	}
 	if set["rotate"] {
 		cfg.Rotate = b.rotate.String()
@@ -673,7 +686,7 @@ func applyConfigDefaults(cfg *rill.ClientConfig) {
 		cfg.InitialMbps = 40
 	}
 	if cfg.MaxMbps <= 0 {
-		cfg.MaxMbps = 400
+		cfg.MaxMbps = 1000
 	}
 	if cfg.Cover == "" {
 		cfg.Cover = "mimic"
