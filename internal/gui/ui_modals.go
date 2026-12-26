@@ -4,13 +4,14 @@ package gui
 
 import (
 	"fmt"
-	"image"
-	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"gioui.org/f32"
+	"gioui.org/io/key"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -25,12 +26,19 @@ import (
 func (g *guiApp) openImportModal() {
 	g.impNameEd.SetText("")
 	g.impPayloadEd.SetText("")
+	g.resetEditorAnims(&g.impNameEd, &g.impPayloadEd)
 	g.modal = modalImport
 }
 
 func (g *guiApp) openEditModal(name string, cfg *rill.ClientConfig) {
 	g.editOldName = name
 	g.editShowAdv = false
+	g.resetEditorAnims(
+		&g.edName, &g.edServer, &g.edAlternate, &g.edReality,
+		&g.edClientKey, &g.edServerPub, &g.edListen, &g.edSNI,
+		&g.edCover, &g.edTcpRail, &g.edStealth, &g.edLanes,
+		&g.edInitial, &g.edMax, &g.edTarget, &g.edPSK, &g.edIdentity,
+	)
 	g.edName.SetText(name)
 	if cfg != nil {
 		g.edServer.SetText(cfg.Server)
@@ -88,28 +96,53 @@ func (g *guiApp) openExportModal(name string) {
 }
 
 func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
-	if g.modalCancelBtn.Clicked(gtx) {
+	closing := g.modal == modalNone
+	if !closing && (g.modalCancelBtn.Clicked(gtx) || g.scrimClick.Clicked(gtx)) {
 		g.modal = modalNone
+		gtx.Execute(key.FocusCmd{Tag: nil})
+		closing = true
+	}
+
+	kind := g.modal
+	if kind == modalNone {
+		kind = g.modalShown
+	}
+	if kind == modalNone {
 		return
 	}
 
-	mT := g.modalAnim.Value(gtx, 1, 180*time.Millisecond)
-	slideY := int(math.Round(float64((1 - mT) * float32(gtx.Dp(16)))))
+	target := float32(1)
+	dur := 220 * time.Millisecond
+	ease := easeMD3Emphasized
+	if closing {
+		target = 0
+		dur = 180 * time.Millisecond
+		ease = easeMD3EmphasizedAccelerate
+	}
+	mT := g.modalAnim.ValueWith(gtx, target, dur, ease)
+	if closing && mT <= 0.01 {
+		g.modalShown = modalNone
+		return
+	}
 
-	// Backdrop scrim fades smoothly in and blocks pointer events behind modal
+	scale := lerpF32(0.92, 1.0, mT)
+	slideY := lerpF32(float32(gtx.Dp(16)), 0, mT)
+
+	// Backdrop scrim fades smoothly in on open and smoothly out on dismiss.
 	layout.Stack{Alignment: layout.Center}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			return g.scrimClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			drawScrim := func(gtx layout.Context) layout.Dimensions {
 				paint.FillShape(gtx.Ops, scaleAlpha(g.pal.Scrim, mT), clip.Rect{Max: gtx.Constraints.Max}.Op())
 				return layout.Dimensions{Size: gtx.Constraints.Max}
-			})
+			}
+			if closing {
+				return drawScrim(gtx)
+			}
+			return g.scrimClick.Layout(gtx, drawScrim)
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			if slideY > 0 {
-				defer op.Offset(image.Pt(0, slideY)).Push(gtx.Ops).Pop()
-			}
 			maxW := gtx.Dp(520)
-			if g.modal == modalConfirmDelete || g.modal == modalConfirmQuit {
+			if kind == modalConfirmDelete || kind == modalConfirmQuit {
 				maxW = gtx.Dp(380)
 			}
 			if gtx.Constraints.Max.X-gtx.Dp(48) < maxW {
@@ -120,9 +153,30 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 			gtx.Constraints.Max.X = maxW
 			gtx.Constraints.Max.Y = maxH
 
-			return roundedCard(gtx, unit.Dp(28), g.pal.Surface, func(gtx layout.Context) layout.Dimensions {
+			var cardTag any
+			bodyGtx := gtx
+			if closing {
+				bodyGtx = gtx.Disabled()
+			} else {
+				cardTag = &g.modalCardTag
+				for {
+					ev, ok := gtx.Event(pointer.Filter{
+						Target: &g.modalCardTag,
+						Kinds:  pointer.Press,
+					})
+					if !ok {
+						break
+					}
+					if pe, ok := ev.(pointer.Event); ok && pe.Kind == pointer.Press {
+						gtx.Execute(key.FocusCmd{Tag: nil})
+					}
+				}
+			}
+
+			macro := op.Record(gtx.Ops)
+			dims := roundedCardSurface(bodyGtx, unit.Dp(28), g.pal.Surface, cardTag, false, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(24), Bottom: unit.Dp(20), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					switch g.modal {
+					switch kind {
 					case modalImport:
 						return g.layoutImportModalBody(gtx)
 					case modalEdit:
@@ -153,22 +207,41 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 					}
 				})
 			})
+			call := macro.Stop()
+
+			// If a button inside the modal just closed it this frame, immediately
+			// blur any focused input and kick off the exit animation on next frame.
+			if !closing && g.modal == modalNone {
+				gtx.Execute(key.FocusCmd{Tag: nil})
+				gtx.Execute(op.InvalidateCmd{})
+			}
+
+			if mT < 0.999 {
+				center := f32.Pt(float32(dims.Size.X)*0.5, float32(dims.Size.Y)*0.5)
+				tr := op.Affine(f32.AffineId().Scale(center, f32.Pt(scale, scale)).Offset(f32.Pt(0, slideY))).Push(gtx.Ops)
+				opac := paint.PushOpacity(gtx.Ops, mT)
+				call.Add(gtx.Ops)
+				opac.Pop()
+				tr.Pop()
+			} else {
+				call.Add(gtx.Ops)
+			}
+			return dims
 		}),
 	)
-
-	if g.scrimClick.Clicked(gtx) {
-		g.modal = modalNone
-	}
 }
 
 func (g *guiApp) fieldBlock(gtx layout.Context, label string, ed *widget.Editor, hint string, mono bool, minH unit.Dp) layout.Dimensions {
+	st := g.editorState(ed)
+	focusT := st.stepFocus(gtx, gtx.Focused(ed))
+	lblCol := lerpColor(g.pal.OnSurfaceVariant, g.pal.Primary, focusT)
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return labelSingleLine(gtx, g.th, label, unit.Sp(12.5), g.pal.OnSurfaceVariant, fontMedium)
+			return labelSingleLine(gtx, g.th, label, unit.Sp(12.5), lblCol, fontMedium)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(5)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return md3EditorField(gtx, g.th, g.pal, ed, hint, mono, minH)
+			return md3EditorFieldAnimated(gtx, g.th, g.pal, ed, st, focusT, hint, mono, minH)
 		}),
 	)
 }

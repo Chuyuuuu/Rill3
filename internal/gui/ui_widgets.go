@@ -8,7 +8,10 @@ import (
 	"math"
 	"time"
 
+	"gioui.org/f32"
 	"gioui.org/font"
+	"gioui.org/io/event"
+	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -24,11 +27,38 @@ type animatedSwitch struct {
 	anim animFloat
 }
 
+type editorFieldState struct {
+	focusAnim animFloat
+	hoverAnim animFloat
+	hovered   bool
+	boxTag    struct{}
+}
+
+func (st *editorFieldState) stepFocus(gtx layout.Context, focused bool) float32 {
+	target := float32(0)
+	dur := 200 * time.Millisecond
+	if focused {
+		target = 1
+		dur = 280 * time.Millisecond
+	}
+	return st.focusAnim.ValueWith(gtx, target, dur, easeMD3Standard)
+}
+
+func (st *editorFieldState) reset() {
+	st.focusAnim.SetImmediate(0)
+	st.hoverAnim.SetImmediate(0)
+	st.hovered = false
+}
+
 func fillBackground(gtx layout.Context, col color.NRGBA) {
 	paint.FillShape(gtx.Ops, col, clip.Rect{Max: gtx.Constraints.Max}.Op())
 }
 
 func roundedCard(gtx layout.Context, radiusDp unit.Dp, bg color.NRGBA, w layout.Widget) layout.Dimensions {
+	return roundedCardSurface(gtx, radiusDp, bg, nil, false, w)
+}
+
+func roundedCardSurface(gtx layout.Context, radiusDp unit.Dp, bg color.NRGBA, tag event.Tag, passThrough bool, w layout.Widget) layout.Dimensions {
 	macro := op.Record(gtx.Ops)
 	dims := w(gtx)
 	call := macro.Stop()
@@ -36,6 +66,20 @@ func roundedCard(gtx layout.Context, radiusDp unit.Dp, bg color.NRGBA, w layout.
 	r := gtx.Dp(radiusDp)
 	rr := clip.UniformRRect(image.Rectangle{Max: dims.Size}, r)
 	paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+	if tag != nil {
+		// Register background click target in its own popped sibling clip BEFORE
+		// the child clip stack so clicks on editors/buttons inside the card do
+		// not bubble up to this card's background blur handler.
+		bgStack := rr.Push(gtx.Ops)
+		if passThrough {
+			pass := pointer.PassOp{}.Push(gtx.Ops)
+			event.Op(gtx.Ops, tag)
+			pass.Pop()
+		} else {
+			event.Op(gtx.Ops, tag)
+		}
+		bgStack.Pop()
+	}
 	stack := rr.Push(gtx.Ops)
 	call.Add(gtx.Ops)
 	stack.Pop()
@@ -207,14 +251,49 @@ func md3Radio(gtx layout.Context, pal md3Palette, active, running bool) layout.D
 	return layout.Dimensions{Size: sz}
 }
 
-func md3EditorField(gtx layout.Context, th *material.Theme, pal md3Palette, ed *widget.Editor, hint string, mono bool, minH unit.Dp) layout.Dimensions {
-	focused := gtx.Focused(ed)
-	borderCol := pal.OutlineVariant
-	borderW := float32(gtx.Dp(1))
-	if focused {
-		borderCol = pal.Primary
-		borderW = float32(gtx.Dp(2))
+func md3EditorField(gtx layout.Context, th *material.Theme, pal md3Palette, ed *widget.Editor, st *editorFieldState, hint string, mono bool, minH unit.Dp) layout.Dimensions {
+	var focusT float32
+	if st != nil {
+		focusT = st.stepFocus(gtx, gtx.Focused(ed))
+	} else if gtx.Focused(ed) {
+		focusT = 1
 	}
+	return md3EditorFieldAnimated(gtx, th, pal, ed, st, focusT, hint, mono, minH)
+}
+
+func md3EditorFieldAnimated(gtx layout.Context, th *material.Theme, pal md3Palette, ed *widget.Editor, st *editorFieldState, focusT float32, hint string, mono bool, minH unit.Dp) layout.Dimensions {
+	var hoverT float32
+	if st != nil {
+		for {
+			ev, ok := gtx.Event(pointer.Filter{
+				Target: &st.boxTag,
+				Kinds:  pointer.Enter | pointer.Leave | pointer.Cancel | pointer.Press,
+			})
+			if !ok {
+				break
+			}
+			pe, ok := ev.(pointer.Event)
+			if !ok {
+				continue
+			}
+			switch pe.Kind {
+			case pointer.Enter:
+				st.hovered = true
+			case pointer.Leave, pointer.Cancel:
+				st.hovered = false
+			case pointer.Press:
+				if !gtx.Focused(ed) {
+					gtx.Execute(key.FocusCmd{Tag: ed})
+				}
+			}
+		}
+		hoverTarget := float32(0)
+		if st.hovered && focusT < 0.99 {
+			hoverTarget = 1
+		}
+		hoverT = st.hoverAnim.Value(gtx, hoverTarget, 150*time.Millisecond)
+	}
+
 	macro := op.Record(gtx.Ops)
 	dims := layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		if minH > 0 {
@@ -238,14 +317,149 @@ func md3EditorField(gtx layout.Context, th *material.Theme, pal md3Palette, ed *
 	})
 	call := macro.Stop()
 
+	pxPerDp := gtx.Metric.PxPerDp
+	if pxPerDp <= 0 {
+		pxPerDp = 1
+	}
+	// Pure Material Design 3 Outlined Text Field tokens:
+	// flat Surface fill + crisp solid 1dp resting outline + active 2dp Primary
+	// outline sweeping symmetrically from bottom-center around all 4 rounded corners.
+	idleCol := lerpColor(pal.OutlineVariant, pal.Outline, hoverT)
+	baseW := 1.0 * pxPerDp
+	activeW := 2.0 * pxPerDp
+
 	rad := gtx.Dp(12)
 	rr := clip.UniformRRect(image.Rectangle{Max: dims.Size}, rad)
 	paint.FillShape(gtx.Ops, pal.Surface, rr.Op(gtx.Ops))
-	paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: borderW}.Op())
+
 	stack := rr.Push(gtx.Ops)
+	if st != nil {
+		pointer.CursorText.Add(gtx.Ops)
+		event.Op(gtx.Ops, &st.boxTag)
+	}
 	call.Add(gtx.Ops)
+
+	// Resting 1dp solid outline (drawn inside clipped RRect so outer edge never clips).
+	if focusT < 0.999 {
+		paint.FillShape(gtx.Ops, idleCol, clip.Stroke{Path: rr.Path(gtx.Ops), Width: baseW * 2}.Op())
+	}
+	// Active 2dp solid MD3 Primary outline: sweeps symmetrically outward from
+	// bottom-center, wraps corners, rises along both sides, and meets at top-center.
+	if focusT >= 0.999 {
+		paint.FillShape(gtx.Ops, pal.Primary, clip.Stroke{Path: rr.Path(gtx.Ops), Width: activeW * 2}.Op())
+	} else if focusT > 0.005 {
+		sweepSpec := buildRRectSweepPath(gtx.Ops, dims.Size, float32(rad), focusT)
+		paint.FillShape(gtx.Ops, pal.Primary, clip.Stroke{Path: sweepSpec, Width: activeW * 2}.Op())
+	}
 	stack.Pop()
 	return dims
+}
+
+// buildRRectSweepPath constructs two symmetric solid-stroke half-perimeters on
+// [0, sz.X] x [0, sz.Y] with corner radius r, expanding smoothly from
+// bottom-center (w/2, h) around the rounded corners and meeting at top-center (w/2, 0).
+func buildRRectSweepPath(ops *op.Ops, sz image.Point, r float32, t float32) clip.PathSpec {
+	w := float32(sz.X)
+	h := float32(sz.Y)
+	maxR := w * 0.5
+	if h*0.5 < maxR {
+		maxR = h * 0.5
+	}
+	if r > maxR {
+		r = maxR
+	}
+	if r < 0 {
+		r = 0
+	}
+
+	halfHoriz := w*0.5 - r
+	if halfHoriz < 0 {
+		halfHoriz = 0
+	}
+	vert := h - 2*r
+	if vert < 0 {
+		vert = 0
+	}
+	arcLen := float32(math.Pi*0.5) * r
+	halfPerim := halfHoriz + arcLen + vert + arcLen + halfHoriz
+	targetDist := halfPerim * t
+
+	var p clip.Path
+	p.Begin(ops)
+
+	traceHalf := func(sign float32) {
+		rem := targetDist
+		p.MoveTo(f32.Pt(w*0.5, h))
+		if rem <= 0 {
+			return
+		}
+		// 1. Bottom half-edge from center toward bottom corner
+		d := minF32(rem, halfHoriz)
+		p.LineTo(f32.Pt(w*0.5+sign*d, h))
+		rem -= d
+		if rem <= 0 {
+			return
+		}
+		// 2. Bottom corner arc (right half: CCW = -angle; left half: CW = +angle)
+		if arcLen > 0 {
+			d = minF32(rem, arcLen)
+			ang := -sign * (d / r)
+			cx := r
+			if sign > 0 {
+				cx = w - r
+			}
+			c := f32.Pt(cx, h-r)
+			p.ArcTo(c, c, ang)
+			rem -= d
+			if rem <= 0 {
+				return
+			}
+		}
+		// 3. Vertical side edge going upward
+		d = minF32(rem, vert)
+		edgeX := float32(0)
+		if sign > 0 {
+			edgeX = w
+		}
+		p.LineTo(f32.Pt(edgeX, h-r-d))
+		rem -= d
+		if rem <= 0 {
+			return
+		}
+		// 4. Top corner arc
+		if arcLen > 0 {
+			d = minF32(rem, arcLen)
+			ang := -sign * (d / r)
+			cx := r
+			if sign > 0 {
+				cx = w - r
+			}
+			c := f32.Pt(cx, r)
+			p.ArcTo(c, c, ang)
+			rem -= d
+			if rem <= 0 {
+				return
+			}
+		}
+		// 5. Top half-edge heading inward to top-center
+		d = minF32(rem, halfHoriz)
+		cornerX := r
+		if sign > 0 {
+			cornerX = w - r
+		}
+		p.LineTo(f32.Pt(cornerX-sign*d, 0))
+	}
+
+	traceHalf(1)  // right half
+	traceHalf(-1) // left half
+	return p.End()
+}
+
+func minF32(a, b float32) float32 {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // navDrawerItem renders one navigation destination (active pill background is drawn

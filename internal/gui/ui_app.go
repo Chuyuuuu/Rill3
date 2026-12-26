@@ -24,6 +24,9 @@ import (
 
 	"gioui.org/app"
 	"gioui.org/io/clipboard"
+	"gioui.org/io/event"
+	"gioui.org/io/key"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -77,13 +80,13 @@ type guiApp struct {
 	logoOp paint.ImageOp
 
 	// MD3 Animations
-	themeAnim animFloat
-	navAnim   animFloat
-	tabAnim   animFloat
-	connAnim  animFloat
-	modalAnim animFloat
-	snackAnim animFloat
-	lastModal modalKind
+	themeAnim  animFloat
+	navAnim    animFloat
+	tabAnim    animFloat
+	connAnim   animFloat
+	modalAnim  animFloat
+	snackAnim  animFloat
+	modalShown modalKind
 
 	quittingMu sync.Mutex
 	quitting   bool
@@ -136,6 +139,10 @@ type guiApp struct {
 	// Modals state
 	modal           modalKind
 	scrimClick      widget.Clickable
+	modalCardTag    struct{}
+	settingsBlurTag struct{}
+	mihomoBlurTag   struct{}
+	bgClickTag      struct{}
 	modalScroll     widget.List
 	modalCancelBtn  widget.Clickable
 	modalPrimaryBtn widget.Clickable
@@ -178,6 +185,9 @@ type guiApp struct {
 	confirmTarget string
 	pathEd        widget.Editor
 
+	// Editor focus/hover animations shared across all form inputs
+	editorAnims map[*widget.Editor]*editorFieldState
+
 	// Snackbar
 	snackMu          sync.Mutex
 	snackMsg         string
@@ -203,12 +213,13 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	}
 
 	g := &guiApp{
-		mgr:        mgr,
-		dark:       dark,
-		pal:        pal,
-		tab:        tabProxy,
-		cancelCtx:  cancel,
-		nodeClicks: make(map[string]*nodeRowWidgets),
+		mgr:         mgr,
+		dark:        dark,
+		pal:         pal,
+		tab:         tabProxy,
+		cancelCtx:   cancel,
+		nodeClicks:  make(map[string]*nodeRowWidgets),
+		editorAnims: make(map[*widget.Editor]*editorFieldState),
 	}
 	if dark {
 		g.themeAnim.SetImmediate(1)
@@ -319,7 +330,9 @@ func (g *guiApp) ensureWindow() {
 		g.th = nil
 		g.logoOp = paint.ImageOp{}
 		g.modal = modalNone
-		g.lastModal = modalNone
+		g.modalShown = modalNone
+		g.modalAnim.SetImmediate(0)
+		g.editorAnims = make(map[*widget.Editor]*editorFieldState)
 		g.winRun = false
 		if hasNativeTray() && !g.isQuitting() {
 			releaseAppFontCollection()
@@ -432,6 +445,30 @@ func (g *guiApp) switchTab(next uiTab) {
 	}
 	g.tab = next
 	g.tabAnim.SetImmediate(0)
+	g.resetEditorAnims(&g.listenEd)
+}
+
+func (g *guiApp) editorState(ed *widget.Editor) *editorFieldState {
+	if g.editorAnims == nil {
+		g.editorAnims = make(map[*widget.Editor]*editorFieldState)
+	}
+	st, ok := g.editorAnims[ed]
+	if !ok {
+		st = &editorFieldState{}
+		g.editorAnims[ed] = st
+	}
+	return st
+}
+
+func (g *guiApp) resetEditorAnims(eds ...*widget.Editor) {
+	if g.editorAnims == nil {
+		return
+	}
+	for _, ed := range eds {
+		if st, ok := g.editorAnims[ed]; ok {
+			st.reset()
+		}
+	}
 }
 
 func (g *guiApp) toggleTheme() {
@@ -483,6 +520,24 @@ func (g *guiApp) layout(gtx layout.Context) layout.Dimensions {
 
 	fillBackground(gtx, g.pal.Bg)
 
+	// Clicking empty window background blurs any focused text input so its
+	// unfocus animation plays smoothly.
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: &g.bgClickTag,
+			Kinds:  pointer.Press,
+		})
+		if !ok {
+			break
+		}
+		if pe, ok := ev.(pointer.Event); ok && pe.Kind == pointer.Press {
+			gtx.Execute(key.FocusCmd{Tag: nil})
+		}
+	}
+	bgStack := clip.Rect{Max: gtx.Constraints.Max}.Push(gtx.Ops)
+	event.Op(gtx.Ops, &g.bgClickTag)
+	bgStack.Pop()
+
 	dims := layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return g.layoutDrawer(gtx)
@@ -492,14 +547,16 @@ func (g *guiApp) layout(gtx layout.Context) layout.Dimensions {
 		}),
 	)
 
-	// Smooth modal dialog entry
-	if g.modal != g.lastModal {
-		if g.modal != modalNone {
-			g.modalAnim.SetImmediate(0)
-		}
-		g.lastModal = g.modal
-	}
+	// Smooth MD3 modal dialog entry & exit (keeps closing dialog rendered while fading out)
 	if g.modal != modalNone {
+		if g.modalShown != g.modal {
+			g.modalShown = g.modal
+			if g.modalAnim.val <= 0.01 {
+				g.modalAnim.SetImmediate(0)
+			}
+		}
+	}
+	if g.modal != modalNone || g.modalShown != modalNone {
 		g.layoutModal(gtx, state)
 	}
 
@@ -692,6 +749,7 @@ func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 		}
 	}
 	if submitListen {
+		gtx.Execute(key.FocusCmd{Tag: nil})
 		next := state.Settings
 		next.Listen = strings.TrimSpace(g.listenEd.Text())
 		if next.Listen == "" {
@@ -726,6 +784,7 @@ func (g *guiApp) triggerConfigPick(curPath string) {
 	if err != nil {
 		if errors.Is(err, errPickerUnavailable) {
 			g.pathEd.SetText(curPath)
+			g.resetEditorAnims(&g.pathEd)
 			g.modal = modalPickPath
 			g.invalidate()
 			return
