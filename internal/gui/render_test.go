@@ -4,11 +4,15 @@ package gui
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"image"
 	"image/png"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,6 +155,30 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 		r.Source().Execute(key.FocusCmd{Tag: &g.impNameEd})
 		g.editorState(&g.impNameEd).focusAnim.SetImmediate(1)
 	})
+	render("gio_light_import_sub_mode.png", false, tabProxy, "", func(g *guiApp, r *input.Router) {
+		g.openImportModal()
+		g.impMode = 1
+		g.modalShown = modalImport
+		g.modalAnim.SetImmediate(1)
+		g.impSubURLEd.SingleLine = true
+		g.impSubURLEd.Submit = true
+		g.impSubSaltEd.SingleLine = true
+		g.impSubSaltEd.Submit = true
+		r.Source().Execute(key.FocusCmd{Tag: &g.impSubURLEd})
+		g.editorState(&g.impSubURLEd).focusAnim.SetImmediate(1)
+	})
+	render("gio_dark_import_sub_mode.png", true, tabProxy, "", func(g *guiApp, r *input.Router) {
+		g.openImportModal()
+		g.impMode = 1
+		g.modalShown = modalImport
+		g.modalAnim.SetImmediate(1)
+		g.impSubURLEd.SingleLine = true
+		g.impSubURLEd.Submit = true
+		g.impSubSaltEd.SingleLine = true
+		g.impSubSaltEd.Submit = true
+		r.Source().Execute(key.FocusCmd{Tag: &g.impSubSaltEd})
+		g.editorState(&g.impSubSaltEd).focusAnim.SetImmediate(1)
+	})
 	render("gio_light_import_sweep_mid.png", false, tabProxy, "", func(g *guiApp, r *input.Router) {
 		g.openImportModal()
 		g.modalShown = modalImport
@@ -261,6 +289,10 @@ func TestEditorFieldFocusAnimation(t *testing.T) {
 	g.listenEd.SingleLine = true
 	g.listenEd.Submit = true
 	g.impNameEd.SingleLine = true
+	g.impSubURLEd.SingleLine = true
+	g.impSubURLEd.Submit = true
+	g.impSubSaltEd.SingleLine = true
+	g.impSubSaltEd.Submit = true
 	g.pathEd.SingleLine = true
 	g.pathEd.Submit = true
 	for _, ed := range []*widget.Editor{
@@ -660,5 +692,271 @@ func TestEditorFieldFocusAnimation(t *testing.T) {
 	frame(16 * time.Millisecond)
 	if got := g.pathEd.Text(); got != "~/nodes.json" {
 		t.Fatalf("typing into pathEd failed: got %q", got)
+	}
+}
+
+func TestImportModalSubscriptionURLInteraction(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgHK := makeTestNodeConfig(t, "203.0.113.10:443")
+	cfgUS := makeTestNodeConfig(t, "198.51.100.20:443")
+	uriHK, err := rill.FormatClientURI(cfgHK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uriUS, err := rill.FormatClientURI(cfgUS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundleJSON, _ := json.Marshal(rill.ClientBundle{
+		Active: "sub-hk",
+		Nodes: map[string]rill.ClientConfig{
+			"sub-hk": cfgHK,
+			"sub-us": cfgUS,
+		},
+	})
+	b64Sub := base64.StdEncoding.EncodeToString([]byte(uriUS + "#b64-us\n"))
+	const encPath = "/obfuscated-enc-sub-path-xyz"
+	const encSalt = "gui-exclusive-salt-99"
+	encBundle, err := rill.EncryptSubscription(bundleJSON, encPath, encSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blockCh := make(chan struct{})
+	cfgPath := filepath.Join(t.TempDir(), "nodes.json")
+	mgr := newAppManager(cfgPath, AppSettings{Listen: "127.0.0.1:0", Mode: "single"}, newLogBuffer(64, io.Discard))
+	mgr.subHTTPClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/bundle.json":
+				return makeHTTPResp(200, string(bundleJSON)), nil
+			case "/b64.txt":
+				return makeHTTPResp(200, b64Sub), nil
+			case encPath:
+				return makeHTTPResp(200, encBundle), nil
+			case "/fail":
+				return makeHTTPResp(502, "bad gateway"), nil
+			case "/slow":
+				select {
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				case <-blockCh:
+					return makeHTTPResp(200, uriHK+"#slow-hk\n"), nil
+				}
+			default:
+				return makeHTTPResp(404, "not found"), nil
+			}
+		}),
+	}
+	defer close(blockCh)
+
+	pal := md3Light
+	g := &guiApp{
+		mgr:         mgr,
+		th:          newMD3MaterialTheme(pal),
+		pal:         pal,
+		tab:         tabProxy,
+		nodeClicks:  make(map[string]*nodeRowWidgets),
+		editorAnims: make(map[*widget.Editor]*editorFieldState),
+	}
+	g.proxyScroll.Axis = layout.Vertical
+	g.impNameEd.SingleLine = true
+	g.impSubURLEd.SingleLine = true
+	g.impSubURLEd.Submit = true
+	g.impSubSaltEd.SingleLine = true
+	g.impSubSaltEd.Submit = true
+
+	var ops op.Ops
+	var router input.Router
+	now := time.Unix(1_700_000_000, 0)
+	frame := func(dt time.Duration) {
+		now = now.Add(dt)
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         now,
+			Constraints: layout.Exact(image.Pt(980, 660)),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Source:      router.Source(),
+		}
+		g.layout(gtx)
+		router.Frame(&ops)
+	}
+	clickAt := func(x, y float32) {
+		router.Queue(
+			pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(x, y)},
+			pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(x, y)},
+			pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(x, y)},
+		)
+	}
+	waitIdle := func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for g.isImportBusy() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if g.isImportBusy() {
+			t.Fatalf("import fetch remained busy past timeout")
+		}
+	}
+
+	// 1. Existing direct rill:// paste mode continues to work unchanged.
+	g.openImportModal()
+	g.modalShown = modalImport
+	g.modalAnim.SetImmediate(1)
+	frame(0)
+	g.impNameEd.SetText("direct-hk")
+	g.impPayloadEd.SetText(uriHK)
+	clickAt(695, 470) // "导入" button
+	frame(16 * time.Millisecond)
+	if g.modal != modalNone {
+		t.Fatalf("expected direct rill:// import to close modal, got modal=%v", g.modal)
+	}
+	frame(220 * time.Millisecond) // let exit animation complete
+	if st := mgr.BuildState(); len(st.Nodes) != 1 || st.Nodes[0].Name != "direct-hk" {
+		t.Fatalf("unexpected direct import state: %+v", st.Nodes)
+	}
+
+	// 2. Switch to "订阅链接" tab via real mouse click, type URL, and submit with Enter.
+	g.openImportModal()
+	g.modalShown = modalImport
+	g.modalAnim.SetImmediate(1)
+	frame(16 * time.Millisecond)
+
+	clickAt(690, 178) // "订阅链接" pill in modal header
+	frame(16 * time.Millisecond)
+	if g.impMode != 1 {
+		t.Fatalf("clicking 订阅链接 pill did not switch impMode to 1 (got %d)", g.impMode)
+	}
+
+	// Click subscription URL editor in Mode 1 (centered taller modal: impSubURLEd around y=227..267), type JSON bundle URL, press Enter.
+	clickAt(450, 247)
+	frame(16 * time.Millisecond)
+	frame(16 * time.Millisecond)
+	if !router.Source().Focused(&g.impSubURLEd) {
+		t.Fatalf("real click on impSubURLEd in Mode 1 failed to focus it")
+	}
+	router.Queue(
+		key.EditEvent{Text: "https://sub.example.com/bundle.json"},
+		key.Event{Name: key.NameReturn, State: key.Press},
+	)
+	frame(16 * time.Millisecond)
+	waitIdle()
+	frame(16 * time.Millisecond) // consume impCloseModal -> starts exit animation
+	if g.modal != modalNone {
+		t.Fatalf("expected subscription URL import to close modal, got modal=%v", g.modal)
+	}
+	frame(80 * time.Millisecond)
+	if g.modalShown != modalImport || !(g.modalAnim.val > 0 && g.modalAnim.val < 1) {
+		t.Fatalf("expected subscription import close to play exit animation, shown=%v anim=%v", g.modalShown, g.modalAnim.val)
+	}
+	frame(200 * time.Millisecond)
+	if st := mgr.BuildState(); len(st.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes after bundle subscription import, got %d (%+v)", len(st.Nodes), st.Nodes)
+	}
+
+	// 2b. Encrypted RILLSUB1 subscription via real clicks on impSubURLEd + impSubSaltEd:
+	// wrong salt keeps modal open with error toast, right salt decrypts & closes with exit animation.
+	g.openImportModal()
+	g.impMode = 1
+	g.modalShown = modalImport
+	g.modalAnim.SetImmediate(1)
+	frame(16 * time.Millisecond)
+
+	clickAt(450, 247) // impSubURLEd
+	frame(16 * time.Millisecond)
+	frame(16 * time.Millisecond)
+	router.Queue(key.EditEvent{Text: "https://sub.example.com" + encPath})
+	frame(16 * time.Millisecond)
+
+	clickAt(450, 320) // impSubSaltEd
+	frame(16 * time.Millisecond)
+	frame(16 * time.Millisecond)
+	if !router.Source().Focused(&g.impSubSaltEd) {
+		t.Fatalf("real click on impSubSaltEd in Mode 1 failed to focus it")
+	}
+	router.Queue(
+		key.EditEvent{Text: "bad-salt"},
+		key.Event{Name: key.NameReturn, State: key.Press},
+	)
+	frame(16 * time.Millisecond)
+	waitIdle()
+	frame(16 * time.Millisecond)
+	if g.modal != modalImport {
+		t.Fatalf("wrong salt should keep modal open, got modal=%v", g.modal)
+	}
+	if msg, _, _ := g.snackState(); !strings.Contains(msg, "解密失败") {
+		t.Fatalf("expected decrypt failure toast on wrong salt, got %q", msg)
+	}
+
+	// Replace salt with the correct exclusive salt and press Enter.
+	g.impSubSaltEd.SetText(encSalt)
+	clickAt(695, 492) // "导入" button in Mode 1
+	frame(16 * time.Millisecond)
+	waitIdle()
+	frame(16 * time.Millisecond)
+	if g.modal != modalNone {
+		t.Fatalf("correct salt encrypted import should close modal, got modal=%v", g.modal)
+	}
+	frame(220 * time.Millisecond)
+
+	// 3. Failed HTTP subscription keeps modal open and surfaces error toast.
+	g.openImportModal()
+	g.impMode = 1
+	g.modalShown = modalImport
+	g.modalAnim.SetImmediate(1)
+	frame(16 * time.Millisecond)
+	g.impSubURLEd.SetText("https://sub.example.com/fail")
+	clickAt(695, 492) // "导入" button in sub mode
+	frame(16 * time.Millisecond)
+	waitIdle()
+	frame(16 * time.Millisecond)
+	if g.modal != modalImport {
+		t.Fatalf("failed subscription fetch should keep modal open, got modal=%v", g.modal)
+	}
+	if msg, _, _ := g.snackState(); !strings.Contains(msg, "HTTP 502") {
+		t.Fatalf("expected HTTP 502 error toast, got %q", msg)
+	}
+
+	// 4. Smart auto-detection: pasting an HTTP(S) subscription URL directly in mode 0 fetches & imports it.
+	g.openImportModal()
+	g.modalShown = modalImport
+	g.modalAnim.SetImmediate(1)
+	frame(16 * time.Millisecond)
+	g.impPayloadEd.SetText("https://sub.example.com/b64.txt")
+	clickAt(695, 470)
+	frame(16 * time.Millisecond)
+	waitIdle()
+	frame(16 * time.Millisecond)
+	if g.modal != modalNone {
+		t.Fatalf("expected auto-detected subscription URL in mode 0 to close modal, got %v", g.modal)
+	}
+	frame(220 * time.Millisecond)
+	foundB64 := false
+	for _, n := range mgr.BuildState().Nodes {
+		if n.Name == "b64-us" {
+			foundB64 = true
+		}
+	}
+	if !foundB64 {
+		t.Fatalf("expected b64-us imported via mode 0 subscription URL auto-detect")
+	}
+
+	// 5. Clicking Cancel while fetching cancels the in-flight request cleanly without racing.
+	g.openImportModal()
+	g.impMode = 1
+	g.modalShown = modalImport
+	g.modalAnim.SetImmediate(1)
+	frame(16 * time.Millisecond)
+	g.impSubURLEd.SetText("https://sub.example.com/slow")
+	clickAt(695, 492)
+	frame(16 * time.Millisecond)
+	if !g.isImportBusy() {
+		t.Fatalf("expected slow fetch to mark impBusy=true")
+	}
+	clickAt(614, 492) // "取消" button while fetching
+	frame(16 * time.Millisecond)
+	waitIdle()
+	if g.modal != modalNone {
+		t.Fatalf("clicking Cancel while fetching should close modal, got %v", g.modal)
 	}
 }

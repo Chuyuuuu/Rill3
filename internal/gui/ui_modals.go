@@ -24,9 +24,13 @@ import (
 )
 
 func (g *guiApp) openImportModal() {
+	g.cancelImportFetch()
+	g.impMode = 0
 	g.impNameEd.SetText("")
 	g.impPayloadEd.SetText("")
-	g.resetEditorAnims(&g.impNameEd, &g.impPayloadEd)
+	g.impSubURLEd.SetText("")
+	g.impSubSaltEd.SetText("")
+	g.resetEditorAnims(&g.impNameEd, &g.impPayloadEd, &g.impSubURLEd, &g.impSubSaltEd)
 	g.modal = modalImport
 }
 
@@ -97,7 +101,15 @@ func (g *guiApp) openExportModal(name string) {
 
 func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 	closing := g.modal == modalNone
+	if !closing && g.modal == modalImport && g.consumeImportClose() {
+		g.modal = modalNone
+		gtx.Execute(key.FocusCmd{Tag: nil})
+		closing = true
+	}
 	if !closing && (g.modalCancelBtn.Clicked(gtx) || g.scrimClick.Clicked(gtx)) {
+		if g.modal == modalImport {
+			g.cancelImportFetch()
+		}
 		g.modal = modalNone
 		gtx.Execute(key.FocusCmd{Tag: nil})
 		closing = true
@@ -247,35 +259,139 @@ func (g *guiApp) fieldBlock(gtx layout.Context, label string, ed *widget.Editor,
 }
 
 func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
-	if g.modalPrimaryBtn.Clicked(gtx) {
-		name := strings.TrimSpace(g.impNameEd.Text())
-		payload := strings.TrimSpace(g.impPayloadEd.Text())
-		if payload == "" {
-			g.showSnack("导入内容不能为空")
-		} else {
-			added, err := g.mgr.importPayload(payload, name)
-			if err != nil {
-				g.showSnack(err.Error())
-			} else {
-				g.modal = modalNone
-				g.mgr.notifyChange()
-				g.showSnack("已导入 " + strings.Join(added, "、"))
+	busy := g.isImportBusy()
+	if !busy {
+		if g.impModeRawBtn.Clicked(gtx) {
+			g.impMode = 0
+		}
+		if g.impModeSubBtn.Clicked(gtx) {
+			g.impMode = 1
+		}
+	}
+
+	submit := g.modalPrimaryBtn.Clicked(gtx)
+	if g.impMode == 1 {
+		for {
+			ev, ok := g.impSubURLEd.Update(gtx)
+			if !ok {
+				break
+			}
+			if _, isSub := ev.(widget.SubmitEvent); isSub {
+				submit = true
+			}
+		}
+		for {
+			ev, ok := g.impSubSaltEd.Update(gtx)
+			if !ok {
+				break
+			}
+			if _, isSub := ev.(widget.SubmitEvent); isSub {
+				submit = true
 			}
 		}
 	}
 
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+	if submit && !busy {
+		name := strings.TrimSpace(g.impNameEd.Text())
+		if g.impMode == 1 {
+			subURL := strings.TrimSpace(g.impSubURLEd.Text())
+			subSalt := strings.TrimSpace(g.impSubSaltEd.Text())
+			if subURL == "" {
+				g.showSnack("订阅链接不能为空")
+			} else if !isHTTPSubscriptionURL(subURL) {
+				g.showSnack("请输入有效的 http:// 或 https:// 订阅链接")
+			} else {
+				g.startSubscriptionImport(subURL, name, subSalt)
+			}
+		} else {
+			payload := strings.TrimSpace(g.impPayloadEd.Text())
+			if payload == "" {
+				g.showSnack("导入内容不能为空")
+			} else if isHTTPSubscriptionURL(payload) {
+				g.startSubscriptionImport(payload, name, "")
+			} else {
+				added, err := g.mgr.importPayload(payload, name)
+				if err != nil {
+					g.showSnack(err.Error())
+				} else {
+					g.modal = modalNone
+					g.mgr.notifyChange()
+					g.showSnack(formatImportedSnack(added))
+				}
+			}
+		}
+	}
+
+	primaryLabel := "导入"
+	primaryBg, primaryFg := g.pal.Primary, g.pal.OnPrimary
+	if busy {
+		primaryLabel = "拉取中..."
+		primaryBg, primaryFg = g.pal.SurfaceHigh, g.pal.OnSurfaceVariant
+	}
+
+	children := []layout.FlexChild{
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return labelSingleLine(gtx, g.th, "导入节点", unit.Sp(20), g.pal.OnSurface, fontRegular)
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return labelSingleLine(gtx, g.th, "导入节点", unit.Sp(20), g.pal.OnSurface, fontRegular)
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return roundedCard(gtx, unit.Dp(20), g.pal.DrawerBg, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(3), Right: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							rawBg, rawFg := g.pal.DrawerBg, g.pal.OnSurfaceVariant
+							subBg, subFg := g.pal.DrawerBg, g.pal.OnSurfaceVariant
+							if g.impMode == 0 {
+								rawBg, rawFg = g.pal.PrimaryContainer, g.pal.OnPrimaryContainer
+							} else {
+								subBg, subFg = g.pal.PrimaryContainer, g.pal.OnPrimaryContainer
+							}
+							return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return pillButton(gtx, g.th, g.pal, &g.impModeRawBtn, "链接 / JSON", rawBg, rawFg, unit.Dp(12), unit.Dp(30))
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return pillButton(gtx, g.th, g.pal, &g.impModeSubBtn, "订阅链接", subBg, subFg, unit.Dp(12), unit.Dp(30))
+								}),
+							)
+						})
+					})
+				}),
+			)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return g.fieldBlock(gtx, "节点名称（可选）", &g.impNameEd, "留空自动命名", false, unit.Dp(40))
-		}),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return g.fieldBlock(gtx, "粘贴 rill:// 链接或 JSON 配置", &g.impPayloadEd, "rill://... 或 JSON", true, unit.Dp(120))
-		}),
+	}
+
+	if g.impMode == 1 {
+		children = append(children,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "订阅链接", &g.impSubURLEd, "https://IP:端口/混淆路径", true, unit.Dp(40))
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "专属 Salt / 解密密钥（可选）", &g.impSubSaltEd, "加密订阅必填，明文订阅留空", true, unit.Dp(40))
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return labelText(gtx, g.th, "支持 RILLSUB1 加密订阅及明文/Base64 rill:// 与 JSON；直连 IP 自签 HTTPS 仅信任加密订阅", unit.Sp(12), g.pal.OnSurfaceVariant, fontRegular)
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "节点名称（可选）", &g.impNameEd, "仅单节点生效，留空自动命名", false, unit.Dp(40))
+			}),
+		)
+	} else {
+		children = append(children,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "节点名称（可选）", &g.impNameEd, "留空自动命名", false, unit.Dp(40))
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "粘贴 rill:// 链接、JSON 或订阅链接", &g.impPayloadEd, "rill://... / JSON / https://...", true, unit.Dp(120))
+			}),
+		)
+	}
+
+	children = append(children,
 		layout.Rigid(layout.Spacer{Height: unit.Dp(20)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
@@ -284,11 +400,13 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 				}),
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return pillButton(gtx, g.th, g.pal, &g.modalPrimaryBtn, "导入", g.pal.Primary, g.pal.OnPrimary, unit.Dp(22), unit.Dp(38))
+					return pillButton(gtx, g.th, g.pal, &g.modalPrimaryBtn, primaryLabel, primaryBg, primaryFg, unit.Dp(22), unit.Dp(38))
 				}),
 			)
 		}),
 	)
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 }
 
 func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {

@@ -149,8 +149,17 @@ type guiApp struct {
 	modalAuxBtn     widget.Clickable
 
 	// Import modal
-	impNameEd    widget.Editor
-	impPayloadEd widget.Editor
+	impMode       uint8 // 0 = rill:// or JSON text, 1 = HTTP(S) subscription URL
+	impModeRawBtn widget.Clickable
+	impModeSubBtn widget.Clickable
+	impNameEd     widget.Editor
+	impPayloadEd  widget.Editor
+	impSubURLEd   widget.Editor
+	impSubSaltEd  widget.Editor
+	impMu         sync.Mutex
+	impBusy       bool
+	impCloseModal bool
+	impCancel     context.CancelFunc
 
 	// Edit modal
 	editOldName string
@@ -238,6 +247,10 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	g.listenEd.SingleLine = true
 	g.listenEd.Submit = true
 	g.impNameEd.SingleLine = true
+	g.impSubURLEd.SingleLine = true
+	g.impSubURLEd.Submit = true
+	g.impSubSaltEd.SingleLine = true
+	g.impSubSaltEd.Submit = true
 	g.pathEd.SingleLine = true
 	g.pathEd.Submit = true
 	for _, ed := range []*widget.Editor{
@@ -334,6 +347,7 @@ func (g *guiApp) ensureWindow() {
 		g.modalAnim.SetImmediate(0)
 		g.editorAnims = make(map[*widget.Editor]*editorFieldState)
 		g.winRun = false
+		g.cancelImportFetch()
 		if hasNativeTray() && !g.isQuitting() {
 			releaseAppFontCollection()
 		}
@@ -392,11 +406,86 @@ func (g *guiApp) isQuitting() bool {
 
 func (g *guiApp) cleanup() {
 	g.quitOnce.Do(func() {
+		g.cancelImportFetch()
 		g.cancelCtx()
 		stopNativeTray()
 		g.mgr.StopMihomoSub()
 		g.mgr.Disconnect()
 	})
+}
+
+func (g *guiApp) isImportBusy() bool {
+	g.impMu.Lock()
+	defer g.impMu.Unlock()
+	return g.impBusy
+}
+
+func (g *guiApp) consumeImportClose() bool {
+	g.impMu.Lock()
+	defer g.impMu.Unlock()
+	if !g.impCloseModal {
+		return false
+	}
+	g.impCloseModal = false
+	return true
+}
+
+func (g *guiApp) cancelImportFetch() {
+	g.impMu.Lock()
+	cancel := g.impCancel
+	g.impBusy = false
+	g.impCloseModal = false
+	g.impCancel = nil
+	g.impMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func formatImportedSnack(added []string) string {
+	if len(added) > 4 {
+		return fmt.Sprintf("已导入 %d 个节点（%s 等）", len(added), strings.Join(added[:3], "、"))
+	}
+	return "已导入 " + strings.Join(added, "、")
+}
+
+func (g *guiApp) startSubscriptionImport(rawURL, customName, userSalt string) {
+	ctx, cancel := context.WithTimeout(context.Background(), subscriptionHTTPTimeout)
+	g.impMu.Lock()
+	if g.impBusy {
+		g.impMu.Unlock()
+		cancel()
+		return
+	}
+	g.impBusy = true
+	g.impCloseModal = false
+	g.impCancel = cancel
+	g.impMu.Unlock()
+
+	g.invalidate()
+	go func() {
+		added, err := g.mgr.importSubscriptionURL(ctx, rawURL, customName, userSalt)
+		g.impMu.Lock()
+		stillActive := g.impCancel != nil
+		g.impBusy = false
+		g.impCancel = nil
+		if stillActive && err == nil {
+			g.impCloseModal = true
+		}
+		g.impMu.Unlock()
+		cancel()
+
+		if !stillActive || errors.Is(err, context.Canceled) {
+			g.invalidate()
+			return
+		}
+		if err != nil {
+			g.showSnack(err.Error())
+			return
+		}
+		g.mgr.notifyChange()
+		g.showSnack(formatImportedSnack(added))
+	}()
 }
 
 func (g *guiApp) shutdown() {
