@@ -4,6 +4,7 @@ package gui
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -434,11 +435,24 @@ func ttyConfigOrImport(mgr *AppManager, readLine func(string) (string, bool)) {
 		if !ok {
 			return
 		}
-		payload, ok := readLine("粘贴 rill:// 链接或 JSON: ")
+		payload, ok := readLine("粘贴 rill:// 链接、JSON 或 http(s):// 订阅链接: ")
 		if !ok || payload == "" {
 			return
 		}
-		added, err := mgr.importPayload(payload, name)
+		var (
+			added []string
+			err   error
+		)
+		if isHTTPSubscriptionURL(payload) {
+			salt, ok := readLine("专属 Salt / 解密密钥 (明文订阅或已在 #fragment 指定则直接回车): ")
+			if !ok {
+				return
+			}
+			fmt.Println("正在拉取订阅链接...")
+			added, err = mgr.importSubscriptionURL(context.Background(), payload, name, salt)
+		} else {
+			added, err = mgr.importPayload(payload, name)
+		}
 		if err != nil {
 			fmt.Printf("导入失败: %v\n", err)
 			return

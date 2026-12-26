@@ -8,6 +8,7 @@ import (
 	"math"
 	"time"
 
+	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -509,7 +510,20 @@ func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) lay
 		cfgDesc = "导入或选择 JSON 后自动保存"
 	}
 
-	return roundedCard(gtx, unit.Dp(24), g.pal.Surface, func(gtx layout.Context) layout.Dimensions {
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: &g.settingsBlurTag,
+			Kinds:  pointer.Press,
+		})
+		if !ok {
+			break
+		}
+		if pe, ok := ev.(pointer.Event); ok && pe.Kind == pointer.Press {
+			gtx.Execute(key.FocusCmd{Tag: nil})
+		}
+	}
+
+	return roundedCardSurface(gtx, unit.Dp(24), g.pal.Surface, &g.settingsBlurTag, true, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(g.settingRowWidget("配置文件", cfgDesc, func(gtx layout.Context) layout.Dimensions {
 				return pillButton(gtx, g.th, g.pal, &g.pickConfigBtn, "选择 JSON", g.pal.PrimaryContainer, g.pal.OnPrimaryContainer, unit.Dp(20), unit.Dp(38))
@@ -521,7 +535,7 @@ func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) lay
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						gtx.Constraints.Min.X = gtx.Dp(172)
 						gtx.Constraints.Max.X = gtx.Dp(172)
-						return md3EditorField(gtx, g.th, g.pal, &g.listenEd, "127.0.0.1:18780", true, unit.Dp(38))
+						return md3EditorField(gtx, g.th, g.pal, &g.listenEd, g.editorState(&g.listenEd), "127.0.0.1:18780", true, unit.Dp(38))
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -578,7 +592,20 @@ func (g *guiApp) layoutMihomoCard(gtx layout.Context, state stateResponse) layou
 		asDesc = "已启用（" + asMethod + "），开机不弹主窗口"
 	}
 
-	return roundedCard(gtx, unit.Dp(24), g.pal.Surface, func(gtx layout.Context) layout.Dimensions {
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: &g.mihomoBlurTag,
+			Kinds:  pointer.Press,
+		})
+		if !ok {
+			break
+		}
+		if pe, ok := ev.(pointer.Event); ok && pe.Kind == pointer.Press {
+			gtx.Execute(key.FocusCmd{Tag: nil})
+		}
+	}
+
+	return roundedCardSurface(gtx, unit.Dp(24), g.pal.Surface, &g.mihomoBlurTag, true, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(g.settingRowWidget("Mihomo 伴侣模式", subDesc, func(gtx layout.Context) layout.Dimensions {
 				return md3AnimatedSwitch(gtx, g.pal, &g.mihomoCompSw, state.Settings.MihomoCompanion)

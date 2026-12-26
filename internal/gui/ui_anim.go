@@ -31,6 +31,10 @@ func (a *animFloat) SetImmediate(v float32) {
 }
 
 func (a *animFloat) Value(gtx layout.Context, target float32, dur time.Duration) float32 {
+	return a.ValueWith(gtx, target, dur, easeMD3Emphasized)
+}
+
+func (a *animFloat) ValueWith(gtx layout.Context, target float32, dur time.Duration, ease func(float32) float32) float32 {
 	if !a.init {
 		a.SetImmediate(target)
 		return target
@@ -60,7 +64,10 @@ func (a *animFloat) Value(gtx layout.Context, target float32, dur time.Duration)
 		elapsed = 0
 	}
 	p := float32(elapsed) / float32(a.dur)
-	eased := easeMD3Emphasized(p)
+	if ease == nil {
+		ease = easeMD3Emphasized
+	}
+	eased := ease(p)
 	a.val = a.from + (a.to-a.from)*eased
 	gtx.Execute(op.InvalidateCmd{})
 	return a.val
@@ -80,6 +87,29 @@ func easeMD3Emphasized(t float32) float32 {
 	}
 	// Smooth cubic-bezier solver for (0.12, 0.85, 0.18, 1.0): snappy acceleration, buttery settle.
 	return solveCubicBezier(0.12, 0.85, 0.18, 1.0, t)
+}
+
+// easeMD3Standard implements Material Design 3 Standard easing (cubic-bezier(0.2, 0.0, 0.0, 1.0)).
+func easeMD3Standard(t float32) float32 {
+	if t <= 0 {
+		return 0
+	}
+	if t >= 1 {
+		return 1
+	}
+	return solveCubicBezier(0.2, 0.0, 0.0, 1.0, t)
+}
+
+// easeMD3EmphasizedAccelerate implements Material Design 3 Emphasized Accelerate
+// (cubic-bezier(0.3, 0.0, 0.8, 0.15)) for crisp dialog exit transitions.
+func easeMD3EmphasizedAccelerate(t float32) float32 {
+	if t <= 0 {
+		return 0
+	}
+	if t >= 1 {
+		return 1
+	}
+	return solveCubicBezier(0.3, 0.0, 0.8, 0.15, t)
 }
 
 func solveCubicBezier(x1, y1, x2, y2, x float32) float32 {

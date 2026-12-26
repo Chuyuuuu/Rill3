@@ -2,7 +2,13 @@ package gui
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,11 +24,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
 )
 
-const appVersion = "Rill/3 Native"
+const (
+	appVersion              = "Rill/3 Native"
+	maxSubscriptionBytes    = 4 << 20 // 4 MiB max subscription response
+	subscriptionHTTPTimeout = 15 * time.Second
+)
 
 // --- Ring-buffered live log sink ---
 
@@ -140,9 +151,10 @@ type AppManager struct {
 	lastSample  time.Time
 	downMbps    float64
 	upMbps      float64
-	logs        *logBuffer
-	onChange    func()
-	quitFn      func()
+	logs          *logBuffer
+	onChange      func()
+	quitFn        func()
+	subHTTPClient *http.Client
 }
 
 func newAppManager(cfgPath string, settings AppSettings, logs *logBuffer) *AppManager {
@@ -1008,40 +1020,247 @@ func (m *AppManager) BuildState() stateResponse {
 	}
 }
 
+func isHTTPSubscriptionURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && u.Host != ""
+}
+
+func redactSubscriptionURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "<invalid-url>"
+	}
+	return u.Scheme + "://" + u.Host + "/<redacted>"
+}
+
+// parseSubscriptionTarget splits optional local-only #fragment hints (#salt=...&fp=...)
+// without ever transmitting them over HTTP.
+func parseSubscriptionTarget(rawURL, customSalt string) (fetchURL, urlPath, effectiveSalt, pinnedFP string, hostIsIP bool, err error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", "", "", "", false, fmt.Errorf("请输入有效的 http:// 或 https:// 订阅链接")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return "", "", "", "", false, fmt.Errorf("请输入有效的 http:// 或 https:// 订阅链接")
+	}
+	frag := strings.TrimSpace(u.Fragment)
+	u.Fragment = ""
+	u.RawFragment = ""
+
+	effectiveSalt = strings.TrimSpace(customSalt)
+	if frag != "" {
+		if strings.Contains(frag, "=") {
+			if q, qerr := url.ParseQuery(frag); qerr == nil {
+				if effectiveSalt == "" {
+					effectiveSalt = strings.TrimSpace(q.Get("salt"))
+				}
+				pinnedFP = strings.ToLower(strings.TrimSpace(q.Get("fp")))
+			}
+		} else if effectiveSalt == "" {
+			effectiveSalt = frag
+		}
+	}
+	return u.String(), u.Path, effectiveSalt, pinnedFP, net.ParseIP(u.Hostname()) != nil, nil
+}
+
+func isSelfSignedTLSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var cve *tls.CertificateVerificationError
+	var ua x509.UnknownAuthorityError
+	var ci x509.CertificateInvalidError
+	var he x509.HostnameError
+	return errors.As(err, &cve) || errors.As(err, &ua) || errors.As(err, &ci) || errors.As(err, &he)
+}
+
+func (m *AppManager) importSubscriptionURL(ctx context.Context, rawURL, customName, userSalt string) ([]string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if !isHTTPSubscriptionURL(rawURL) {
+		return nil, fmt.Errorf("请输入有效的 http:// 或 https:// 订阅链接")
+	}
+	fetchURL, urlPath, effectiveSalt, pinnedFP, hostIsIP, err := parseSubscriptionTarget(rawURL, userSalt)
+	if err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, subscriptionHTTPTimeout)
+	defer cancel()
+
+	doFetch := func(hc *http.Client) (*http.Response, error) {
+		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, fetchURL, nil)
+		if rerr != nil {
+			return nil, fmt.Errorf("构造订阅请求失败: %w", rerr)
+		}
+		req.Header.Set("User-Agent", "Rill/3")
+		req.Header.Set("Accept", "text/plain, application/json, */*")
+		return hc.Do(req)
+	}
+
+	m.mu.Lock()
+	customHC := m.subHTTPClient
+	m.mu.Unlock()
+
+	var resp *http.Response
+	requireAEAD := false
+
+	if customHC != nil {
+		resp, err = doFetch(customHC)
+	} else if pinnedFP != "" {
+		wantFP := strings.ToLower(strings.ReplaceAll(pinnedFP, ":", ""))
+		tr := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DisableKeepAlives:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 12 * time.Second,
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS13,
+				InsecureSkipVerify: true,
+				VerifyConnection: func(cs tls.ConnectionState) error {
+					if len(cs.PeerCertificates) == 0 {
+						return errors.New("server presented no TLS certificate")
+					}
+					sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+					if hex.EncodeToString(sum[:]) != wantFP {
+						return errors.New("TLS 证书指纹校验不匹配")
+					}
+					return nil
+				},
+			},
+		}
+		defer tr.CloseIdleConnections()
+		resp, err = doFetch(&http.Client{Transport: tr, Timeout: subscriptionHTTPTimeout})
+	} else {
+		tr := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DisableKeepAlives:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 12 * time.Second,
+		}
+		defer tr.CloseIdleConnections()
+		resp, err = doFetch(&http.Client{Transport: tr, Timeout: subscriptionHTTPTimeout})
+
+		// Direct bare-IP self-signed HTTPS fallback: permitted ONLY when the
+		// fetched payload passes RILLSUB1 AEAD cryptographic authentication.
+		if err != nil && hostIsIP && strings.HasPrefix(strings.ToLower(fetchURL), "https://") && isSelfSignedTLSError(err) {
+			trSelf := &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				DisableKeepAlives:     true,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: 12 * time.Second,
+				TLSClientConfig: &tls.Config{
+					MinVersion:         tls.VersionTLS13,
+					InsecureSkipVerify: true,
+				},
+			}
+			defer trSelf.CloseIdleConnections()
+			resp, err = doFetch(&http.Client{Transport: trSelf, Timeout: subscriptionHTTPTimeout})
+			if err == nil {
+				requireAEAD = true
+			}
+		}
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("拉取订阅失败: %w", err)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("读取订阅内容失败: %w", readErr)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("拉取订阅失败: HTTP %d", resp.StatusCode)
+	}
+	if len(body) > maxSubscriptionBytes {
+		return nil, fmt.Errorf("订阅内容过大（超过 4 MiB）")
+	}
+	text := strings.TrimSpace(strings.TrimPrefix(string(body), "\uFEFF"))
+	if text == "" {
+		return nil, fmt.Errorf("订阅链接返回内容为空")
+	}
+
+	if rill.IsEncryptedSubscription(text) {
+		plainBytes, derr := rill.DecryptSubscription(text, urlPath, effectiveSalt)
+		if derr != nil {
+			return nil, derr
+		}
+		text = string(plainBytes)
+	} else if requireAEAD {
+		return nil, fmt.Errorf("直连 IP 自签 HTTPS 订阅仅允许 RILLSUB1 加密内容（如需明文请使用受信任证书或附加 #fp= 指纹）")
+	}
+
+	added, err := m.importPayload(text, customName)
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("imported %d node(s) from subscription %s (%d bytes)", len(added), redactSubscriptionURL(rawURL), len(body))
+	return added, nil
+}
+
 func (m *AppManager) importPayload(raw, customName string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.importPayloadLocked(raw, customName, true)
+}
 
-	var added []string
-	raw = strings.TrimSpace(raw)
+func (m *AppManager) importPayloadLocked(raw, customName string, allowBase64 bool) ([]string, error) {
+	raw = strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+	if raw == "" {
+		return nil, fmt.Errorf("导入内容不能为空")
+	}
+	customName = strings.TrimSpace(customName)
+
 	if strings.HasPrefix(raw, "{") {
 		var bundle rill.ClientBundle
 		if err := json.Unmarshal([]byte(raw), &bundle); err == nil && len(bundle.Nodes) > 0 {
+			var added []string
 			for k, v := range bundle.Nodes {
+				if strings.TrimSpace(v.Server) == "" && strings.TrimSpace(v.Reality) == "" {
+					return nil, fmt.Errorf("节点 %s 缺少服务器地址", k)
+				}
 				if _, ierr := rill.BuildClientIdentity(v); ierr != nil {
 					return nil, fmt.Errorf("节点 %s 密钥无效: %w", k, ierr)
 				}
+			}
+			for k, v := range bundle.Nodes {
 				m.bundle.Nodes[k] = v
 				added = append(added, k)
 			}
+			sort.Strings(added)
 			if m.bundle.Active == "" {
 				if bundle.Active != "" {
-					m.bundle.Active = bundle.Active
-				} else if len(added) > 0 {
-					sort.Strings(added)
+					if _, ok := m.bundle.Nodes[bundle.Active]; ok {
+						m.bundle.Active = bundle.Active
+					}
+				}
+				if m.bundle.Active == "" && len(added) > 0 {
 					m.bundle.Active = added[0]
 				}
 			}
 			if err := m.saveLocked(); err != nil {
 				return nil, err
 			}
-			sort.Strings(added)
 			log.Printf("imported %d node(s) from JSON bundle: %s", len(added), strings.Join(added, ", "))
 			return added, nil
 		}
 		var single rill.ClientConfig
 		if err := json.Unmarshal([]byte(raw), &single); err != nil {
 			return nil, fmt.Errorf("JSON 解析失败: %w", err)
+		}
+		if strings.TrimSpace(single.Server) == "" && strings.TrimSpace(single.Reality) == "" {
+			return nil, fmt.Errorf("JSON 配置缺少 server 或 reality 地址")
 		}
 		if _, err := rill.BuildClientIdentity(single); err != nil {
 			return nil, fmt.Errorf("密钥无效: %w", err)
@@ -1061,25 +1280,114 @@ func (m *AppManager) importPayload(raw, customName string) ([]string, error) {
 		return []string{name}, nil
 	}
 
-	for _, line := range strings.Fields(raw) {
-		if !strings.HasPrefix(line, "rill://") && !strings.HasPrefix(line, "rill2://") {
-			continue
+	if strings.HasPrefix(raw, "[") {
+		var uriList []string
+		if err := json.Unmarshal([]byte(raw), &uriList); err == nil && len(uriList) > 0 {
+			uris := make([]string, 0, len(uriList))
+			for _, item := range uriList {
+				item = strings.TrimSpace(item)
+				if strings.HasPrefix(item, "rill://") || strings.HasPrefix(item, "rill2://") {
+					uris = append(uris, item)
+				}
+			}
+			if len(uris) > 0 {
+				return m.importURIsLocked(uris, customName)
+			}
 		}
+
+		type namedClientConfig struct {
+			Name string `json:"name"`
+			rill.ClientConfig
+		}
+		var items []namedClientConfig
+		if err := json.Unmarshal([]byte(raw), &items); err != nil {
+			return nil, fmt.Errorf("JSON 数组解析失败: %w", err)
+		}
+		if len(items) == 0 {
+			return nil, fmt.Errorf("JSON 数组为空")
+		}
+		type parsedItem struct {
+			name string
+			cfg  rill.ClientConfig
+		}
+		batchUsed := make(map[string]bool, len(items))
+		parsed := make([]parsedItem, 0, len(items))
+		for i, item := range items {
+			if strings.TrimSpace(item.Server) == "" && strings.TrimSpace(item.Reality) == "" {
+				return nil, fmt.Errorf("第 %d 个节点缺少服务器地址", i+1)
+			}
+			if _, err := rill.BuildClientIdentity(item.ClientConfig); err != nil {
+				return nil, fmt.Errorf("第 %d 个节点密钥无效: %w", i+1, err)
+			}
+			name := strings.TrimSpace(item.Name)
+			if name == "" && customName != "" && len(items) == 1 {
+				name = customName
+			}
+			if name != "" {
+				name = uniqueBatchName(name, batchUsed)
+			} else {
+				name = deriveNodeNameWithBatch(item.ClientConfig, m.bundle.Nodes, batchUsed)
+			}
+			batchUsed[name] = true
+			parsed = append(parsed, parsedItem{name: name, cfg: item.ClientConfig})
+		}
+		added := make([]string, 0, len(parsed))
+		for _, p := range parsed {
+			m.bundle.Nodes[p.name] = p.cfg
+			added = append(added, p.name)
+		}
+		if m.bundle.Active == "" && len(added) > 0 {
+			m.bundle.Active = added[0]
+		}
+		if err := m.saveLocked(); err != nil {
+			return nil, err
+		}
+		log.Printf("imported %d node(s) from JSON array: %s", len(added), strings.Join(added, ", "))
+		return added, nil
+	}
+
+	if uris := extractRillURIs(raw); len(uris) > 0 {
+		return m.importURIsLocked(uris, customName)
+	}
+
+	if allowBase64 {
+		if decoded, ok := decodeSubscriptionBase64(raw); ok {
+			return m.importPayloadLocked(decoded, customName, false)
+		}
+	}
+
+	return nil, fmt.Errorf("未识别到有效的 rill:// 链接或 JSON 配置")
+}
+
+func (m *AppManager) importURIsLocked(uris []string, customName string) ([]string, error) {
+	type parsedURI struct {
+		name string
+		cfg  rill.ClientConfig
+	}
+	batchUsed := make(map[string]bool, len(uris))
+	parsed := make([]parsedURI, 0, len(uris))
+	for _, line := range uris {
 		cfg, err := rill.ParseClientURI(line)
 		if err != nil {
 			return nil, fmt.Errorf("解析链接失败: %w", err)
 		}
-		name := customName
-		if name == "" || len(added) > 0 {
-			name = deriveNodeName(cfg, m.bundle.Nodes)
+		var name string
+		if customName != "" && len(uris) == 1 {
+			name = customName
+		} else if frag := extractURIFragment(line); frag != "" {
+			name = uniqueBatchName(frag, batchUsed)
+		} else {
+			name = deriveNodeNameWithBatch(cfg, m.bundle.Nodes, batchUsed)
 		}
-		m.bundle.Nodes[name] = cfg
-		added = append(added, name)
+		batchUsed[name] = true
+		parsed = append(parsed, parsedURI{name: name, cfg: cfg})
 	}
-	if len(added) == 0 {
-		return nil, fmt.Errorf("未识别到有效的 rill:// 链接或 JSON 配置")
+	added := make([]string, 0, len(parsed))
+	for _, p := range parsed {
+		m.bundle.Nodes[p.name] = p.cfg
+		added = append(added, p.name)
 	}
-	if m.bundle.Active == "" {
+	if m.bundle.Active == "" && len(added) > 0 {
 		m.bundle.Active = added[0]
 	}
 	if err := m.saveLocked(); err != nil {
@@ -1089,18 +1397,94 @@ func (m *AppManager) importPayload(raw, customName string) ([]string, error) {
 	return added, nil
 }
 
-func deriveNodeName(cfg rill.ClientConfig, existing map[string]rill.ClientConfig) string {
+func extractRillURIs(raw string) []string {
+	var uris []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "rill://") || strings.HasPrefix(line, "rill2://") {
+			rest := line[7:]
+			if !strings.Contains(rest, "rill://") && !strings.Contains(rest, "rill2://") {
+				uris = append(uris, line)
+				continue
+			}
+		}
+		for _, tok := range strings.Fields(line) {
+			if strings.HasPrefix(tok, "rill://") || strings.HasPrefix(tok, "rill2://") {
+				uris = append(uris, tok)
+			}
+		}
+	}
+	return uris
+}
+
+func extractURIFragment(rawURI string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(u.Fragment)
+}
+
+func decodeSubscriptionBase64(raw string) (string, bool) {
+	compact := strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n':
+			return -1
+		default:
+			return r
+		}
+	}, raw)
+	if len(compact) < 16 {
+		return "", false
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		dec, err := enc.DecodeString(compact)
+		if err != nil || len(dec) == 0 || !utf8.Valid(dec) {
+			continue
+		}
+		s := strings.TrimSpace(strings.TrimPrefix(string(dec), "\uFEFF"))
+		if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") ||
+			strings.Contains(s, "rill://") || strings.Contains(s, "rill2://") {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+func uniqueBatchName(base string, used map[string]bool) string {
+	name := base
+	for i := 2; used[name]; i++ {
+		name = fmt.Sprintf("%s-%d", base, i)
+	}
+	return name
+}
+
+func deriveNodeNameWithBatch(cfg rill.ClientConfig, existing map[string]rill.ClientConfig, batchUsed map[string]bool) string {
 	base := "node"
 	if h, _, err := net.SplitHostPort(cfg.Server); err == nil && h != "" {
+		base = strings.ReplaceAll(h, ":", "-")
+	} else if h, _, err := net.SplitHostPort(cfg.Reality); err == nil && h != "" {
 		base = strings.ReplaceAll(h, ":", "-")
 	}
 	name := base
 	for i := 2; ; i++ {
-		if _, taken := existing[name]; !taken {
+		if _, taken := existing[name]; !taken && !batchUsed[name] {
 			return name
 		}
 		name = fmt.Sprintf("%s-%d", base, i)
 	}
+}
+
+func deriveNodeName(cfg rill.ClientConfig, existing map[string]rill.ClientConfig) string {
+	return deriveNodeNameWithBatch(cfg, existing, nil)
 }
 
 func findDefaultConfig() string {
