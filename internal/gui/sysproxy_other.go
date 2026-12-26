@@ -13,3 +13,5 @@ func disableSystemProxy() error { return nil }
 func systemProxyPlatformNote() string { return "manual" }
 
 func pickConfigFile(_ string) (string, error) { return "", errPickerUnavailable }
+
+func openSystemURL(_ string) error { return fmt.Errorf("unsupported on this platform") }

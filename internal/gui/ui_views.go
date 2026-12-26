@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"time"
 
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
@@ -53,22 +54,26 @@ func (g *guiApp) layoutProxyTab(gtx layout.Context, state stateResponse) layout.
 }
 
 func (g *guiApp) layoutHeroCard(gtx layout.Context, state stateResponse) layout.Dimensions {
+	connTarget := float32(0)
+	if state.Connected {
+		connTarget = 1
+	}
+	connT := g.connAnim.Value(gtx, connTarget, 220*time.Millisecond)
+
 	return roundedCard(gtx, unit.Dp(24), g.pal.Surface, func(gtx layout.Context) layout.Dimensions {
 		return layout.Inset{Top: unit.Dp(22), Bottom: unit.Dp(20), Left: unit.Dp(24), Right: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				// Top row: status badge + title + connect/disconnect pill button
+				// Top row: animated status badge + title + connect/disconnect pill button
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									box := gtx.Dp(48)
-									bg := g.pal.DrawerBg
-									fg := g.pal.OnSurfaceVariant
+									bg := lerpColor(g.pal.DrawerBg, g.pal.SuccessContainer, connT)
+									fg := lerpColor(g.pal.OnSurfaceVariant, g.pal.OnSuccessContainer, connT)
 									ico := icoShield
-									if state.Connected {
-										bg = g.pal.SuccessContainer
-										fg = g.pal.OnSuccessContainer
+									if connT >= 0.5 {
 										ico = icoShieldCheck
 									}
 									rr := clip.UniformRRect(image.Rectangle{Max: image.Pt(box, box)}, gtx.Dp(16))
@@ -84,7 +89,9 @@ func (g *guiApp) layoutHeroCard(gtx layout.Context, state stateResponse) layout.
 								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 									heading := "未连接"
 									if state.Connected {
-										if state.Settings.Mode == "all" {
+										if state.MihomoSubOn {
+											heading = "Mihomo 伴侣运行中"
+										} else if state.Settings.Mode == "all" {
 											heading = "全部节点运行中"
 										} else {
 											heading = "已连接"
@@ -148,10 +155,13 @@ func (g *guiApp) layoutHeroCard(gtx layout.Context, state stateResponse) layout.
 						}),
 						layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							btnBg := lerpColor(g.pal.Primary, g.pal.ErrorContainer, connT)
+							btnFg := lerpColor(g.pal.OnPrimary, g.pal.OnErrorContainer, connT)
+							label := "连接"
 							if state.Connected {
-								return pillButton(gtx, g.th, g.pal, &g.connectBtn, "断开", g.pal.ErrorContainer, g.pal.OnErrorContainer, unit.Dp(24), unit.Dp(40))
+								label = "断开"
 							}
-							return pillButton(gtx, g.th, g.pal, &g.connectBtn, "连接", g.pal.Primary, g.pal.OnPrimary, unit.Dp(26), unit.Dp(40))
+							return pillButton(gtx, g.th, g.pal, &g.connectBtn, label, btnBg, btnFg, unit.Dp(25), unit.Dp(40))
 						}),
 					)
 				}),
@@ -162,7 +172,7 @@ func (g *guiApp) layoutHeroCard(gtx layout.Context, state stateResponse) layout.
 				}),
 				layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
 
-				// Bottom row: clean live speeds + MD3 system proxy switch
+				// Bottom row: clean live speeds + animated MD3 system proxy switch
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					st := state.PrimaryStats
 					rtt := st.AvgRTTMs
@@ -209,7 +219,7 @@ func (g *guiApp) layoutHeroCard(gtx layout.Context, state stateResponse) layout.
 								}),
 								layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return md3Switch(gtx, g.pal, &g.sysProxySw, state.SysProxyOn)
+									return md3AnimatedSwitch(gtx, g.pal, &g.sysProxySw, state.SysProxyOn)
 								}),
 							)
 						}),
@@ -255,7 +265,6 @@ func (g *guiApp) layoutNodesCard(gtx layout.Context, state stateResponse) layout
 func (g *guiApp) layoutNodeRow(gtx layout.Context, state stateResponse, n nodeView) layout.Dimensions {
 	w := g.getNodeWidgets(n.Name)
 
-	// Handle row icon actions before row selection click
 	if w.probe.Clicked(gtx) {
 		name := n.Name
 		g.showSnack("正在测速 " + name + "...")
@@ -418,7 +427,7 @@ func (g *guiApp) layoutLogsTab(gtx layout.Context) layout.Dimensions {
 }
 
 func (g *guiApp) layoutSettingsTab(gtx layout.Context, state stateResponse) layout.Dimensions {
-	return material.List(g.th, &g.settingsScroll).Layout(gtx, 4, func(gtx layout.Context, idx int) layout.Dimensions {
+	return material.List(g.th, &g.settingsScroll).Layout(gtx, 6, func(gtx layout.Context, idx int) layout.Dimensions {
 		switch idx {
 		case 0:
 			return layout.Inset{Bottom: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -428,9 +437,15 @@ func (g *guiApp) layoutSettingsTab(gtx layout.Context, state stateResponse) layo
 			return g.layoutSettingsCard(gtx, state)
 		case 2:
 			return layout.Inset{Top: unit.Dp(26), Bottom: unit.Dp(10), Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return labelSingleLine(gtx, g.th, "Mihomo 与后台常驻", unit.Sp(14), g.pal.OnSurfaceVariant, fontMedium)
+			})
+		case 3:
+			return g.layoutMihomoCard(gtx, state)
+		case 4:
+			return layout.Inset{Top: unit.Dp(26), Bottom: unit.Dp(10), Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return labelSingleLine(gtx, g.th, "客户端接入", unit.Sp(14), g.pal.OnSurfaceVariant, fontMedium)
+						return labelSingleLine(gtx, g.th, "手动接入片段", unit.Sp(14), g.pal.OnSurfaceVariant, fontMedium)
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
@@ -466,29 +481,29 @@ func (g *guiApp) layoutSettingsTab(gtx layout.Context, state stateResponse) layo
 	})
 }
 
-func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) layout.Dimensions {
-	settingRow := func(title, desc string, right layout.Widget) layout.Widget {
-		return func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: unit.Dp(16), Bottom: unit.Dp(16), Left: unit.Dp(22), Right: unit.Dp(22)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return labelSingleLine(gtx, g.th, title, unit.Sp(14.5), g.pal.OnSurface, fontMedium)
-							}),
-							layout.Rigid(layout.Spacer{Height: unit.Dp(3)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return labelText(gtx, g.th, desc, unit.Sp(12.5), g.pal.OnSurfaceVariant, fontRegular)
-							}),
-						)
-					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
-					layout.Rigid(right),
-				)
-			})
-		}
+func (g *guiApp) settingRowWidget(title, desc string, right layout.Widget) layout.Widget {
+	return func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(16), Bottom: unit.Dp(16), Left: unit.Dp(22), Right: unit.Dp(22)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return labelSingleLine(gtx, g.th, title, unit.Sp(14.5), g.pal.OnSurface, fontMedium)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(3)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return labelText(gtx, g.th, desc, unit.Sp(12.5), g.pal.OnSurfaceVariant, fontRegular)
+						}),
+					)
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(16)}.Layout),
+				layout.Rigid(right),
+			)
+		})
 	}
+}
 
+func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) layout.Dimensions {
 	cfgDesc := state.ConfigPath
 	if cfgDesc == "" {
 		cfgDesc = "导入或选择 JSON 后自动保存"
@@ -496,12 +511,12 @@ func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) lay
 
 	return roundedCard(gtx, unit.Dp(24), g.pal.Surface, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			layout.Rigid(settingRow("配置文件", cfgDesc, func(gtx layout.Context) layout.Dimensions {
+			layout.Rigid(g.settingRowWidget("配置文件", cfgDesc, func(gtx layout.Context) layout.Dimensions {
 				return pillButton(gtx, g.th, g.pal, &g.pickConfigBtn, "选择 JSON", g.pal.PrimaryContainer, g.pal.OnPrimaryContainer, unit.Dp(20), unit.Dp(38))
 			})),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
 
-			layout.Rigid(settingRow("本地代理地址", "单节点模式监听地址，支持混合 SOCKS5 与 HTTP", func(gtx layout.Context) layout.Dimensions {
+			layout.Rigid(g.settingRowWidget("本地代理地址", "单节点模式监听地址，支持混合 SOCKS5 与 HTTP", func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						gtx.Constraints.Min.X = gtx.Dp(172)
@@ -516,7 +531,7 @@ func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) lay
 			})),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
 
-			layout.Rigid(settingRow("运行模式", "单节点统一切换，或为全部节点分别监听端口", func(gtx layout.Context) layout.Dimensions {
+			layout.Rigid(g.settingRowWidget("运行模式", "单节点统一切换，或为全部节点分别监听端口", func(gtx layout.Context) layout.Dimensions {
 				return roundedCard(gtx, unit.Dp(20), g.pal.DrawerBg, func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(3), Right: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						sBg, sFg := g.pal.DrawerBg, g.pal.OnSurfaceVariant
@@ -539,13 +554,55 @@ func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) lay
 			})),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
 
-			layout.Rigid(settingRow("允许局域网接入", "允许监听非回环地址供局域网设备使用", func(gtx layout.Context) layout.Dimensions {
-				return md3Switch(gtx, g.pal, &g.allowLANSw, state.Settings.AllowLAN)
+			layout.Rigid(g.settingRowWidget("允许局域网接入", "允许监听非回环地址供局域网设备使用", func(gtx layout.Context) layout.Dimensions {
+				return md3AnimatedSwitch(gtx, g.pal, &g.allowLANSw, state.Settings.AllowLAN)
 			})),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
 
-			layout.Rigid(settingRow("仅 SOCKS5", "关闭同端口 HTTP 代理自动识别", func(gtx layout.Context) layout.Dimensions {
-				return md3Switch(gtx, g.pal, &g.socksOnlySw, state.Settings.SocksOnly)
+			layout.Rigid(g.settingRowWidget("仅 SOCKS5", "关闭同端口 HTTP 代理自动识别", func(gtx layout.Context) layout.Dimensions {
+				return md3AnimatedSwitch(gtx, g.pal, &g.socksOnlySw, state.Settings.SocksOnly)
+			})),
+		)
+	})
+}
+
+func (g *guiApp) layoutMihomoCard(gtx layout.Context, state stateResponse) layout.Dimensions {
+	subDesc := "后台多节点分端口运行并关闭 Rill 系统代理，避免与 Clash Verge / FlClash 冲突"
+	if state.MihomoSubOn {
+		subDesc = "本地订阅运行中：" + state.MihomoSubURL
+	}
+
+	asOn, asMethod := g.getAutostartCache()
+	asDesc := "开机自动在后台静默启动并保持代理与本地订阅可用"
+	if asOn && asMethod != "" {
+		asDesc = "已启用（" + asMethod + "），开机不弹主窗口"
+	}
+
+	return roundedCard(gtx, unit.Dp(24), g.pal.Surface, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(g.settingRowWidget("Mihomo 伴侣模式", subDesc, func(gtx layout.Context) layout.Dimensions {
+				return md3AnimatedSwitch(gtx, g.pal, &g.mihomoCompSw, state.Settings.MihomoCompanion)
+			})),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
+
+			layout.Rigid(g.settingRowWidget("一键插入订阅", "自动附带国内直连、海外走 Rill 及防 TUN 环路规则", func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return pillButton(gtx, g.th, g.pal, &g.copyProvURLBtn, "Provider", g.pal.Surface, g.pal.Primary, unit.Dp(10), unit.Dp(36))
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return pillButton(gtx, g.th, g.pal, &g.copySubURLBtn, "复制订阅", g.pal.Surface, g.pal.Primary, unit.Dp(10), unit.Dp(36))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return pillButton(gtx, g.th, g.pal, &g.importClashBtn, "一键导入 Clash", g.pal.PrimaryContainer, g.pal.OnPrimaryContainer, unit.Dp(16), unit.Dp(38))
+					}),
+				)
+			})),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
+
+			layout.Rigid(g.settingRowWidget("开机静默启动", asDesc, func(gtx layout.Context) layout.Dimensions {
+				return md3AnimatedSwitch(gtx, g.pal, &g.autostartSw, asOn)
 			})),
 		)
 	})

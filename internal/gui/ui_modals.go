@@ -4,11 +4,15 @@ package gui
 
 import (
 	"fmt"
+	"image"
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
@@ -89,15 +93,21 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 		return
 	}
 
-	// Backdrop scrim blocks pointer events behind modal
+	mT := g.modalAnim.Value(gtx, 1, 180*time.Millisecond)
+	slideY := int(math.Round(float64((1 - mT) * float32(gtx.Dp(16)))))
+
+	// Backdrop scrim fades smoothly in and blocks pointer events behind modal
 	layout.Stack{Alignment: layout.Center}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			return g.scrimClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				paint.FillShape(gtx.Ops, g.pal.Scrim, clip.Rect{Max: gtx.Constraints.Max}.Op())
+				paint.FillShape(gtx.Ops, scaleAlpha(g.pal.Scrim, mT), clip.Rect{Max: gtx.Constraints.Max}.Op())
 				return layout.Dimensions{Size: gtx.Constraints.Max}
 			})
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+			if slideY > 0 {
+				defer op.Offset(image.Pt(0, slideY)).Push(gtx.Ops).Pop()
+			}
 			maxW := gtx.Dp(520)
 			if g.modal == modalConfirmDelete || g.modal == modalConfirmQuit {
 				maxW = gtx.Dp(380)
@@ -212,7 +222,7 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 	if g.editAdvBtn.Clicked(gtx) {
 		g.editShowAdv = !g.editShowAdv
 	}
-	if g.editElastSw.Clicked(gtx) {
+	if g.editElastSw.btn.Clicked(gtx) {
 		g.editElastic = !g.editElastic
 	}
 	if g.modalPrimaryBtn.Clicked(gtx) {
@@ -325,7 +335,7 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 							return labelSingleLine(gtx, g.th, "弹性通道伸缩", unit.Sp(13.5), g.pal.OnSurface, fontRegular)
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return md3Switch(gtx, g.pal, &g.editElastSw, g.editElastic)
+							return md3AnimatedSwitch(gtx, g.pal, &g.editElastSw, g.editElastic)
 						}),
 					)
 				})

@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
@@ -131,5 +133,96 @@ func TestSwitchConfigFileAndApplyJSON(t *testing.T) {
 	st3 := mgr.BuildState()
 	if st3.ActiveNode != "default" || st3.ConfigPath != dst {
 		t.Fatalf("unexpected state after ApplyConfigJSON: %+v", st3)
+	}
+}
+
+func TestMihomoCompanionAndSubscriptionYAML(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	tmp := t.TempDir()
+
+	hk := makeTestNodeConfig(t, "203.0.113.10:443")
+	hk.Alternate = "[2001:db8::10]:443"
+	hk.Reality = "203.0.113.10:8443"
+	hk.Listen = "127.0.0.1:0"
+
+	us := makeTestNodeConfig(t, "proxy.example.com:443")
+	us.Listen = "127.0.0.1:0"
+
+	cfgFile := filepath.Join(tmp, "nodes.json")
+	if err := rill.SaveClientBundle(cfgFile, rill.ClientBundle{
+		Active: "hk",
+		Nodes: map[string]rill.ClientConfig{
+			"hk": hk,
+			"us": us,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newAppManager(cfgFile, AppSettings{
+		Listen:        "127.0.0.1:0",
+		Mode:          "single",
+		MihomoSubAddr: "127.0.0.1:0",
+	}, newLogBuffer(64, io.Discard))
+
+	if err := mgr.SetMihomoCompanion(true); err != nil {
+		t.Fatalf("SetMihomoCompanion(true): %v", err)
+	}
+	defer func() {
+		mgr.StopMihomoSub()
+		mgr.Disconnect()
+	}()
+
+	subURL, provURL, running := mgr.MihomoSubURLs()
+	if !running {
+		t.Fatalf("expected mihomo subscription server running")
+	}
+
+	resp, err := http.Get(subURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", subURL, err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("unexpected status %d", resp.StatusCode)
+	}
+	yamlText := string(bodyBytes)
+
+	mustContain := []string{
+		`name: "Rill-hk", type: socks5, server: 127.0.0.1`,
+		`name: "Rill-us", type: socks5, server: 127.0.0.1`,
+		`udp: true`,
+		`name: 节点选择`,
+		`name: 自动测速`,
+		`name: 故障转移`,
+		`PROCESS-NAME,Rill,DIRECT`,
+		`IP-CIDR,203.0.113.10/32,DIRECT,no-resolve`,
+		`IP-CIDR6,2001:db8::10/128,DIRECT,no-resolve`,
+		`DOMAIN,proxy.example.com,DIRECT`,
+		`GEOIP,CN,DIRECT,no-resolve`,
+		`MATCH,节点选择`,
+	}
+	for _, want := range mustContain {
+		if !strings.Contains(yamlText, want) {
+			t.Errorf("subscription YAML missing %q\n--- YAML ---\n%s", want, yamlText)
+		}
+	}
+
+	respP, err := http.Get(provURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", provURL, err)
+	}
+	provBytes, _ := io.ReadAll(respP.Body)
+	_ = respP.Body.Close()
+	if !strings.Contains(string(provBytes), `name: "Rill-hk"`) || strings.Contains(string(provBytes), "rules:") {
+		t.Fatalf("unexpected providers YAML:\n%s", string(provBytes))
+	}
+
+	if err := mgr.SetMihomoCompanion(false); err != nil {
+		t.Fatalf("SetMihomoCompanion(false): %v", err)
+	}
+	if _, _, stillRunning := mgr.MihomoSubURLs(); stillRunning {
+		t.Fatalf("expected subscription server stopped")
 	}
 }

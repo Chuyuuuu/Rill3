@@ -108,10 +108,13 @@ type probeResult struct {
 }
 
 type AppSettings struct {
-	Listen    string `json:"listen"`
-	AllowLAN  bool   `json:"allow_lan"`
-	SocksOnly bool   `json:"socks_only"`
-	Mode      string `json:"mode"` // "single" or "all"
+	Listen          string `json:"listen"`
+	AllowLAN        bool   `json:"allow_lan"`
+	SocksOnly       bool   `json:"socks_only"`
+	Mode            string `json:"mode"` // "single" or "all"
+	MihomoCompanion bool   `json:"mihomo_companion,omitempty"`
+	MihomoSubAddr   string `json:"mihomo_sub_addr,omitempty"`
+	SilentStart     bool   `json:"silent_start,omitempty"`
 }
 
 type AppManager struct {
@@ -123,6 +126,7 @@ type AppManager struct {
 	connected   bool
 	sysProxyOn  bool
 	sysProxyErr string
+	mihomoSub   *mihomoSubServer
 	runners     map[string]*runningNode
 	probes      map[string]probeResult
 	history     []ratePoint
@@ -171,6 +175,9 @@ func (m *AppManager) SetOnChange(fn func()) {
 	m.mu.Lock()
 	m.onChange = fn
 	m.mu.Unlock()
+}
+
+func (m *AppManager) SetOnLog(fn func()) {
 	if m.logs != nil {
 		m.logs.mu.Lock()
 		m.logs.onAppend = fn
@@ -554,19 +561,10 @@ func (m *AppManager) Connect(nodeName, mode string) error {
 
 	if m.settings.Mode == "all" {
 		names := sortedNames(m.bundle.Nodes)
-		used := make(map[string]string)
-		for idx, name := range names {
+		listenMap := resolveNodeListenMap(m.bundle.Nodes)
+		for _, name := range names {
 			cfg := m.bundle.Nodes[name]
-			listen := cfg.Listen
-			if listen == "" {
-				listen = fmt.Sprintf("127.0.0.1:%d", 18781+idx)
-			}
-			if prev, dup := used[listen]; dup {
-				m.stopAllLocked(true)
-				m.mu.Unlock()
-				return fmt.Errorf("多节点模式端口冲突：%s 同时被 %s 和 %s 使用", listen, prev, name)
-			}
-			used[listen] = name
+			listen := listenMap[name]
 			rn, err := m.startRunner(name, cfg, listen, m.settings.AllowLAN, m.settings.SocksOnly)
 			if err != nil {
 				m.stopAllLocked(true)
@@ -914,22 +912,25 @@ type nodeView struct {
 }
 
 type stateResponse struct {
-	Version      string               `json:"version"`
-	OS           string               `json:"os"`
-	Arch         string               `json:"arch"`
-	ConfigPath   string               `json:"config_path"`
-	Connected    bool                 `json:"connected"`
-	ActiveNode   string               `json:"active_node"`
-	ActiveListen string               `json:"active_listen"`
-	SysProxyOn   bool                 `json:"sys_proxy_on"`
-	SysProxyNote string               `json:"sys_proxy_note"`
-	SysProxyErr  string               `json:"sys_proxy_err,omitempty"`
-	Settings     AppSettings          `json:"settings"`
-	DownMbps     float64              `json:"down_mbps"`
-	UpMbps       float64              `json:"up_mbps"`
-	History      []ratePoint          `json:"history"`
-	PrimaryStats rill.ClientTelemetry `json:"primary_stats"`
-	Nodes        []nodeView           `json:"nodes"`
+	Version        string               `json:"version"`
+	OS             string               `json:"os"`
+	Arch           string               `json:"arch"`
+	ConfigPath     string               `json:"config_path"`
+	Connected      bool                 `json:"connected"`
+	ActiveNode     string               `json:"active_node"`
+	ActiveListen   string               `json:"active_listen"`
+	SysProxyOn     bool                 `json:"sys_proxy_on"`
+	SysProxyNote   string               `json:"sys_proxy_note"`
+	SysProxyErr    string               `json:"sys_proxy_err,omitempty"`
+	MihomoSubOn    bool                 `json:"mihomo_sub_on"`
+	MihomoSubURL   string               `json:"mihomo_sub_url"`
+	MihomoProvURL  string               `json:"mihomo_prov_url"`
+	Settings       AppSettings          `json:"settings"`
+	DownMbps       float64              `json:"down_mbps"`
+	UpMbps         float64              `json:"up_mbps"`
+	History        []ratePoint          `json:"history"`
+	PrimaryStats   rill.ClientTelemetry `json:"primary_stats"`
+	Nodes          []nodeView           `json:"nodes"`
 }
 
 func (m *AppManager) BuildState() stateResponse {
@@ -969,18 +970,28 @@ func (m *AppManager) BuildState() stateResponse {
 	hist := make([]ratePoint, len(m.history))
 	copy(hist, m.history)
 
+	subAddr := m.mihomoSubAddrLocked()
+	subOn := false
+	if m.mihomoSub != nil {
+		subAddr = m.mihomoSub.addr
+		subOn = true
+	}
+
 	return stateResponse{
-		Version:      appVersion,
-		OS:           runtime.GOOS,
-		Arch:         runtime.GOARCH,
-		ConfigPath:   m.configPath,
-		Connected:    m.connected,
-		ActiveNode:   m.bundle.Active,
-		ActiveListen: activeListen,
-		SysProxyOn:   m.sysProxyOn,
-		SysProxyNote: systemProxyPlatformNote(),
-		SysProxyErr:  m.sysProxyErr,
-		Settings:     m.settings,
+		Version:       appVersion,
+		OS:            runtime.GOOS,
+		Arch:          runtime.GOARCH,
+		ConfigPath:    m.configPath,
+		Connected:     m.connected,
+		ActiveNode:    m.bundle.Active,
+		ActiveListen:  activeListen,
+		SysProxyOn:    m.sysProxyOn,
+		SysProxyNote:  systemProxyPlatformNote(),
+		SysProxyErr:   m.sysProxyErr,
+		MihomoSubOn:   subOn,
+		MihomoSubURL:  fmt.Sprintf("http://%s/sub/mihomo.yaml", subAddr),
+		MihomoProvURL: fmt.Sprintf("http://%s/sub/providers.yaml", subAddr),
+		Settings:      m.settings,
 		DownMbps:     m.downMbps,
 		UpMbps:       m.upMbps,
 		History:      hist,

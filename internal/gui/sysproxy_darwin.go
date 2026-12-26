@@ -110,3 +110,7 @@ func disableSystemProxy() error {
 func systemProxyPlatformNote() string {
 	return "macOS networksetup (HTTP + HTTPS + SOCKS5)"
 }
+
+func openSystemURL(rawURL string) error {
+	return exec.Command("open", rawURL).Start()
+}

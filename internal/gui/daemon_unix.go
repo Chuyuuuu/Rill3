@@ -113,6 +113,12 @@ func buildDaemonArgs(cfgPath, activeNode string, settings AppSettings) []string 
 	if settings.SocksOnly {
 		args = append(args, "-socks-only")
 	}
+	if settings.MihomoCompanion {
+		args = append(args, "-mihomo")
+		if settings.MihomoSubAddr != "" {
+			args = append(args, "-mihomo-sub", settings.MihomoSubAddr)
+		}
+	}
 	return args
 }
 
@@ -245,8 +251,14 @@ func runDaemonMode(cfgPath, nodeName string, settings AppSettings) error {
 		}
 		mgr.mu.Unlock()
 	}
-	if err := mgr.Connect(mgr.bundle.Active, settings.Mode); err != nil {
-		return err
+	if settings.MihomoCompanion {
+		if err := mgr.SetMihomoCompanion(true); err != nil {
+			return err
+		}
+	} else {
+		if err := mgr.Connect(mgr.bundle.Active, settings.Mode); err != nil {
+			return err
+		}
 	}
 
 	st := mgr.BuildState()
@@ -270,6 +282,7 @@ func runDaemonMode(cfgPath, nodeName string, settings AppSettings) error {
 	<-sigCh
 
 	log.Printf("Rill daemon shutting down (pid=%d)...", os.Getpid())
+	mgr.StopMihomoSub()
 	mgr.Disconnect()
 	// Only remove state file if it still belongs to this PID.
 	if raw, err := os.ReadFile(daemonStateFile()); err == nil {

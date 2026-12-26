@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"runtime"
 )
 
 func Run() {
@@ -16,6 +17,9 @@ func Run() {
 	modeFlag := flag.String("mode", "single", "run mode: single or all")
 	nodeFlag := flag.String("node", "", "override active node name")
 	autoConnect := flag.Bool("connect", false, "automatically connect active node on startup")
+	silentFlag := flag.Bool("silent", false, "start silently in menu bar / system tray without showing main window")
+	mihomoFlag := flag.Bool("mihomo", false, "enable Mihomo companion mode (all nodes + local YAML subscription)")
+	mihomoSubFlag := flag.String("mihomo-sub", defaultMihomoSubAddr, "local loopback address for Mihomo YAML subscription server")
 	ttyMode := flag.Bool("tty", false, "run interactive numbered TTY menu in terminal")
 	daemonMode := flag.Bool("daemon", false, "run headless proxy daemon in background")
 	flag.Parse()
@@ -25,10 +29,12 @@ func Run() {
 
 	prefs, hasPrefs := loadGUIPrefs()
 	settings := AppSettings{
-		Listen:    *listen,
-		AllowLAN:  *allowLAN,
-		SocksOnly: *socksOnly,
-		Mode:      *modeFlag,
+		Listen:          *listen,
+		AllowLAN:        *allowLAN,
+		SocksOnly:       *socksOnly,
+		Mode:            *modeFlag,
+		MihomoCompanion: *mihomoFlag,
+		MihomoSubAddr:   *mihomoSubFlag,
 	}
 	if hasPrefs {
 		if !explicit["listen"] && prefs.Settings.Listen != "" {
@@ -43,9 +49,19 @@ func Run() {
 		if !explicit["mode"] && (prefs.Settings.Mode == "single" || prefs.Settings.Mode == "all") {
 			settings.Mode = prefs.Settings.Mode
 		}
+		if !explicit["mihomo"] {
+			settings.MihomoCompanion = prefs.Settings.MihomoCompanion
+		}
+		if !explicit["mihomo-sub"] && prefs.Settings.MihomoSubAddr != "" {
+			settings.MihomoSubAddr = prefs.Settings.MihomoSubAddr
+		}
+		settings.SilentStart = prefs.Settings.SilentStart
 	}
 	if settings.Mode != "single" && settings.Mode != "all" {
 		settings.Mode = "single"
+	}
+	if settings.MihomoSubAddr == "" {
+		settings.MihomoSubAddr = defaultMihomoSubAddr
 	}
 
 	resolvedCfg := expandHomePath(*cfgPath)
@@ -69,8 +85,8 @@ func Run() {
 		}
 	}
 
-	// Headless background daemon mode (invoked by TTY menu or systemd/crontab autostart)
-	if *daemonMode {
+	// Headless background daemon mode (invoked by TTY menu, systemd/crontab, or Linux -silent)
+	if *daemonMode || (*silentFlag && runtime.GOOS == "linux") {
 		if err := runDaemonMode(resolvedCfg, *nodeFlag, settings); err != nil {
 			log.Fatalf("daemon exited with error: %v", err)
 		}
@@ -119,5 +135,6 @@ func Run() {
 		mgr.mu.Unlock()
 	}
 
-	runNativeGUI(mgr, *autoConnect)
+	startSilent := *silentFlag
+	runNativeGUI(mgr, *autoConnect, startSilent)
 }

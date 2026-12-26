@@ -77,6 +77,10 @@ func systemProxyPlatformNote() string {
 	return "Linux GNOME gsettings / KDE kwriteconfig"
 }
 
+func openSystemURL(rawURL string) error {
+	return exec.Command("xdg-open", rawURL).Start()
+}
+
 func pickConfigFile(initialDir string) (string, error) {
 	if _, err := exec.LookPath("zenity"); err == nil {
 		args := []string{"--file-selection", "--title=选择 Rill JSON 配置文件", "--file-filter=JSON (*.json) | *.json", "--file-filter=All (*) | *"}

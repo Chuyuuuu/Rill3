@@ -11,6 +11,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -63,12 +64,23 @@ type nodeRowWidgets struct {
 
 type guiApp struct {
 	mgr    *AppManager
+	winMu  sync.Mutex
 	win    *app.Window
+	winRun bool
 	th     *material.Theme
 	dark   bool
 	pal    md3Palette
 	tab    uiTab
 	logoOp paint.ImageOp
+
+	// MD3 Animations
+	themeAnim animFloat
+	navAnim   animFloat
+	tabAnim   animFloat
+	connAnim  animFloat
+	modalAnim animFloat
+	snackAnim animFloat
+	lastModal modalKind
 
 	quittingMu sync.Mutex
 	quitting   bool
@@ -86,7 +98,7 @@ type guiApp struct {
 	proxyScroll widget.List
 	connectBtn  widget.Clickable
 	copyAddrBtn widget.Clickable
-	sysProxySw  widget.Clickable
+	sysProxySw  animatedSwitch
 	probeAllBtn widget.Clickable
 	importBtn   widget.Clickable
 	addNodeBtn  widget.Clickable
@@ -105,8 +117,16 @@ type guiApp struct {
 	saveListenBtn   widget.Clickable
 	modeSingleBtn   widget.Clickable
 	modeAllBtn      widget.Clickable
-	allowLANSw      widget.Clickable
-	socksOnlySw     widget.Clickable
+	allowLANSw      animatedSwitch
+	socksOnlySw     animatedSwitch
+	mihomoCompSw    animatedSwitch
+	importClashBtn  widget.Clickable
+	copySubURLBtn   widget.Clickable
+	copyProvURLBtn  widget.Clickable
+	autostartSw     animatedSwitch
+	autostartMu     sync.Mutex
+	autostartOn     bool
+	autostartMethod string
 	copyEnvBtn      widget.Clickable
 	copyMihomoBtn   widget.Clickable
 
@@ -123,28 +143,28 @@ type guiApp struct {
 	impPayloadEd widget.Editor
 
 	// Edit modal
-	editOldName  string
-	editShowAdv  bool
-	editAdvBtn   widget.Clickable
-	editElastic  bool
-	editElastSw  widget.Clickable
-	edName       widget.Editor
-	edServer     widget.Editor
-	edAlternate  widget.Editor
-	edReality    widget.Editor
-	edClientKey  widget.Editor
-	edServerPub  widget.Editor
-	edListen     widget.Editor
-	edSNI        widget.Editor
-	edCover      widget.Editor
-	edTcpRail    widget.Editor
-	edStealth    widget.Editor
-	edLanes      widget.Editor
-	edInitial    widget.Editor
-	edMax        widget.Editor
-	edTarget     widget.Editor
-	edPSK        widget.Editor
-	edIdentity   widget.Editor
+	editOldName string
+	editShowAdv bool
+	editAdvBtn  widget.Clickable
+	editElastic bool
+	editElastSw animatedSwitch
+	edName      widget.Editor
+	edServer    widget.Editor
+	edAlternate widget.Editor
+	edReality   widget.Editor
+	edClientKey widget.Editor
+	edServerPub widget.Editor
+	edListen    widget.Editor
+	edSNI       widget.Editor
+	edCover     widget.Editor
+	edTcpRail   widget.Editor
+	edStealth   widget.Editor
+	edLanes     widget.Editor
+	edInitial   widget.Editor
+	edMax       widget.Editor
+	edTarget    widget.Editor
+	edPSK       widget.Editor
+	edIdentity  widget.Editor
 
 	// Export modal
 	exportTitle string
@@ -161,7 +181,7 @@ type guiApp struct {
 	snackUntil time.Time
 }
 
-func runNativeGUI(mgr *AppManager, autoConnect bool) {
+func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	registerDesktopIntegration(embeddedRillIconPNG)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -178,13 +198,21 @@ func runNativeGUI(mgr *AppManager, autoConnect bool) {
 
 	g := &guiApp{
 		mgr:        mgr,
-		th:         newMD3MaterialTheme(pal),
 		dark:       dark,
 		pal:        pal,
 		tab:        tabProxy,
 		cancelCtx:  cancel,
 		nodeClicks: make(map[string]*nodeRowWidgets),
 	}
+	if dark {
+		g.themeAnim.SetImmediate(1)
+	} else {
+		g.themeAnim.SetImmediate(0)
+	}
+	g.navAnim.SetImmediate(0)
+	g.tabAnim.SetImmediate(1)
+	g.refreshAutostartCache()
+
 	g.proxyScroll.Axis = layout.Vertical
 	g.logScroll.Axis = layout.Vertical
 	g.logScroll.ScrollToEnd = true
@@ -209,7 +237,22 @@ func runNativeGUI(mgr *AppManager, autoConnect bool) {
 		g.logoOp.Filter = paint.FilterLinear
 	}
 
-	if autoConnect && len(mgr.BuildState().Nodes) > 0 {
+	mgr.SetOnChange(func() {
+		g.invalidate()
+		go notifyNativeTrayState(mgr)
+	})
+	mgr.SetOnLog(func() {
+		g.invalidate()
+	})
+
+	// Auto-start Mihomo companion (all nodes + local subscription) or active node on startup
+	if mgr.settings.MihomoCompanion && len(mgr.BuildState().Nodes) > 0 {
+		go func() {
+			if err := mgr.SetMihomoCompanion(true); err != nil {
+				g.showSnack(err.Error())
+			}
+		}()
+	} else if (autoConnect || startSilent) && len(mgr.BuildState().Nodes) > 0 {
 		go func() { _ = mgr.Connect("", mgr.settings.Mode) }()
 	}
 
@@ -220,6 +263,37 @@ func runNativeGUI(mgr *AppManager, autoConnect bool) {
 		g.shutdown()
 	}()
 
+	startNativeTray(mgr, func() { g.showWindow() }, func() { g.shutdown() })
+
+	// Only create & show the GPU window upfront when not launched silently into tray/menubar.
+	if !startSilent || !hasNativeTray() {
+		g.ensureWindow()
+	}
+
+	app.Main()
+}
+
+func (g *guiApp) invalidate() {
+	g.winMu.Lock()
+	w := g.win
+	g.winMu.Unlock()
+	if w != nil {
+		w.Invalidate()
+	}
+}
+
+func (g *guiApp) ensureWindow() {
+	g.winMu.Lock()
+	if g.winRun {
+		g.winMu.Unlock()
+		return
+	}
+	g.winRun = true
+	if g.th == nil {
+		g.th = newMD3MaterialTheme(g.pal)
+	}
+	g.winMu.Unlock()
+
 	go func() {
 		w := new(app.Window)
 		w.Option(
@@ -227,14 +301,9 @@ func runNativeGUI(mgr *AppManager, autoConnect bool) {
 			app.Size(unit.Dp(980), unit.Dp(660)),
 			app.MinSize(unit.Dp(760), unit.Dp(520)),
 		)
+		g.winMu.Lock()
 		g.win = w
-		mgr.SetOnChange(func() {
-			if g.win != nil {
-				g.win.Invalidate()
-			}
-			notifyNativeTrayState(mgr)
-		})
-		startNativeTray(mgr, func() { g.showWindow() }, func() { g.shutdown() })
+		g.winMu.Unlock()
 
 		if err := g.loop(w); err != nil {
 			fmt.Fprintf(os.Stderr, "GUI error: %v\n", err)
@@ -242,8 +311,32 @@ func runNativeGUI(mgr *AppManager, autoConnect bool) {
 		g.cleanup()
 		os.Exit(0)
 	}()
+}
 
-	app.Main()
+func (g *guiApp) showWindow() {
+	g.winMu.Lock()
+	running := g.winRun
+	g.winMu.Unlock()
+	if !running {
+		g.ensureWindow()
+		return
+	}
+	showNativeWindow()
+	g.invalidate()
+}
+
+func (g *guiApp) refreshAutostartCache() {
+	on, method, _ := autostartStatus()
+	g.autostartMu.Lock()
+	g.autostartOn = on
+	g.autostartMethod = method
+	g.autostartMu.Unlock()
+}
+
+func (g *guiApp) getAutostartCache() (bool, string) {
+	g.autostartMu.Lock()
+	defer g.autostartMu.Unlock()
+	return g.autostartOn, g.autostartMethod
 }
 
 func (g *guiApp) isQuitting() bool {
@@ -252,17 +345,11 @@ func (g *guiApp) isQuitting() bool {
 	return g.quitting
 }
 
-func (g *guiApp) showWindow() {
-	showNativeWindow()
-	if g.win != nil {
-		g.win.Invalidate()
-	}
-}
-
 func (g *guiApp) cleanup() {
 	g.quitOnce.Do(func() {
 		g.cancelCtx()
 		stopNativeTray()
+		g.mgr.StopMihomoSub()
 		g.mgr.Disconnect()
 	})
 }
@@ -280,24 +367,22 @@ func (g *guiApp) showSnack(msg string) {
 	g.snackMsg = msg
 	g.snackUntil = time.Now().Add(2600 * time.Millisecond)
 	g.snackMu.Unlock()
-	if g.win != nil {
-		g.win.Invalidate()
-	}
+	g.invalidate()
 	go func() {
-		time.Sleep(2700 * time.Millisecond)
-		if g.win != nil {
-			g.win.Invalidate()
-		}
+		time.Sleep(2650 * time.Millisecond)
+		g.invalidate()
+		time.Sleep(250 * time.Millisecond)
+		g.invalidate()
 	}()
 }
 
-func (g *guiApp) currentSnack() string {
+func (g *guiApp) snackState() (msg string, visible bool) {
 	g.snackMu.Lock()
 	defer g.snackMu.Unlock()
-	if g.snackMsg != "" && time.Now().Before(g.snackUntil) {
-		return g.snackMsg
+	if g.snackMsg == "" {
+		return "", false
 	}
-	return ""
+	return g.snackMsg, time.Now().Before(g.snackUntil)
 }
 
 func (g *guiApp) copyText(gtx layout.Context, txt, label string) {
@@ -308,14 +393,16 @@ func (g *guiApp) copyText(gtx layout.Context, txt, label string) {
 	g.showSnack("已复制" + label)
 }
 
+func (g *guiApp) switchTab(next uiTab) {
+	if g.tab == next {
+		return
+	}
+	g.tab = next
+	g.tabAnim.SetImmediate(0)
+}
+
 func (g *guiApp) toggleTheme() {
 	g.dark = !g.dark
-	if g.dark {
-		g.pal = md3Dark
-	} else {
-		g.pal = md3Light
-	}
-	applyMD3ToTheme(g.th, g.pal)
 	g.mgr.SetDarkThemePref(g.dark)
 }
 
@@ -353,9 +440,17 @@ func (g *guiApp) layout(gtx layout.Context) layout.Dimensions {
 	state := g.mgr.BuildState()
 	g.handleGlobalEvents(gtx, state)
 
+	// Smooth 220ms Light <-> Dark MD3 palette transition
+	darkTarget := float32(0)
+	if g.dark {
+		darkTarget = 1
+	}
+	themeT := g.themeAnim.Value(gtx, darkTarget, 220*time.Millisecond)
+	g.pal = lerpPalette(md3Light, md3Dark, themeT)
+	applyMD3ToTheme(g.th, g.pal)
+
 	fillBackground(gtx, g.pal.Bg)
 
-	// Main horizontal shell: Navigation Drawer + Content Area
 	dims := layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return g.layoutDrawer(gtx)
@@ -365,28 +460,36 @@ func (g *guiApp) layout(gtx layout.Context) layout.Dimensions {
 		}),
 	)
 
-	// Modal dialog overlay
+	// Smooth modal dialog entry
+	if g.modal != g.lastModal {
+		if g.modal != modalNone {
+			g.modalAnim.SetImmediate(0)
+		}
+		g.lastModal = g.modal
+	}
 	if g.modal != modalNone {
 		g.layoutModal(gtx, state)
 	}
 
-	// MD3 bottom-center snackbar
-	if msg := g.currentSnack(); msg != "" {
-		g.layoutSnackbar(gtx, msg)
-	}
+	// Smooth sliding MD3 snackbar
+	g.layoutSnackbar(gtx)
 
 	return dims
 }
 
 func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 	if g.navProxy.Clicked(gtx) {
-		g.tab = tabProxy
+		g.switchTab(tabProxy)
 	}
 	if g.navLogs.Clicked(gtx) {
-		g.tab = tabLogs
+		g.switchTab(tabLogs)
 	}
 	if g.navSettings.Clicked(gtx) {
-		g.tab = tabSettings
+		g.switchTab(tabSettings)
+		go func() {
+			g.refreshAutostartCache()
+			g.invalidate()
+		}()
 	}
 	if g.themeBtn.Clicked(gtx) {
 		g.toggleTheme()
@@ -414,7 +517,7 @@ func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 		}
 	}
 
-	if g.sysProxySw.Clicked(gtx) {
+	if g.sysProxySw.btn.Clicked(gtx) {
 		next := !state.SysProxyOn
 		go func() {
 			if err := g.mgr.SetSystemProxy(next); err != nil {
@@ -461,6 +564,66 @@ func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 		go g.triggerConfigPick(curPath)
 	}
 
+	// Mihomo companion mode toggle & one-click Clash Verge / FlClash import
+	if g.mihomoCompSw.btn.Clicked(gtx) {
+		next := !state.Settings.MihomoCompanion
+		go func() {
+			if err := g.mgr.SetMihomoCompanion(next); err != nil {
+				g.showSnack(err.Error())
+			} else if next {
+				g.showSnack("已开启 Mihomo 伴侣模式")
+			} else {
+				g.showSnack("已关闭 Mihomo 伴侣模式")
+			}
+		}()
+	}
+	if g.importClashBtn.Clicked(gtx) {
+		go func() {
+			if _, err := g.mgr.ImportToMihomo(); err != nil {
+				g.showSnack(err.Error())
+			} else {
+				g.showSnack("已唤起 Clash 客户端导入订阅")
+			}
+		}()
+	}
+	if g.copySubURLBtn.Clicked(gtx) {
+		if !state.MihomoSubOn {
+			go func() { _ = g.mgr.SetMihomoCompanion(true) }()
+		}
+		g.copyText(gtx, state.MihomoSubURL, " Mihomo 订阅链接")
+	}
+	if g.copyProvURLBtn.Clicked(gtx) {
+		if !state.MihomoSubOn {
+			go func() { _ = g.mgr.SetMihomoCompanion(true) }()
+		}
+		g.copyText(gtx, state.MihomoProvURL, " Provider 链接")
+	}
+
+	// Cross-platform silent boot autostart toggle
+	if g.autostartSw.btn.Clicked(gtx) {
+		on, _ := g.getAutostartCache()
+		next := !on
+		cfgPath := state.ConfigPath
+		active := state.ActiveNode
+		settings := state.Settings
+		go func() {
+			var msg string
+			var err error
+			if next {
+				msg, err = enableAutostart(cfgPath, active, settings)
+			} else {
+				msg, err = disableAutostart()
+			}
+			g.refreshAutostartCache()
+			g.invalidate()
+			if err != nil {
+				g.showSnack(err.Error())
+			} else {
+				g.showSnack(msg)
+			}
+		}()
+	}
+
 	if g.modeSingleBtn.Clicked(gtx) && state.Settings.Mode != "single" {
 		next := state.Settings
 		next.Mode = "single"
@@ -471,12 +634,12 @@ func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 		next.Mode = "all"
 		go g.applySettings(next)
 	}
-	if g.allowLANSw.Clicked(gtx) {
+	if g.allowLANSw.btn.Clicked(gtx) {
 		next := state.Settings
 		next.AllowLAN = !next.AllowLAN
 		go g.applySettings(next)
 	}
-	if g.socksOnlySw.Clicked(gtx) {
+	if g.socksOnlySw.btn.Clicked(gtx) {
 		next := state.Settings
 		next.SocksOnly = !next.SocksOnly
 		go g.applySettings(next)
@@ -532,9 +695,7 @@ func (g *guiApp) triggerConfigPick(curPath string) {
 		if errors.Is(err, errPickerUnavailable) {
 			g.pathEd.SetText(curPath)
 			g.modal = modalPickPath
-			if g.win != nil {
-				g.win.Invalidate()
-			}
+			g.invalidate()
 			return
 		}
 		g.showSnack(err.Error())
@@ -558,7 +719,7 @@ func (g *guiApp) layoutDrawer(gtx layout.Context) layout.Dimensions {
 
 	return layout.Inset{Top: unit.Dp(20), Bottom: unit.Dp(16), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			// Brand header with embedded Rill 3-wave icon
+			// Brand header
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(20), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -587,17 +748,39 @@ func (g *guiApp) layoutDrawer(gtx layout.Context) layout.Dimensions {
 				})
 			}),
 
-			// Navigation items
+			// Navigation stack with smooth gliding MD3 active pill indicator
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return navDrawerItem(gtx, g.th, g.pal, &g.navProxy, icoGlobe, "代理", g.tab == tabProxy)
-			}),
-			layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return navDrawerItem(gtx, g.th, g.pal, &g.navLogs, icoLog, "日志", g.tab == tabLogs)
-			}),
-			layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return navDrawerItem(gtx, g.th, g.pal, &g.navSettings, icoSettings, "设置", g.tab == tabSettings)
+				itemH := gtx.Dp(48)
+				gap := gtx.Dp(4)
+				step := float32(itemH + gap)
+				pillPos := g.navAnim.Value(gtx, float32(g.tab), 210*time.Millisecond)
+				pillY := int(math.Round(float64(pillPos * step)))
+
+				return layout.Stack{}.Layout(gtx,
+					layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+						pillW := gtx.Constraints.Max.X
+						off := op.Offset(image.Pt(0, pillY)).Push(gtx.Ops)
+						rr := clip.UniformRRect(image.Rectangle{Max: image.Pt(pillW, itemH)}, itemH/2)
+						paint.FillShape(gtx.Ops, g.pal.PrimaryContainer, rr.Op(gtx.Ops))
+						off.Pop()
+						return layout.Dimensions{Size: gtx.Constraints.Min}
+					}),
+					layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return navDrawerItem(gtx, g.th, g.pal, &g.navProxy, icoGlobe, "代理", g.tab == tabProxy)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return navDrawerItem(gtx, g.th, g.pal, &g.navLogs, icoLog, "日志", g.tab == tabLogs)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return navDrawerItem(gtx, g.th, g.pal, &g.navSettings, icoSettings, "设置", g.tab == tabSettings)
+							}),
+						)
+					}),
+				)
 			}),
 
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -626,8 +809,13 @@ func (g *guiApp) layoutDrawer(gtx layout.Context) layout.Dimensions {
 }
 
 func (g *guiApp) layoutContent(gtx layout.Context, state stateResponse) layout.Dimensions {
+	tabP := g.tabAnim.Value(gtx, 1, 160*time.Millisecond)
+	slideY := int(math.Round(float64((1 - tabP) * float32(gtx.Dp(10)))))
+	if slideY > 0 {
+		defer op.Offset(image.Pt(0, slideY)).Push(gtx.Ops).Pop()
+	}
+
 	return layout.Inset{Top: unit.Dp(28), Bottom: unit.Dp(28), Left: unit.Dp(32), Right: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		// Center content column with max width 780dp for calm MD3 breathing room
 		maxW := gtx.Dp(780)
 		if gtx.Constraints.Max.X > maxW {
 			pad := (gtx.Constraints.Max.X - maxW) / 2
@@ -650,12 +838,28 @@ func (g *guiApp) layoutActiveTab(gtx layout.Context, state stateResponse) layout
 	}
 }
 
-func (g *guiApp) layoutSnackbar(gtx layout.Context, msg string) {
+func (g *guiApp) layoutSnackbar(gtx layout.Context) {
+	msg, vis := g.snackState()
+	target := float32(0)
+	dur := 180 * time.Millisecond
+	if vis {
+		target = 1
+		dur = 200 * time.Millisecond
+	}
+	t := g.snackAnim.Value(gtx, target, dur)
+	if msg == "" || t <= 0.01 {
+		return
+	}
+
 	layout.S.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		dy := int(math.Round(float64((1 - t) * float32(gtx.Dp(22)))))
+		defer op.Offset(image.Pt(0, dy)).Push(gtx.Ops).Pop()
 		return layout.Inset{Bottom: unit.Dp(24)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return roundedCard(gtx, unit.Dp(12), g.pal.SnackbarBg, func(gtx layout.Context) layout.Dimensions {
+			bg := scaleAlpha(g.pal.SnackbarBg, t)
+			fg := scaleAlpha(g.pal.SnackbarFg, t)
+			return roundedCard(gtx, unit.Dp(12), bg, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(11), Bottom: unit.Dp(11), Left: unit.Dp(20), Right: unit.Dp(20)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return labelSingleLine(gtx, g.th, msg, unit.Sp(13.5), g.pal.SnackbarFg, fontRegular)
+					return labelSingleLine(gtx, g.th, msg, unit.Sp(13.5), fg, fontRegular)
 				})
 			})
 		})

@@ -78,6 +78,33 @@ func systemProxyPlatformNote() string {
 	return "Windows WinINET Registry (HTTP + HTTPS)"
 }
 
+var (
+	winShell32DLL     = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteW = winShell32DLL.NewProc("ShellExecuteW")
+)
+
+func openSystemURL(rawURL string) error {
+	verb, err := windows.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	target, err := windows.UTF16PtrFromString(rawURL)
+	if err != nil {
+		return err
+	}
+	const swShowNormal = 1
+	r, _, callErr := procShellExecuteW.Call(
+		0,
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(target)),
+		0, 0, swShowNormal,
+	)
+	if r <= 32 {
+		return fmt.Errorf("ShellExecuteW failed (code %d): %v", r, callErr)
+	}
+	return nil
+}
+
 type winOpenFileNameW struct {
 	lStructSize       uint32
 	hwndOwner         uintptr

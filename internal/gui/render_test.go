@@ -58,9 +58,20 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 			tab:        tab,
 			nodeClicks: make(map[string]*nodeRowWidgets),
 		}
+		if dark {
+			g.themeAnim.SetImmediate(1)
+		} else {
+			g.themeAnim.SetImmediate(0)
+		}
+		g.navAnim.SetImmediate(float32(tab))
+		g.tabAnim.SetImmediate(1)
+		g.connAnim.SetImmediate(1)
 		g.proxyScroll.Axis = layout.Vertical
 		g.logScroll.Axis = layout.Vertical
 		g.settingsScroll.Axis = layout.Vertical
+		if tab == tabSettings {
+			g.settingsScroll.Position.First = 2 // showcase the new Mihomo Companion & Autostart card
+		}
 		g.listenEd.SingleLine = true
 		g.listenEd.SetText("127.0.0.1:18780")
 		g.listenSynced = "127.0.0.1:18780"

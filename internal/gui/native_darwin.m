@@ -13,6 +13,7 @@ extern void goMacTrayAction(int action);
 @property (nonatomic, strong) NSMenuItem *connectItem;
 @property (nonatomic, strong) NSMenuItem *sysProxyItem;
 @property (nonatomic, strong) NSMenuItem *proxyCopyItem;
+@property (nonatomic, assign) BOOL allowActiveReopen;
 @end
 
 static RillMacBridge *gBridge = nil;
@@ -51,8 +52,13 @@ static NSImage *makeMacTrayIcon(BOOL connected) {
 - (void)onCopyProxy:(id)sender { goMacTrayAction(4); }
 - (void)onQuit:(id)sender { goMacTrayAction(5); }
 - (void)onAppBecameActive:(NSNotification *)n {
-    if (self.mainWindow && ![self.mainWindow isVisible]) {
-        [self.mainWindow makeKeyAndOrderFront:nil];
+    if (!self.allowActiveReopen) return;
+    if (self.mainWindow) {
+        if (![self.mainWindow isVisible]) {
+            [self.mainWindow makeKeyAndOrderFront:nil];
+        }
+    } else {
+        goMacTrayAction(1);
     }
 }
 @end
@@ -122,6 +128,9 @@ void macSetupTray(void) {
         gBridge.connectItem = conn;
         gBridge.sysProxyItem = sp;
         gBridge.proxyCopyItem = cp;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (gBridge) gBridge.allowActiveReopen = YES;
+        });
     });
 }
 

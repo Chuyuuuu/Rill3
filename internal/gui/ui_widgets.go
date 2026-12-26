@@ -5,6 +5,8 @@ package gui
 import (
 	"image"
 	"image/color"
+	"math"
+	"time"
 
 	"gioui.org/font"
 	"gioui.org/io/pointer"
@@ -16,6 +18,11 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 )
+
+type animatedSwitch struct {
+	btn  widget.Clickable
+	anim animFloat
+}
 
 func fillBackground(gtx layout.Context, col color.NRGBA) {
 	paint.FillShape(gtx.Ops, col, clip.Rect{Max: gtx.Constraints.Max}.Op())
@@ -78,7 +85,9 @@ func pillButton(gtx layout.Context, th *material.Theme, pal md3Palette, btn *wid
 		if bg.A > 0 {
 			paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
 		}
-		if btn.Hovered() {
+		if btn.Pressed() {
+			paint.FillShape(gtx.Ops, scaleAlpha(pal.Hover, 1.5), rr.Op(gtx.Ops))
+		} else if btn.Hovered() {
 			paint.FillShape(gtx.Ops, pal.Hover, rr.Op(gtx.Ops))
 		}
 		stack := rr.Push(gtx.Ops)
@@ -101,7 +110,9 @@ func iconCircleButton(gtx layout.Context, pal md3Palette, btn *widget.Clickable,
 		box := gtx.Dp(sizeDp)
 		sz := image.Pt(box, box)
 		rr := clip.UniformRRect(image.Rectangle{Max: sz}, box/2)
-		if btn.Hovered() {
+		if btn.Pressed() {
+			paint.FillShape(gtx.Ops, scaleAlpha(hoverBg, 1.4), rr.Op(gtx.Ops))
+		} else if btn.Hovered() {
 			paint.FillShape(gtx.Ops, hoverBg, rr.Op(gtx.Ops))
 		}
 		stack := rr.Push(gtx.Ops)
@@ -117,42 +128,59 @@ func iconCircleButton(gtx layout.Context, pal md3Palette, btn *widget.Clickable,
 	})
 }
 
-// md3Switch renders an authentic Material Design 3 52x32 switch with checkmark thumb.
-func md3Switch(gtx layout.Context, pal md3Palette, btn *widget.Clickable, on bool) layout.Dimensions {
-	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+// md3AnimatedSwitch renders a silky 60/120Hz Material Design 3 52x32 switch with
+// elastic thumb expansion (16dp <-> 24dp), track color morph, and checkmark fade.
+func md3AnimatedSwitch(gtx layout.Context, pal md3Palette, sw *animatedSwitch, on bool) layout.Dimensions {
+	target := float32(0)
+	if on {
+		target = 1
+	}
+	t := sw.anim.Value(gtx, target, 200*time.Millisecond)
+
+	return sw.btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		w := gtx.Dp(52)
 		h := gtx.Dp(32)
 		sz := image.Pt(w, h)
 		trackRR := clip.UniformRRect(image.Rectangle{Max: sz}, h/2)
 
-		if on {
-			paint.FillShape(gtx.Ops, pal.Primary, trackRR.Op(gtx.Ops))
-		} else {
-			paint.FillShape(gtx.Ops, pal.SurfaceHigh, trackRR.Op(gtx.Ops))
+		trackCol := lerpColor(pal.SurfaceHigh, pal.Primary, t)
+		paint.FillShape(gtx.Ops, trackCol, trackRR.Op(gtx.Ops))
+
+		if t < 0.99 {
+			borderCol := scaleAlpha(pal.Outline, 1-t)
 			borderW := float32(gtx.Dp(2))
 			inset := gtx.Dp(1)
 			strokeRR := clip.UniformRRect(image.Rect(inset, inset, w-inset, h-inset), (h-2*inset)/2)
-			paint.FillShape(gtx.Ops, pal.Outline, clip.Stroke{Path: strokeRR.Path(gtx.Ops), Width: borderW}.Op())
+			paint.FillShape(gtx.Ops, borderCol, clip.Stroke{Path: strokeRR.Path(gtx.Ops), Width: borderW}.Op())
 		}
 
 		stack := trackRR.Push(gtx.Ops)
 		pointer.CursorPointer.Add(gtx.Ops)
-		if on {
-			thumbD := gtx.Dp(24)
-			tx := w - thumbD - gtx.Dp(4)
-			ty := (h - thumbD) / 2
-			paint.FillShape(gtx.Ops, pal.OnPrimary, clip.Ellipse(image.Rect(tx, ty, tx+thumbD, ty+thumbD)).Op(gtx.Ops))
+
+		// Elastic thumb diameter: 16dp (off) -> 24dp (on), subtle 2dp expand while pressed
+		baseD := lerpF32(float32(gtx.Dp(16)), float32(gtx.Dp(24)), t)
+		if sw.btn.Pressed() {
+			baseD += float32(gtx.Dp(2))
+		}
+		thumbD := int(math.Round(float64(baseD)))
+		// Center X glides smoothly from 16dp (off center) to 36dp (on center)
+		cx := lerpF32(float32(gtx.Dp(16)), float32(w-gtx.Dp(16)), t)
+		tx := int(math.Round(float64(cx))) - thumbD/2
+		ty := (h - thumbD) / 2
+
+		thumbCol := lerpColor(pal.Outline, pal.OnPrimary, t)
+		paint.FillShape(gtx.Ops, thumbCol, clip.Ellipse(image.Rect(tx, ty, tx+thumbD, ty+thumbD)).Op(gtx.Ops))
+
+		if t > 0.25 {
+			chkAlpha := (t - 0.25) / 0.75
+			chkCol := scaleAlpha(pal.Primary, chkAlpha)
 			chkDp := unit.Dp(14)
 			chkPx := gtx.Dp(chkDp)
 			off := op.Offset(image.Pt(tx+(thumbD-chkPx)/2, ty+(thumbD-chkPx)/2)).Push(gtx.Ops)
-			drawVectorIcon(gtx, icoCheck, chkDp, pal.Primary)
+			drawVectorIcon(gtx, icoCheck, chkDp, chkCol)
 			off.Pop()
-		} else {
-			thumbD := gtx.Dp(16)
-			tx := gtx.Dp(8)
-			ty := (h - thumbD) / 2
-			paint.FillShape(gtx.Ops, pal.Outline, clip.Ellipse(image.Rect(tx, ty, tx+thumbD, ty+thumbD)).Op(gtx.Ops))
 		}
+
 		stack.Pop()
 		return layout.Dimensions{Size: sz}
 	})
@@ -220,6 +248,8 @@ func md3EditorField(gtx layout.Context, th *material.Theme, pal md3Palette, ed *
 	return dims
 }
 
+// navDrawerItem renders one navigation destination (active pill background is drawn
+// smoothly as a gliding indicator behind the stack by layoutDrawer).
 func navDrawerItem(gtx layout.Context, th *material.Theme, pal md3Palette, btn *widget.Clickable, kind iconKind, label string, active bool) layout.Dimensions {
 	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		h := gtx.Dp(48)
@@ -229,7 +259,6 @@ func navDrawerItem(gtx layout.Context, th *material.Theme, pal md3Palette, btn *
 
 		fg := pal.OnSurfaceVariant
 		if active {
-			paint.FillShape(gtx.Ops, pal.PrimaryContainer, rr.Op(gtx.Ops))
 			fg = pal.OnPrimaryContainer
 		} else if btn.Hovered() {
 			paint.FillShape(gtx.Ops, pal.Hover, rr.Op(gtx.Ops))
