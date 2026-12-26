@@ -7,131 +7,122 @@
 | Node Role | Hardware & Kernel | Measured Link Characteristics | Protocol & Test Configuration |
 | :--- | :--- | :--- | :--- |
 | Quanzhou China Telecom (Client) | 2 vCPU x86_64, Debian 11, Linux 5.10, 16 MiB buffers | Dual-stack; IPv4 & IPv6 uplinks independently capped at ~10 Mbps; downlink ~500 Mbps ceiling | Unified load generator; randomized interleaving; incompressible random streams via loopback `origin.py`; end-to-end SHA-256 verification |
-| France Node | 1 vCPU Xeon E5-2680 v4 (AVX2), 967 MiB RAM, Debian 13, Linux 6.12 | IPv4 only; RTT 188–211 ms; daytime return UDP loss 15%–22% | Rill/3 (`adea5df`, 8 lanes) vs. Hysteria v2.14.1 (port-hopping) |
-| US West Oracle Node | 2 vCPU ARM64 Neoverse-N1, 11.9 GiB RAM, Ubuntu, Linux 7.0 | Dual-stack; IPv4/IPv6 RTT 168–180 ms (ICMP disabled on OCI) | 5-way dual-stack: Rill/3 (8 lanes v4/v6/dual) vs. Hysteria v2.14.0 (port-hopping) |
-| Hong Kong Asymmetric Node | 2 vCPU EPYC 7513, 7.9 GiB RAM, Ubuntu, Linux 6.8, `fq` | Dual-stack; IPv4 RTT 76–92 ms (~60% daytime UDP loss); IPv6 RTT 332–340 ms | 5-way dual-stack: Rill/3 (8 lanes v4/v6/dual) vs. Hysteria v2.14.1 (port-hopping) |
+| France Node | 1 vCPU Xeon E5-2680 v4 (AVX2), 967 MiB RAM, Debian 13, Linux 6.12 | IPv4 only; RTT 200–209 ms | Rill/3 (`2df5899`, 8 lanes) vs. Hysteria v2.14.0 (29-port hopping) |
+| US West Oracle Node | 2 vCPU ARM64 Neoverse-N1, 11.9 GiB RAM, Ubuntu, Linux 7.0 | Dual-stack; IPv4/IPv6 RTT 170–192 ms (ICMP disabled on OCI) | 5-way dual-stack: Rill/3 (`2df5899`, 8 lanes v4/v6/dual) vs. Hysteria v2.14.0 (29-port hopping) |
+| Hong Kong Asymmetric Node | 2 vCPU EPYC 7513, 7.9 GiB RAM, Ubuntu, Linux 6.8, `fq` | Dual-stack; IPv4 RTT 96–99 ms; IPv6 RTT 329–340 ms | 5-way dual-stack: Rill/3 (`2df5899`, 8 lanes v4/v6/dual) vs. Hysteria v2.14.0 (29-port hopping) |
 
 | Protocol | Parameters |
 | :--- | :--- |
-| Rill/3 | `-cover mimic -stealth standard -sni www.apple.com -fallback -probe-site`, pure adaptive (`-target-mbps` disabled), 8 lanes |
-| Hysteria2 | Salamander obfuscation, port-hopping (`61001–61949`), `up: 100 mbps / down: 300 mbps` |
+| Rill/3 (`2df5899`) | `-cover mimic -stealth standard -sni www.apple.com -fallback -probe-site -fast-open`, pure adaptive (`-target-mbps` disabled), 8 lanes |
+| Hysteria2 (`v2.14.0`) | Salamander obfuscation, 29-port hopping (`51921–51949` FR/HK; `61921–61949` US, `hopInterval: 30s`), `up: 100 mbps / down: 300 mbps` |
 
-## France Node (1 vCPU / 1 GiB) — Daytime IPv4
+## France Node (1 vCPU / 1 GiB) — IPv4
 
 | Workload | Protocol | Pass | Median (Mbps) | Range (Worst–Best) | TTFB | vs. Hysteria2 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| Interactive `64 KiB × 8` | **Rill/3 (`adea5df`)** | **8/8** | **2.75** | 1.26–**2.78** | **0.188 s** | **+439.2% (5.39×)** |
-| Interactive `64 KiB × 8` | Hysteria v2.14.1 | 8/8 | 0.51 | 0.41–0.72 | 0.487 s | Baseline |
-| Single-stream `32 MiB × 5` | **Rill/3 (`adea5df`)** | **5/5** | **219.17** | **200.79–233.01** | **0.188 s** | **+353.7% (4.54×)** |
-| Single-stream `32 MiB × 5` | Hysteria v2.14.1 | 5/5 | 48.31 | 37.76–66.57 | 0.482 s | Baseline |
-| 4-stream `4×8 MiB × 4` | **Rill/3 (`adea5df`)** | **4/4** | **190.61** | **154.67–239.52** | **0.209 s** | **+140.8% (2.41×)** |
-| 4-stream `4×8 MiB × 4` | Hysteria v2.14.1 | 4/4 | 79.17 | 70.52–82.49 | 0.456 s | Baseline |
-| Single-stream Upload `8 MiB × 3` | **Rill/3 (`adea5df`)** | **3/3** | 10.17 | **9.86–10.37** | **0.000 s** | -0.5% |
-| Single-stream Upload `8 MiB × 3` | Hysteria v2.14.1 | 3/3 | 10.22 | 9.43–10.22 | 0.227 s | Baseline |
-| 4-Metric GeoMean & CPU | **Rill/3 (`adea5df`)** | **20/20** | — | Server **6 s** (127 MiB) | Client **7 s** | **+176.7% (2.77×)** |
-| 4-Metric GeoMean & CPU | Hysteria v2.14.1 | 20/20 | — | Server 7 s (55 MiB) | Client 10 s | Baseline |
-
-## France Node (1 vCPU / 1 GiB) — Off-Peak IPv4 (03:30)
-
-| Workload | Rill/3 (`d0725d1`) | Hysteria v2.14.1 | vs. Hysteria2 |
-| :--- | :---: | :---: | :---: |
-| Interactive `64 KiB × 8` | **2.53 Mbps** | 1.27 Mbps | **+99.2% (1.99×)** |
-| Single-stream `32 MiB × 5` | **355.56 Mbps** (peak 363.96) | 146.62 Mbps | **+142.5% (2.43×)** |
-| 4-stream `4×8 MiB × 4` | **344.80 Mbps** (peak 369.90) | 195.88 Mbps | **+76.0% (1.76×)** |
-| Single-stream Upload `8 MiB × 3` | 10.06 Mbps | 10.09 Mbps | -0.3% |
-| Pass Rate / 4-Metric GeoMean / Server CPU | **20/20** / **2.03×** / **4 s** | 20/20 / 1.00× / 5 s | **+103.0%** |
+| Interactive `64 KiB × 8` | **Rill/3 (`2df5899`)** | **8/8** | **2.77** | **2.40–2.78** | **0.189 s** | **+133.3% (2.33×)** |
+| Interactive `64 KiB × 8` | Hysteria v2.14.0 | 8/8 | 1.19 | 1.17–1.19 | 0.441 s | Baseline |
+| Single-stream `32 MiB × 5` | **Rill/3 (`2df5899`)** | **5/5** | **274.67** | 113.23–**296.03** | **0.190 s** | **+62.0% (1.62×)** |
+| Single-stream `32 MiB × 5` | Hysteria v2.14.0 | 5/5 | 169.50 | **150.44**–170.28 | 0.433 s | Baseline |
+| 4-stream `4×8 MiB × 4` | **Rill/3 (`2df5899`)** | **4/4** | **345.12** | **245.50–386.44** | **0.217 s** | **+74.3% (1.74×)** |
+| 4-stream `4×8 MiB × 4` | Hysteria v2.14.0 | 4/4 | 198.00 | 196.10–198.63 | 0.431 s | Baseline |
+| Single-stream Upload `8 MiB × 3` | Rill/3 (`2df5899`) | **3/3** | 9.27 | 8.89–9.38 | **0.000 s** | -7.2% |
+| Single-stream Upload `8 MiB × 3` | **Hysteria v2.14.0** | 3/3 | **9.99** | **9.80–10.83** | 0.223 s | Baseline |
+| 4-Metric GeoMean & CPU | **Rill/3 (`2df5899`)** | **20/20** | — | Server **5.9 s** (109.8 MiB) | Client **5.9 s** | **+57.2% (1.57×)** |
+| 4-Metric GeoMean & CPU | Hysteria v2.14.0 | 20/20 | — | Server 6.1 s (60.1 MiB) | Client 7.8 s | Baseline |
 
 ## US West Oracle ARM64 — Dual-Stack 5-Way
 
 | Workload | Mode | Pass | Median (Mbps) | Range (Worst–Best) | TTFB | vs. `hy2_v4` | vs. `hy2_v6` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Interactive `64 KiB × 6` | `hy2_v4` | 6/6 | 0.63 | 0.48–1.00 | 0.350 s | Baseline | -33.7% |
-| Interactive `64 KiB × 6` | `hy2_v6` | 6/6 | 0.95 | 0.57–0.96 | 0.369 s | +50.8% | Baseline |
-| Interactive `64 KiB × 6` | **`rill_v4`** | **6/6** | **3.09** | **2.96–3.10** | **0.168 s** | **+390.5%** | **+225.3%** |
-| Interactive `64 KiB × 6` | **`rill_v6`** | **6/6** | **2.86** | 1.30–2.97 | **0.177 s** | **+354.0%** | **+201.1%** |
-| Interactive `64 KiB × 6` | **`rill_dual`** | **6/6** | **2.83** | 1.33–3.01 | **0.174 s** | **+349.2%** | **+197.9%** |
-| Single-stream `32 MiB × 5` | `hy2_v4` | 5/5 | 60.84 | 53.35–64.25 | 0.373 s | Baseline | -0.5% |
-| Single-stream `32 MiB × 5` | `hy2_v6` | 5/5 | 61.14 | 44.56–70.14 | 0.365 s | +0.5% | Baseline |
-| Single-stream `32 MiB × 5` | **`rill_v4`** | **5/5** | **228.10** | **178.86**–242.99 | **0.168 s** | **+274.9%** | **+273.1%** |
-| Single-stream `32 MiB × 5` | **`rill_v6`** | **5/5** | **173.98** | 118.18–**260.80** | **0.176 s** | **+186.0%** | **+184.6%** |
-| Single-stream `32 MiB × 5` | **`rill_dual`** | **5/5** | **231.21** | 149.53–253.60 | **0.173 s** | **+280.0%** | **+278.2%** |
-| 4-stream `4×8 MiB × 4` | `hy2_v4` | 4/4 | 99.51 | 81.47–113.66 | 0.524 s | Baseline | +14.2% |
-| 4-stream `4×8 MiB × 4` | `hy2_v6` | 4/4 | 87.14 | 85.02–104.45 | 0.386 s | -12.4% | Baseline |
-| 4-stream `4×8 MiB × 4` | **`rill_v4`** | **4/4** | **231.65** | 212.50–**253.03** | **0.174 s** | **+132.8%** | **+165.8%** |
-| 4-stream `4×8 MiB × 4` | **`rill_v6`** | **4/4** | **208.31** | 201.67–219.45 | **0.187 s** | **+109.3%** | **+139.1%** |
-| 4-stream `4×8 MiB × 4` | **`rill_dual`** | **4/4** | **240.81** | **230.55**–244.78 | **0.182 s** | **+142.0%** | **+176.3%** |
-| Single-stream Upload `16 MiB × 3` | `hy2_v4` | 3/3 | 9.80 | 9.80–10.02 | 0.186 s | Baseline | +3.6% |
-| Single-stream Upload `16 MiB × 3` | `hy2_v6` | 1/3 | 9.46 | 9.46–9.46 | 0.539 s | -3.5% | Baseline |
-| Single-stream Upload `16 MiB × 3` | `rill_v4` | **3/3** | 9.85 | 9.83–9.94 | **0.000 s** | +0.5% | +4.1% |
-| Single-stream Upload `16 MiB × 3` | `rill_v6` | **3/3** | 9.75 | 9.60–9.75 | **0.000 s** | -0.5% | +3.1% |
-| Single-stream Upload `16 MiB × 3` | **`rill_dual`** | **3/3** | **17.40** | **17.12–18.18** | **0.000 s** | **+77.6%** | **+83.9%** |
-| Server Resource | Rill/3 (3 sessions) / Hy2 (2 sessions) | — | — | **28 s CPU (96.6 MiB)** / 32 s CPU (69.9 MiB) | — | — | — |
+| Interactive `64 KiB × 6` | `hy2_v4` | 6/6 | 1.41 | 1.34–1.44 | 0.371 s | Baseline | +1.0% |
+| Interactive `64 KiB × 6` | `hy2_v6` | 6/6 | 1.39 | 0.88–1.43 | 0.375 s | -1.0% | Baseline |
+| Interactive `64 KiB × 6` | **`rill_v4`** | **6/6** | **2.94** | 2.93–2.94 | 0.178 s | **+108.8%** | **+111.0%** |
+| Interactive `64 KiB × 6` | **`rill_v6`** | **6/6** | **3.03** | **2.97–3.03** | **0.172 s** | **+115.1%** | **+117.3%** |
+| Interactive `64 KiB × 6` | **`rill_dual`** | **6/6** | **2.87** | 2.80–2.88 | 0.178 s | **+104.4%** | **+106.5%** |
+| Single-stream `32 MiB × 5` | `hy2_v4` | 5/5 | 156.09 | 127.38–184.52 | 0.383 s | Baseline | +2.5% |
+| Single-stream `32 MiB × 5` | `hy2_v6` | 5/5 | 152.32 | 72.79–167.21 | 0.364 s | -2.4% | Baseline |
+| Single-stream `32 MiB × 5` | **`rill_v4`** | **5/5** | **321.34** | 133.34–**445.99** | 0.178 s | **+105.9%** | **+111.0%** |
+| Single-stream `32 MiB × 5` | **`rill_v6`** | **5/5** | **209.76** | **134.35**–246.89 | **0.176 s** | **+34.4%** | **+37.7%** |
+| Single-stream `32 MiB × 5` | **`rill_dual`** | **5/5** | **311.98** | 117.62–370.54 | 0.177 s | **+99.9%** | **+104.8%** |
+| 4-stream `4×8 MiB × 4` | `hy2_v4` | 4/4 | 182.22 | 154.14–186.07 | 0.387 s | Baseline | +12.2% |
+| 4-stream `4×8 MiB × 4` | `hy2_v6` | 4/4 | 162.44 | 139.53–173.71 | 0.368 s | -10.9% | Baseline |
+| 4-stream `4×8 MiB × 4` | **`rill_v4`** | **4/4** | **283.66** | 211.26–328.10 | 0.185 s | **+55.7%** | **+74.6%** |
+| 4-stream `4×8 MiB × 4` | **`rill_v6`** | **4/4** | **224.62** | 200.27–254.50 | **0.181 s** | **+23.3%** | **+38.3%** |
+| 4-stream `4×8 MiB × 4` | **`rill_dual`** | **4/4** | **409.16** | **322.20–427.45** | 0.184 s | **+124.5%** | **+151.9%** |
+| Single-stream Upload `16 MiB × 3` | `hy2_v4` | 3/3 | 9.90 | 9.77–10.41 | 0.181 s | Baseline | +4.8% |
+| Single-stream Upload `16 MiB × 3` | `hy2_v6` | 1/3 | 9.45 | 9.45–9.45 | 0.518 s | -4.5% | Baseline |
+| Single-stream Upload `16 MiB × 3` | `rill_v4` | **3/3** | 9.19 | 7.84–9.75 | **0.000 s** | -7.1% | -2.7% |
+| Single-stream Upload `16 MiB × 3` | `rill_v6` | **3/3** | 9.43 | 9.37–9.52 | **0.000 s** | -4.8% | -0.3% |
+| Single-stream Upload `16 MiB × 3` | **`rill_dual`** | **3/3** | **19.68** | **15.93–19.91** | **0.000 s** | **+98.8%** | **+108.3%** |
+| Server Resource | Rill/3 (3 sessions) / Hy2 (2 sessions) | — | — | **25.9 s CPU (44.2 MiB)** / 28.5 s CPU (65.3 MiB) | — | — | — |
 
 ## Hong Kong Asymmetric Dual-Stack — Dual-Stack 5-Way
 
 | Workload | Mode | Pass | Median (Mbps) | Range (Worst–Best) | TTFB | vs. `hy2_v4` | vs. `hy2_v6` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Interactive `64 KiB × 6` | `hy2_v4` | 6/6 | 1.19 | 0.90–1.50 | 0.153 s | Baseline | +205.1% |
-| Interactive `64 KiB × 6` | `hy2_v6` | 6/6 | 0.39 | 0.38–0.52 | 0.673 s | -67.2% | Baseline |
-| Interactive `64 KiB × 6` | `rill_v4` | **6/6** | 0.68 | 0.60–1.48 | **0.077 s** | -42.9% | +74.4% |
-| Interactive `64 KiB × 6` | **`rill_v6`** | **6/6** | **1.57** | **1.54**–1.58 | 0.332 s | **+31.9%** | **+302.6%** |
-| Interactive `64 KiB × 6` | **`rill_dual`** | **6/6** | **2.15** | 0.55–**2.50** | 0.162 s | **+80.7%** | **+451.3%** |
-| Single-stream `32 MiB × 5` | `hy2_v4` | 5/5 | 54.16 | 45.88–63.15 | 0.161 s | Baseline | +69.6% |
-| Single-stream `32 MiB × 5` | `hy2_v6` | 5/5 | 31.93 | 21.26–37.98 | 0.671 s | -41.0% | Baseline |
-| Single-stream `32 MiB × 5` | `rill_v4` | **5/5** | 45.90 | 31.17–50.83 | **0.077 s** | -15.3% | +43.8% |
-| Single-stream `32 MiB × 5` | **`rill_v6`** | **5/5** | **136.62** | **106.22–175.79** | 0.332 s | **+152.3%** | **+327.9%** |
-| Single-stream `32 MiB × 5` | **`rill_dual`** | **5/5** | **96.73** | 84.91–129.86 | 0.240 s | **+78.6%** | **+202.9%** |
-| 4-stream `4×8 MiB × 4` | `hy2_v4` | 4/4 | 97.75 | 94.34–109.61 | 0.218 s | Baseline | +52.6% |
-| 4-stream `4×8 MiB × 4` | `hy2_v6` | 4/4 | 64.05 | 55.06–69.53 | 0.697 s | -34.5% | Baseline |
-| 4-stream `4×8 MiB × 4` | `rill_v4` | **4/4** | 37.80 | 30.33–41.93 | 0.094 s | -61.3% | -41.0% |
-| 4-stream `4×8 MiB × 4` | **`rill_v6`** | **4/4** | **186.96** | 139.91–**206.61** | 0.344 s | **+91.3%** | **+191.9%** |
-| 4-stream `4×8 MiB × 4` | **`rill_dual`** | **4/4** | **185.85** | **164.01**–200.27 | **0.086 s** | **+90.1%** | **+190.2%** |
-| Single-stream Upload `8 MiB × 3` | `hy2_v4` | 3/3 | 10.68 | 10.63–11.93 | 0.080 s | Baseline | — |
-| Single-stream Upload `8 MiB × 3` | `hy2_v6` | 0/3 | Failed | — | — | Failed | — |
-| Single-stream Upload `8 MiB × 3` | `rill_v4` | **3/3** | 7.18 | 6.12–8.83 | **0.000 s** | -32.8% | — |
-| Single-stream Upload `8 MiB × 3` | `rill_v6` | **3/3** | 6.10 | 3.95–8.37 | **0.000 s** | -42.9% | — |
-| Single-stream Upload `8 MiB × 3` | **`rill_dual`** | **3/3** | **15.58** | 8.51–**15.64** | **0.000 s** | **+45.9%** | — |
+| Interactive `64 KiB × 6` | `hy2_v4` | 6/6 | 3.28 | 3.25–3.29 | 0.157 s | Baseline | +335.0% |
+| Interactive `64 KiB × 6` | `hy2_v6` | 6/6 | 0.76 | 0.75–0.76 | 0.693 s | -77.0% | Baseline |
+| Interactive `64 KiB × 6` | **`rill_v4`** | **6/6** | **6.32** | **5.52–6.97** | **0.075 s** | **+92.3%** | **+736.5%** |
+| Interactive `64 KiB × 6` | `rill_v6` | **6/6** | 1.60 | 1.57–1.60 | 0.328 s | -51.4% | **+111.4%** |
+| Interactive `64 KiB × 6` | **`rill_dual`** | **6/6** | **6.54** | 2.60–6.66 | 0.079 s | **+99.0%** | **+765.7%** |
+| Single-stream `32 MiB × 5` | **`hy2_v4`** | 5/5 | **187.68** | **172.90**–211.39 | 0.154 s | Baseline | +332.8% |
+| Single-stream `32 MiB × 5` | `hy2_v6` | 5/5 | 43.37 | 37.09–108.04 | 0.668 s | -76.9% | Baseline |
+| Single-stream `32 MiB × 5` | `rill_v4` | **5/5** | 186.50 | 151.62–200.89 | **0.077 s** | -0.6% | **+330.0%** |
+| Single-stream `32 MiB × 5` | `rill_v6` | **5/5** | 144.86 | 92.86–198.70 | 0.326 s | -22.8% | **+234.0%** |
+| Single-stream `32 MiB × 5` | `rill_dual` | **5/5** | 181.80 | 144.04–**256.95** | 0.081 s | -3.1% | **+319.2%** |
+| 4-stream `4×8 MiB × 4` | `hy2_v4` | 4/4 | 206.71 | 198.59–222.57 | 0.153 s | Baseline | +33.5% |
+| 4-stream `4×8 MiB × 4` | `hy2_v6` | 4/4 | 154.89 | 110.52–167.97 | 0.658 s | -25.1% | Baseline |
+| 4-stream `4×8 MiB × 4` | `rill_v4` | **4/4** | 185.91 | 168.93–190.62 | 0.087 s | -10.1% | **+20.0%** |
+| 4-stream `4×8 MiB × 4` | `rill_v6` | **4/4** | 153.12 | 119.10–175.35 | 0.338 s | -25.9% | -1.1% |
+| 4-stream `4×8 MiB × 4` | **`rill_dual`** | **4/4** | **231.76** | **223.08–282.67** | **0.085 s** | **+12.1%** | **+49.6%** |
+| Single-stream Upload `8 MiB × 3` | `hy2_v4` | 3/3 | 10.71 | 10.54–12.34 | 0.078 s | Baseline | +973.3% |
+| Single-stream Upload `8 MiB × 3` | `hy2_v6` | 2/3 | 1.00 | 0.98–1.01 | 0.334 s | -90.7% | Baseline |
+| Single-stream Upload `8 MiB × 3` | `rill_v4` | **3/3** | 9.98 | 8.01–10.17 | **0.000 s** | -6.8% | **+900.2%** |
+| Single-stream Upload `8 MiB × 3` | `rill_v6` | **3/3** | 8.85 | 7.48–8.96 | **0.000 s** | -17.4% | **+786.7%** |
+| Single-stream Upload `8 MiB × 3` | **`rill_dual`** | **3/3** | **18.23** | **17.61–19.89** | **0.000 s** | **+70.2%** | **+1727.2%** |
+| Server Resource | Rill/3 (3 sessions) / Hy2 (2 sessions) | — | — | 38.7 s CPU (**26.6 MiB**) / **25.6 s CPU** (63.3 MiB) | — | — | — |
 
 ## US West Oracle ARM64 — Controlled Bidirectional Random Packet Loss (IPv4)
 
 | Parameter | Configuration |
 | :--- | :--- |
-| Path & Baseline | Quanzhou Telecom → US West Oracle ARM64 (IPv4); pre-test 300×1204B UDP probe RTT `184.6 ms`, natural RTT loss `16.7%` (~8.3% one-way) |
+| Path & Baseline | Quanzhou Telecom → US West Oracle ARM64 (IPv4); pre-test 300×1204B UDP probe RTT `191.8 ms`, natural RTT loss `0.0%` (~0.0% one-way) |
 | Loss Injection | Receiver-side `nftables` `input` hook (`numgen random mod 1000 < P`) on both ends (independent per-packet drop; GSO & `fq_codel` intact); cold client restart per tier |
-| Empirical `nft` Drop | `+0%`: `0.00%`; `+10%`: DL `9.95–9.99%` / UL `9.40–10.10%`; `+20%`: DL `19.98–20.00%` / UL `19.69–20.35%`; `+30%`: DL `29.89–29.98%` / UL `29.85–29.98%` |
-| Protocols | Rill/3 (`0ac556a`, 8 lanes, `-cover mimic -stealth standard -sni www.apple.com -fallback -probe-site`, pure adaptive) vs. Hysteria v2.14.0 (Salamander, 29-port hopping, `up: 100 / down: 300 mbps`) |
+| Empirical `nft` Drop | `+0%`: `0.00%`; `+10%`: DL `9.97–10.09%` / UL `10.13%`; `+20%`: DL `20.06–20.25%` / UL `20.02–20.52%`; `+30%`: DL `29.86–29.96%` / UL `29.44–30.10%` |
+| Protocols | Rill/3 (`2df5899`, 8 lanes, `-cover mimic -stealth standard -sni www.apple.com -fallback -probe-site -fast-open`, pure adaptive) vs. Hysteria v2.14.0 (Salamander, 29-port hopping, `up: 100 / down: 300 mbps`) |
 
 | Injected Loss (Est. 1-Way) | Workload | Protocol | Pass | Median (Mbps) | Range (Worst–Best) | TTFB | vs. Hysteria2 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `+0%` (~8.3%) | Interactive `64 KiB × 5` | **Rill/3 (`0ac556a`)** | **5/5** | **2.93** | **2.85–2.99** | **0.174 s** | **+211.7% (3.12×)** |
-| `+0%` (~8.3%) | Interactive `64 KiB × 5` | Hysteria v2.14.0 | 5/5 | 0.94 | 0.47–0.99 | 0.355 s | Baseline |
-| `+0%` (~8.3%) | Single-stream `32 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **112.40** | **67.92–160.10** | **0.165 s** | **+128.5% (2.29×)** |
-| `+0%` (~8.3%) | Single-stream `32 MiB × 3` | Hysteria v2.14.0 | 3/3 | 49.19 | 43.06–54.51 | 0.357 s | Baseline |
-| `+0%` (~8.3%) | 4-stream `4×8 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **190.64** | **187.55–219.62** | **0.175 s** | **+97.5% (1.97×)** |
-| `+0%` (~8.3%) | 4-stream `4×8 MiB × 3` | Hysteria v2.14.0 | 3/3 | 96.55 | 85.13–123.65 | 0.394 s | Baseline |
-| `+0%` (~8.3%) | Upload `4 MiB × 3` | Rill/3 (`0ac556a`) | **3/3** | 8.25 | 7.95–8.36 | **0.000 s** | -27.0% |
-| `+0%` (~8.3%) | Upload `4 MiB × 3` | **Hysteria v2.14.0** | 3/3 | **11.30** | **10.50–11.39** | 0.378 s | Baseline |
-| `+10%` (~17.5%) | Interactive `64 KiB × 5` | **Rill/3 (`0ac556a`)** | **5/5** | **2.85** | **1.32–2.90** | **0.169 s** | **+418.2% (5.18×)** |
-| `+10%` (~17.5%) | Interactive `64 KiB × 5` | Hysteria v2.14.0 | 5/5 | 0.55 | 0.28–0.71 | 0.553 s | Baseline |
-| `+10%` (~17.5%) | Single-stream `32 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **90.39** | **66.05–107.34** | **0.169 s** | **+137.4% (2.37×)** |
-| `+10%` (~17.5%) | Single-stream `32 MiB × 3` | Hysteria v2.14.0 | 3/3 | 38.07 | 35.78–38.89 | 0.375 s | Baseline |
-| `+10%` (~17.5%) | 4-stream `4×8 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **180.92** | **144.72–189.01** | **0.174 s** | **+191.7% (2.92×)** |
-| `+10%` (~17.5%) | 4-stream `4×8 MiB × 3` | Hysteria v2.14.0 | 3/3 | 62.02 | 55.66–69.22 | 0.785 s | Baseline |
-| `+10%` (~17.5%) | Upload `4 MiB × 3` | Rill/3 (`0ac556a`) | **3/3** | 8.09 | 7.51–8.51 | **0.000 s** | -19.9% |
-| `+10%` (~17.5%) | Upload `4 MiB × 3` | **Hysteria v2.14.0** | 3/3 | **10.10** | **8.94–10.31** | 0.190 s | Baseline |
-| `+20%` (~26.7%) | Interactive `64 KiB × 5` | **Rill/3 (`0ac556a`)** | **5/5** | **2.86** | **0.86–2.94** | **0.178 s** | **+550.0% (6.50×)** |
-| `+20%` (~26.7%) | Interactive `64 KiB × 5` | Hysteria v2.14.0 | 5/5 | 0.44 | 0.31–0.55 | 0.628 s | Baseline |
-| `+20%` (~26.7%) | Single-stream `32 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **78.30** | **50.60–101.20** | **0.169 s** | **+176.5% (2.76×)** |
-| `+20%` (~26.7%) | Single-stream `32 MiB × 3` | Hysteria v2.14.0 | 3/3 | 28.32 | 24.17–31.68 | 0.563 s | Baseline |
-| `+20%` (~26.7%) | 4-stream `4×8 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **128.95** | **94.28–129.61** | **0.180 s** | **+205.6% (3.06×)** |
-| `+20%` (~26.7%) | 4-stream `4×8 MiB × 3` | Hysteria v2.14.0 | 3/3 | 42.20 | 36.27–56.78 | 0.737 s | Baseline |
-| `+20%` (~26.7%) | Upload `4 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **7.39** | **6.91–9.22** | **0.000 s** | **+20.9% (1.21×)** |
-| `+20%` (~26.7%) | Upload `4 MiB × 3` | Hysteria v2.14.0 | 3/3 | 6.11 | 4.25–6.86 | 0.397 s | Baseline |
-| `+30%` (~35.8%) | Interactive `64 KiB × 5` | **Rill/3 (`0ac556a`)** | **5/5** | **2.74** | **1.35–2.89** | **0.176 s** | **+953.8% (10.54×)** |
-| `+30%` (~35.8%) | Interactive `64 KiB × 5` | Hysteria v2.14.0 | 5/5 | 0.26 | 0.14–0.46 | 0.650 s | Baseline |
-| `+30%` (~35.8%) | Single-stream `32 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **63.10** | **46.25–65.14** | **0.168 s** | **+184.4% (2.84×)** |
-| `+30%` (~35.8%) | Single-stream `32 MiB × 3` | Hysteria v2.14.0 | 2/3 | 22.19 | 20.60–23.78 | 0.633 s | Baseline |
-| `+30%` (~35.8%) | 4-stream `4×8 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **96.89** | **74.86–103.30** | **0.181 s** | **+133.5% (2.33×)** |
-| `+30%` (~35.8%) | 4-stream `4×8 MiB × 3` | Hysteria v2.14.0 | 3/3 | 41.50 | 36.18–56.57 | 1.124 s | Baseline |
-| `+30%` (~35.8%) | Upload `4 MiB × 3` | **Rill/3 (`0ac556a`)** | **3/3** | **6.06** | **5.22–6.28** | **0.000 s** | **+27.3% (1.27×)** |
-| `+30%` (~35.8%) | Upload `4 MiB × 3` | Hysteria v2.14.0 | 3/3 | 4.76 | 4.33–6.33 | 0.400 s | Baseline |
+| `+0%` (~0.0%) | Interactive `64 KiB × 5` | **Rill/3 (`2df5899`)** | **5/5** | **2.92** | **2.90–2.93** | **0.179 s** | **+114.4% (2.14×)** |
+| `+0%` (~0.0%) | Interactive `64 KiB × 5` | Hysteria v2.14.0 | 5/5 | 1.36 | 1.32–1.37 | 0.383 s | Baseline |
+| `+0%` (~0.0%) | Single-stream `32 MiB × 3` | **Rill/3 (`2df5899`)** | **3/3** | **344.82** | **159.75–413.55** | **0.178 s** | **+116.6% (2.17×)** |
+| `+0%` (~0.0%) | Single-stream `32 MiB × 3` | Hysteria v2.14.0 | 3/3 | 159.21 | 157.54–182.91 | 0.384 s | Baseline |
+| `+0%` (~0.0%) | 4-stream `4×8 MiB × 3` | **Rill/3 (`2df5899`)** | **3/3** | **428.11** | **267.57–433.84** | **0.190 s** | **+158.2% (2.58×)** |
+| `+0%` (~0.0%) | 4-stream `4×8 MiB × 3` | Hysteria v2.14.0 | 3/3 | 165.78 | 145.12–188.29 | 0.381 s | Baseline |
+| `+0%` (~0.0%) | Upload `4 MiB × 3` | Rill/3 (`2df5899`) | **3/3** | 9.88 | 9.08–10.24 | **0.000 s** | -12.4% |
+| `+0%` (~0.0%) | Upload `4 MiB × 3` | **Hysteria v2.14.0** | 3/3 | **11.28** | **11.03–13.73** | 0.190 s | Baseline |
+| `+10%` (~10.0%) | Interactive `64 KiB × 5` | **Rill/3 (`2df5899`)** | **5/5** | **2.87** | **1.28–2.89** | **0.180 s** | **+193.2% (2.93×)** |
+| `+10%` (~10.0%) | Interactive `64 KiB × 5` | Hysteria v2.14.0 | 5/5 | 0.98 | 0.71–0.98 | 0.357 s | Baseline |
+| `+10%` (~10.0%) | Single-stream `32 MiB × 3` | **Rill/3 (`2df5899`)** | **3/3** | **191.43** | **118.33–208.60** | **0.180 s** | **+244.5% (3.44×)** |
+| `+10%` (~10.0%) | Single-stream `32 MiB × 3` | Hysteria v2.14.0 | 3/3 | 55.57 | 53.15–56.29 | 0.379 s | Baseline |
+| `+10%` (~10.0%) | 4-stream `4×8 MiB × 3` | **Rill/3 (`2df5899`)** | **3/3** | **187.15** | **176.21–187.63** | **0.192 s** | **+82.7% (1.83×)** |
+| `+10%` (~10.0%) | 4-stream `4×8 MiB × 3` | Hysteria v2.14.0 | 3/3 | 102.45 | 92.11–106.70 | 0.380 s | Baseline |
+| `+10%` (~10.0%) | Upload `4 MiB × 3` | Rill/3 (`2df5899`) | **3/3** | 5.61 | 4.96–6.41 | **0.000 s** | -37.9% |
+| `+10%` (~10.0%) | Upload `4 MiB × 3` | **Hysteria v2.14.0** | 3/3 | **9.03** | **8.60–9.11** | 0.192 s | Baseline |
+| `+20%` (~20.0%) | Interactive `64 KiB × 5` | **Rill/3 (`2df5899`)** | **5/5** | **2.91** | **1.26–2.92** | **0.178 s** | **+456.6% (5.57×)** |
+| `+20%` (~20.0%) | Interactive `64 KiB × 5` | Hysteria v2.14.0 | 5/5 | 0.52 | 0.30–0.88 | 0.580 s | Baseline |
+| `+20%` (~20.0%) | Single-stream `32 MiB × 3` | **Rill/3 (`2df5899`)** | **3/3** | **185.96** | **105.48–212.93** | **0.179 s** | **+444.1% (5.44×)** |
+| `+20%` (~20.0%) | Single-stream `32 MiB × 3` | Hysteria v2.14.0 | 3/3 | 34.18 | 32.04–38.70 | 0.599 s | Baseline |
+| `+20%` (~20.0%) | 4-stream `4×8 MiB × 3` | **Rill/3 (`2df5899`)** | **3/3** | **157.38** | **137.13–164.07** | **0.184 s** | **+115.0% (2.15×)** |
+| `+20%` (~20.0%) | 4-stream `4×8 MiB × 3` | Hysteria v2.14.0 | 3/3 | 73.22 | 66.73–77.80 | 0.383 s | Baseline |
+| `+20%` (~20.0%) | Upload `4 MiB × 3` | Rill/3 (`2df5899`) | **3/3** | 7.55 | 7.42–**9.33** | **0.000 s** | -7.7% |
+| `+20%` (~20.0%) | Upload `4 MiB × 3` | **Hysteria v2.14.0** | 3/3 | **8.18** | **8.15**–9.01 | 0.180 s | Baseline |
+| `+30%` (~30.0%) | Interactive `64 KiB × 5` | **Rill/3 (`2df5899`)** | **5/5** | **2.87** | **0.37–2.91** | **0.181 s** | **+614.5% (7.14×)** |
+| `+30%` (~30.0%) | Interactive `64 KiB × 5` | Hysteria v2.14.0 | 5/5 | 0.40 | 0.28–0.51 | 0.859 s | Baseline |
+| `+30%` (~30.0%) | Single-stream `32 MiB × 3` | **Rill/3 (`2df5899`)** | **3/3** | **166.45** | **48.67–179.13** | **0.181 s** | **+613.0% (7.13×)** |
+| `+30%` (~30.0%) | Single-stream `32 MiB × 3` | Hysteria v2.14.0 | 3/3 | 23.35 | 21.75–26.37 | 0.598 s | Baseline |
+| `+30%` (~30.0%) | 4-stream `4×8 MiB × 3` | **Rill/3 (`2df5899`)** | **3/3** | **169.23** | **99.23–172.52** | **0.184 s** | **+242.4% (3.42×)** |
+| `+30%` (~30.0%) | 4-stream `4×8 MiB × 3` | Hysteria v2.14.0 | 3/3 | 49.42 | 48.69–53.24 | 0.852 s | Baseline |
+| `+30%` (~30.0%) | Upload `4 MiB × 3` | Rill/3 (`2df5899`) | **3/3** | 5.91 | **5.21–7.06** | **0.000 s** | -4.5% |
+| `+30%` (~30.0%) | Upload `4 MiB × 3` | **Hysteria v2.14.0** | 3/3 | **6.19** | 4.78–6.97 | 0.645 s | Baseline |
