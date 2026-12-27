@@ -5,7 +5,6 @@ package gui
 import (
 	"bytes"
 	"compress/gzip"
-	_ "embed"
 	"io"
 	"runtime"
 	"runtime/debug"
@@ -15,15 +14,6 @@ import (
 	fontapi "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
 )
-
-//go:embed assets/fonts/GoogleSans-VF.ttf.gz
-var googleSansVFGZ []byte
-
-//go:embed assets/fonts/GoogleSansCode-VF.ttf.gz
-var googleSansCodeVFGZ []byte
-
-//go:embed assets/fonts/NotoSansSC-VF.ttf.gz
-var notoSansSCVFGZ []byte
 
 var wghtAxisTag = ot.MustNewTag("wght")
 
@@ -101,13 +91,13 @@ func appendVariableWeights(dst []font.FontFace, typeface font.Typeface, ft *font
 }
 
 // loadAppFontCollection loads the bundled Google Fonts variable collection:
-//   - Google Sans (UI sans-serif: Latin, Greek, Cyrillic, symbols)
+//   - Google Sans (UI sans-serif: Latin, punctuation, currency, symbols)
 //   - Google Sans Code (monospace: endpoints, telemetry, logs, JSON, URIs)
-//   - Noto Sans SC (Simplified + Traditional Chinese, Kana, CJK punctuation)
+//   - Noto Sans SC (GB2312 Level-1 + common Traditional Chinese, Kana, CJK punctuation)
 //
 // All three fonts share harmonized vertical metrics (966 / -286 / 0 @ 1000 upem)
 // and provide genuine 400/500/600 weights from a single parsed table per family
-// (~16 MiB total while open, fully released when the window closes to tray).
+// (~7.5 MiB total while open, fully released when the window closes to tray).
 func loadAppFontCollection() ([]font.FontFace, bool) {
 	fontColMu.Lock()
 	defer fontColMu.Unlock()
@@ -116,16 +106,22 @@ func loadAppFontCollection() ([]font.FontFace, bool) {
 	}
 
 	col := make([]font.FontFace, 0, 9)
-	if ft, err := parseEmbeddedGzipFont(googleSansVFGZ); err == nil {
-		col = appendVariableWeights(col, "Google Sans", ft)
+	if gz := loadBundledFontGZ("GoogleSans-VF.ttf.gz"); len(gz) > 0 {
+		if ft, err := parseEmbeddedGzipFont(gz); err == nil {
+			col = appendVariableWeights(col, "Google Sans", ft)
+		}
 	}
-	if ft, err := parseEmbeddedGzipFont(googleSansCodeVFGZ); err == nil {
-		col = appendVariableWeights(col, "Google Sans Code", ft)
+	if gz := loadBundledFontGZ("GoogleSansCode-VF.ttf.gz"); len(gz) > 0 {
+		if ft, err := parseEmbeddedGzipFont(gz); err == nil {
+			col = appendVariableWeights(col, "Google Sans Code", ft)
+		}
 	}
 	hasSC := false
-	if ft, err := parseEmbeddedGzipFont(notoSansSCVFGZ); err == nil {
-		col = appendVariableWeights(col, "Noto Sans SC", ft)
-		hasSC = true
+	if gz := loadBundledFontGZ("NotoSansSC-VF.ttf.gz"); len(gz) > 0 {
+		if ft, err := parseEmbeddedGzipFont(gz); err == nil {
+			col = appendVariableWeights(col, "Noto Sans SC", ft)
+			hasSC = true
+		}
 	}
 
 	fontColData = col
