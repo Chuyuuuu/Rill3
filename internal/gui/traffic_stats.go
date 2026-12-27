@@ -230,23 +230,40 @@ func (s *trafficStore) Save(now time.Time) error {
 	s.lastSave = now
 	s.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0600); err != nil {
+	f, err := os.CreateTemp(dir, "traffic-stats-*.tmp")
+	if err != nil {
 		return err
 	}
-	_ = os.Chmod(tmp, 0600)
-	if err := os.Rename(tmp, path); err != nil {
+	tmp := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err
 	}
-	return nil
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chmod(tmp, 0600)
+	// Retry atomic rename briefly to survive transient Windows Defender / Search Indexer locks.
+	var renameErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		renameErr = os.Rename(tmp, path)
+		if renameErr == nil {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = os.Remove(tmp)
+	return renameErr
 }
 
 func (s *trafficStore) Reset(now time.Time) error {

@@ -242,7 +242,7 @@ type scrollBarFadeState struct {
 // and fading back out 900ms after scrolling stops.
 func md3List(gtx layout.Context, th *material.Theme, pal md3Palette, list *widget.List, st *scrollBarFadeState, length int, elem layout.ListElement) layout.Dimensions {
 	listDims := list.List.Layout(gtx, length, elem)
-	if length <= 0 || listDims.Size.Y <= 0 {
+	if length <= 0 || listDims.Size.X <= 0 || listDims.Size.Y <= 0 {
 		return listDims
 	}
 
@@ -293,7 +293,7 @@ func md3List(gtx layout.Context, th *material.Theme, pal md3Palette, list *widge
 		vStart = clamp01(vStart - (vStart/(1-vFrac))*diff)
 		vEnd = clamp01(vEnd + ((1-vEnd)/(1-vFrac))*diff)
 	}
-	if vEnd-vStart >= 0.999 {
+	if math.IsNaN(float64(vStart)) || math.IsNaN(float64(vEnd)) || vEnd <= vStart || vEnd-vStart >= 0.999 {
 		return listDims
 	}
 

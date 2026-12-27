@@ -6,11 +6,38 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 )
 
+// installCrashLog configures Go's runtime crash output (unhandled panics & fatal
+// runtime faults) to append into crash.log inside rillConfigDir() so Windows
+// -H windowsgui builds never exit silently without diagnostic stack traces.
+func installCrashLog() {
+	dir := rillConfigDir()
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return
+	}
+	crashPath := filepath.Join(dir, "crash.log")
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if st, err := os.Stat(crashPath); err == nil && st.Size() > 256<<10 {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	}
+	f, err := os.OpenFile(crashPath, flags, 0600)
+	if err != nil {
+		return
+	}
+	_ = debug.SetCrashOutput(f, debug.CrashOptions{})
+	_ = f.Close()
+}
+
 func Run() {
+	installCrashLog()
+
 	// Keep desktop client RAM under 50 MiB resident and promptly return burst
 	// sync.Pool buffers to OS (respecting explicit GOGC / GOMEMLIMIT overrides).
 	if os.Getenv("GOGC") == "" {
@@ -135,6 +162,11 @@ func Run() {
 	logs := newLogBuffer(400, os.Stderr)
 	log.SetOutput(logs)
 	log.SetFlags(log.Ldate | log.Ltime)
+	if runtime.GOOS == "windows" {
+		if v := runtime.Version(); v == "go1.26.0" || v == "go1.26.1" {
+			log.Printf("WARNING: built with %s (affected by Go #77975/#78041 Windows runtime crash bug); rebuild with Go >=1.26.2 or 1.27+", v)
+		}
+	}
 
 	mgr := newAppManager(resolvedCfg, settings, logs)
 	if hasPrefs {

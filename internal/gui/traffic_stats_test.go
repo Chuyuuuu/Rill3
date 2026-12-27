@@ -3,6 +3,7 @@ package gui
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -130,5 +131,48 @@ func TestFormatBytesAndNiceCeiling(t *testing.T) {
 		if c < v {
 			t.Fatalf("niceByteCeiling(%d) = %d < input", v, c)
 		}
+	}
+}
+
+func TestTrafficStoreConcurrentSaveAndQueryStress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "traffic-stats.json")
+	store := loadTrafficStore(path)
+	base := time.Now()
+
+	var wg sync.WaitGroup
+	// Simulate Speedtest high-frequency traffic recording + concurrent atomic saves + UI queries.
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			store.Record(base.Add(time.Duration(i)*time.Millisecond), "hk", 512<<10, 64<<10)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			if err := store.Save(base.Add(time.Duration(i) * time.Second)); err != nil {
+				t.Errorf("concurrent Save(%d): %v", i, err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			rep := store.Query(base, TrafficRange(i%4))
+			_ = formatTrafficReportText(rep)
+		}
+	}()
+	wg.Wait()
+
+	if err := store.Save(base.Add(time.Minute)); err != nil {
+		t.Fatalf("final Save: %v", err)
+	}
+	got := loadTrafficStore(path).Query(base, TrafficRange24H)
+	wantRx := uint64(400) * (512 << 10)
+	wantTx := uint64(400) * (64 << 10)
+	if got.TotalRx != wantRx || got.TotalTx != wantTx {
+		t.Fatalf("persisted totals mismatch: got rx=%d tx=%d, want rx=%d tx=%d", got.TotalRx, got.TotalTx, wantRx, wantTx)
 	}
 }

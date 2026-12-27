@@ -280,13 +280,13 @@ func (m *AppManager) startSampler(ctx context.Context) {
 
 func (m *AppManager) sampleRates(now time.Time) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if !m.connected && m.downMbps == 0 && m.upMbps == 0 {
 		m.lastSample = now
+		m.mu.Unlock()
 		return false
 	}
 
+	ts := m.traffic
 	var totalTx, totalRx uint64
 	var deltaTx, deltaRx uint64
 	for name, r := range m.runners {
@@ -305,12 +305,9 @@ func (m *AppManager) sampleRates(now time.Time) bool {
 		r.lastTx = snap.PayloadTxBytes
 		deltaRx += nRx
 		deltaTx += nTx
-		if m.traffic != nil && (nRx > 0 || nTx > 0) {
-			m.traffic.Record(now, name, nRx, nTx)
+		if ts != nil && (nRx > 0 || nTx > 0) {
+			ts.Record(now, name, nRx, nTx)
 		}
-	}
-	if m.traffic != nil {
-		_ = m.traffic.SaveIfDirtyPeriodic(now, 30*time.Second)
 	}
 
 	var down, up float64
@@ -338,7 +335,15 @@ func (m *AppManager) sampleRates(now time.Time) bool {
 		copy(m.history, m.history[1:])
 		m.history[59] = pt
 	}
-	return m.connected
+	connected := m.connected
+	m.mu.Unlock()
+
+	// Perform periodic JSON persistence outside m.mu so disk I/O or Windows AV scans
+	// never stall UI frames, BuildState(), or Win32 tray message handling during speedtests.
+	if ts != nil {
+		_ = ts.SaveIfDirtyPeriodic(now, 30*time.Second)
+	}
+	return connected
 }
 
 func (m *AppManager) TrafficReport(rng TrafficRange) TrafficReport {
