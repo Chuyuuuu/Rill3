@@ -509,7 +509,7 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 
 	if g.editShowAdv {
 		items = append(items,
-			rowPair("独立端口（并发模式）", &g.edListen, "127.0.0.1:18785", true, "拟态 SNI", &g.edSNI, "www.apple.com", true),
+			rowPair("独立端口（并发模式）", &g.edListen, "127.0.0.1:18785", true, "TLS SNI", &g.edSNI, "www.apple.com", true),
 			rowPair("协议栈 (quic/auto)", &g.edCover, "quic", true, "TCP 轨道 (auto/always/off)", &g.edTcpRail, "auto", true),
 			rowPair("整形等级 (standard/high)", &g.edStealth, "standard", true, "通道数 (1-16)", &g.edLanes, "4", true),
 			rowPair("起步速率 Mbps", &g.edInitial, "80", true, "上限速率 Mbps", &g.edMax, "400", true),

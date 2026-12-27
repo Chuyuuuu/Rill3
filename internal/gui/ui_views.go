@@ -614,7 +614,7 @@ func (g *guiApp) layoutMihomoCard(gtx layout.Context, state stateResponse) layou
 			})),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
 
-			layout.Rigid(g.settingRowWidget("一键插入订阅", "自动附带国内直连、海外走 Rill 及防 TUN 环路规则", func(gtx layout.Context) layout.Dimensions {
+			layout.Rigid(g.settingRowWidget("一键插入订阅", "自动附带内置分流规则与防 TUN 环路规则", func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return pillButton(gtx, g.th, g.pal, &g.copyProvURLBtn, "Provider", g.pal.Surface, g.pal.Primary, unit.Dp(10), unit.Dp(36))

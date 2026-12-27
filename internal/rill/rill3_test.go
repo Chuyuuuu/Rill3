@@ -294,7 +294,7 @@ func TestRill3_MimicQUICE2EChromeInitialAndActiveProbeFallback(t *testing.T) {
 		t.Fatalf("MimicQUIC SHA-256 mismatch: got %d want %d", len(got), len(payload))
 	}
 
-	// DPI inspection: decrypt captured Client Initial flights using ONLY the public RFC 9001 Initial salt!
+	// Wire conformance inspection: decrypt captured Client Initial flights using ONLY the public RFC 9001 Initial salt!
 	// RFC 9001 §5.2: all Initial packets of a QUIC connection derive keys from the FIRST Client Initial DCID.
 	proxy.mu.Lock()
 	c2s := append([]capturedPkt(nil), proxy.c2sPkts...)
@@ -323,7 +323,7 @@ func TestRill3_MimicQUICE2EChromeInitialAndActiveProbeFallback(t *testing.T) {
 			}
 			parsed, oerr := cliKeys.OpenQUICInitial(pkt)
 			if oerr != nil {
-				t.Fatalf("DPI could not decrypt standard QUIC v1 Initial with public RFC 9001 salt: %v", oerr)
+				t.Fatalf("wire inspection could not decrypt standard QUIC v1 Initial with public RFC 9001 salt: %v", oerr)
 			}
 			if _, cerr := extractQUICCryptoFrames(parsed.Payload); cerr != nil {
 				t.Fatalf("extractQUICCryptoFrames: %v", cerr)
@@ -1905,7 +1905,7 @@ func TestRill3_HighLossWANAndSharedCapRegressions(t *testing.T) {
 		dz1.cc.DeliveredBytes += delivWin
 		dzSess.Stats.WireTxBytes.Add(txWin)
 		dzSess.Stats.PktsAcked.Add(97)
-		dzSess.Stats.PktsLost.Add(3) // 3.0% steady China<->US loss (previously froze scb forever!)
+		dzSess.Stats.PktsLost.Add(3) // 3.0% steady long-haul loss (previously froze scb forever!)
 		dzSess.sharedCapLastAt = ts.Add(-200 * time.Millisecond)
 		dzSess.stateMu.Unlock()
 		dzSess.runCoordinator(ts, &nextRot, false)

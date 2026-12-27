@@ -7,11 +7,11 @@
 - **Genuine RFC 9000/9001/9221 QUIC v1 (`-cover quic`, default; `mimic` accepted as alias)**: Every primary and sibling UDP lane completes a genuine standard QUIC v1 + TLS 1.3 (`X25519MLKEM768`, ALPN `h3`) handshake via unmodified upstream `quic-go` and `crypto/tls`, using RFC 9001 Initial/Handshake/1-RTT packet protection on the wire.
 - **TLS Exporter-Bound Mutual Ed25519 Auth**: Inside encrypted QUIC Stream 0, peers exchange a compact authentication frame signed with Ed25519 over the RFC 8446 TLS 1.3 `ExportKeyingMaterial` context (binding credentials cryptographically to the post-quantum TLS 1.3 session and supporting `MultiIdentity` per-user isolation). Unauthenticated QUIC connections receive standard QUIC/HTTP3 error closures without exposing Rill.
 - **Zero-Copy RFC 9001 1-RTT Fast Path (`-quic-cc rill` vs. `-quic-cc cubic`)**: After TLS 1.3 authentication completes on Stream 0, `-quic-cc rill` (default) derives RFC 9001 Section 5.1/5.3/5.4 1-RTT traffic keys directly from the negotiated TLS 1.3 application secrets and switches the 1-RTT `DATAGRAM` (`0x30`) data plane onto an allocation-free in-place Short Header engine with native Linux `UDP_GSO` / `UDP_GRO` (26B wire overhead), while `-quic-cc cubic` stays on `quic-go`'s built-in RFC 9221 datagram pump + Cubic congestion control.
-- **Survival & Fallback**: `-cover auto` falls back seamlessly from QUIC v1 to standard TLS 1.3 TCP (`-reality`) when UDP is blocked; legacy `-cover webrtc` / `-cover raw` remain available for diagnostics.
+- **Transport Fallback & Compatibility**: `-cover auto` falls back seamlessly from QUIC v1 to standard TLS 1.3 TCP (`-reality`) when UDP is restricted or unavailable; legacy `-cover webrtc` / `-cover raw` remain available for diagnostics.
 
 ## 2. Heterogeneous Multi-Rail Transport
 
-- **Kernel TLS 1.3 TCP Rail (`-reality-listen` / `-reality`)**: Runs over the native OS TCP stack without root privileges using standard TLS 1.3 (`X25519MLKEM768`) + Exporter-bound Ed25519 auth; unauthenticated clients splice transparently to `-reality-fallback`. Operates standalone when UDP is blocked or concurrently alongside QUIC UDP lanes (`-tcp-rail auto|always`).
+- **Kernel TLS 1.3 TCP Rail (`-reality-listen` / `-reality`)**: Runs over the native OS TCP stack without root privileges using standard TLS 1.3 (`X25519MLKEM768`) + Exporter-bound Ed25519 auth; unauthenticated clients splice transparently to `-reality-fallback`. Operates standalone when UDP is unavailable or concurrently alongside QUIC UDP lanes (`-tcp-rail auto|always`).
 - **Fake-TCP Engine**: Built-in synthetic TCP rail featuring SYN-ISN time-window HMAC authentication, RFC 5961 blind-RST defense, and TLS 1.3 ApplicationData GSO/GRO coalescing and reassembly.
 
 ## 3. Shannon-Lean Disjoint-Stripe RLNC & SIMD Data Plane
@@ -24,7 +24,7 @@
 
 - **Forward One-Way Queuing Delay (OWD)**: `FrameAck` carries monotonic microsecond receiver timestamps to isolate forward queuing delay independently of reverse-path congestion.
 - **Loss, `MinLoss` & Multi-Path Conservation**: Combines burst-loss variance (`Mood`), a 15-second windowed `MinLoss` filter (symmetrical to BBR `MinRTT`) that separates baseline random loss from self-induced overdrive, `≥320 ms` smoothed aggregate bandwidth conservation, pairwise OWD covariance for shared-bottleneck detection, and native DF-bit DPLPMTUD.
-- **Passive Drop-Window Avoidance**: Tracks exact per-length SACK outcomes across 48×32B buckets with KL-divergence testing and bidirectional sync, automatically applying Pad-Up or Split-Down to bypass ISP packet-length blackholes.
+- **Passive Drop-Window Avoidance**: Tracks exact per-length SACK outcomes across 48×32B buckets with KL-divergence testing and bidirectional sync, automatically applying Pad-Up or Split-Down to handle ISP packet-length anomalies.
 - **Online `QoSProfiler`**: Learns stateful per-5-tuple throttling thresholds online and triggers Make-Before-Break hot-standby lane rotation at `0.80×` of the learned threshold.
 
 ## 5. Repository Layout
@@ -33,9 +33,13 @@
 | :--- | :--- |
 | `cmd/rill` | Server and SOCKS5 (`TCP CONNECT` + `UDP ASSOCIATE`) CLI entrypoint |
 | `cmd/rill-client` | Standalone mixed SOCKS5 + HTTP/HTTPS client CLI entrypoint |
+| `cmd/rill-sub` | Encrypted `RILLSUB1` subscription generator and HTTP(S) server |
 | `cmd/rill-gui` | Desktop GUI / TTY / Daemon thin entrypoint (and Windows `.syso` resource) |
-| `internal/rill` | Core transport engine (wire mimicry, PQ handshake, RLNC/SIMD, CC v3, REALITY/Fake-TCP) |
+| `cmd/rill-android` | Pure-Go Android VPN core (gVisor L3 TUN, router, local control API) |
+| `android` | Android Studio Kotlin + Jetpack Compose MD3 client project |
+| `internal/rill` | Core transport engine (QUIC v1 / TLS 1.3 transport, PQ handshake, RLNC/SIMD, CC v3, TLS TCP rail) |
 | `internal/gui` | Native Gio desktop GUI, OS tray/sysproxy/autostart/daemon, and interactive TTY menu |
+| `scripts` | Monorepo Git sparse-checkout helper script |
 | `build/macos` | Universal macOS `Rill.app` bundle manifest (`Info.plist`) & DMG builder |
 | `build/linux` | Linux `amd64`/`arm64` native Gio GUI cross-build script |
 | `build/tools` | Cross-platform icon renderer (`gen_icon.m`) and Windows `.ico`/`.syso` generator (`gen_win_res.go`) |

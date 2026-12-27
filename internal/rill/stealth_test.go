@@ -594,7 +594,7 @@ func TestCoverAutoFallbackWhenQUICBlocked(t *testing.T) {
 	go func() { _ = srv.ServeRealityTCP(tcpLn, "") }()
 	defer srv.Close()
 
-	// Adversarial censor firewall that drops 100% of QUIC v1 packets!
+	// Simulated UDP-blocking middlebox that drops 100% of QUIC v1 packets.
 	proxy := startUDPCaptureProxy(t, srvPort, func(pkt []byte) bool {
 		if len(pkt) >= 5 && (pkt[0]&0xF0 == 0xC0 || pkt[0]&0xF0 == 0xE0) && be.Uint32(pkt[1:5]) == 1 {
 			return true // Drop all QUIC Long Header!

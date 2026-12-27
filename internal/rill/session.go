@@ -1336,7 +1336,7 @@ func (s *Session) AcceptLaneJoin(laneID uint32, laneToken, joinSeq uint64, sock 
 	return true
 }
 
-// SpawnClientSiblingLanes brings up additional UDP 5-tuple lanes with staggered anti-DPI jitter.
+// SpawnClientSiblingLanes brings up additional UDP 5-tuple lanes with staggered pacing jitter.
 func (s *Session) SpawnClientSiblingLanes() {
 	if s.server || (s.dialClientUDP == nil && s.dialClientQUIC == nil) {
 		return

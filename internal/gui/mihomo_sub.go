@@ -346,7 +346,7 @@ func (m *AppManager) BuildMihomoProvidersYAML() (string, error) {
 }
 
 // BuildMihomoSubscriptionYAML generates a ready-to-use Mihomo/Clash subscription with
-// automatic Rill server anti-loop rules, LAN/private bypass, and CN direct + overseas proxy rules.
+// automatic Rill server anti-loop rules, LAN/private direct rules, and built-in direct/proxy routing rules.
 func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 	entries, directServerRules, err := m.snapshotMihomoEntries()
 	if err != nil {
@@ -429,8 +429,8 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 		fmt.Fprintf(&sb, "  - %s\n", r)
 	}
 
-	// 3) Mainland China direct rules.
-	sb.WriteString("  # China direct\n")
+	// 3) Built-in direct routing rules.
+	sb.WriteString("  # Direct routing rules\n")
 	for _, dom := range []string{
 		"cn", "baidu.com", "qq.com", "weixin.qq.com", "wechat.com",
 		"taobao.com", "tmall.com", "jd.com", "alipay.com", "bilibili.com",
@@ -444,8 +444,8 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 	sb.WriteString("  - GEOIP,LAN,DIRECT,no-resolve\n")
 	sb.WriteString("  - GEOIP,CN,DIRECT,no-resolve\n")
 
-	// 4) Default overseas traffic through Rill.
-	sb.WriteString("  # Overseas traffic via Rill\n")
+	// 4) Default routed traffic through Rill.
+	sb.WriteString("  # Default proxy traffic via Rill\n")
 	sb.WriteString("  - MATCH,节点选择\n")
 
 	return sb.String(), nil
