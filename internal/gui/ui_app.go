@@ -5,7 +5,6 @@ package gui
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"image"
@@ -38,9 +37,6 @@ import (
 
 	"github.com/Chuyuuuu/Rill3/internal/update"
 )
-
-//go:embed assets/rill-256.png
-var embeddedRillIconPNG []byte
 
 type uiTab uint8
 
@@ -236,7 +232,7 @@ type guiApp struct {
 }
 
 func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
-	registerDesktopIntegration(embeddedRillIconPNG)
+	registerDesktopIntegration(loadBundledIconPNG())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go mgr.startSampler(ctx)
@@ -420,7 +416,7 @@ func (g *guiApp) ensureWindow() {
 	g.winMu.Unlock()
 
 	go func() {
-		if img, err := png.Decode(bytes.NewReader(embeddedRillIconPNG)); err == nil {
+		if img, err := png.Decode(bytes.NewReader(loadBundledIconPNG())); err == nil {
 			opImg := paint.NewImageOp(img)
 			opImg.Filter = paint.FilterLinear
 			g.logoOp = opImg

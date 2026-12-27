@@ -25,7 +25,7 @@ func registerDesktopIntegration(iconPNG []byte) {
 	}
 
 	if len(iconPNG) > 0 {
-		iconDir := filepath.Join(home, ".local", "share", "icons", "hicolor", "256x256", "apps")
+		iconDir := filepath.Join(home, ".local", "share", "icons", "hicolor", "128x128", "apps")
 		if err := os.MkdirAll(iconDir, 0755); err == nil {
 			_ = os.WriteFile(filepath.Join(iconDir, "rill.png"), iconPNG, 0644)
 		}

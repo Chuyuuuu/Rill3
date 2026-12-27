@@ -25,7 +25,7 @@ build_arch() {
         pkg-config libwayland-dev libx11-dev libx11-xcb-dev libxkbcommon-dev \
         libxkbcommon-x11-dev libgles2-mesa-dev libegl1-mesa-dev libxcursor-dev \
         libxfixes-dev libvulkan-dev >/dev/null
-      CGO_ENABLED=1 GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags='-s -w' -o '$OUT' ./cmd/rill-gui
+      CGO_ENABLED=1 GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags='-s -w -extldflags=-Wl,--gc-sections' -o '$OUT' ./cmd/rill-gui
     "
 }
 

@@ -100,7 +100,7 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 		g.listenEd.SetText("127.0.0.1:18780")
 		g.listenSynced = "127.0.0.1:18780"
 		g.impNameEd.SingleLine = true
-		if img, err := png.Decode(bytes.NewReader(embeddedRillIconPNG)); err == nil {
+		if img, err := png.Decode(bytes.NewReader(loadBundledIconPNG())); err == nil {
 			g.logoOp = paint.NewImageOp(img)
 			g.logoOp.Filter = paint.FilterLinear
 		}
