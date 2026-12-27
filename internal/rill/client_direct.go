@@ -40,6 +40,26 @@ func (c *Client) Start(parent context.Context) error {
 	return nil
 }
 
+// WaitConnected blocks until the initial Rill/3 tunnel session handshake completes
+// (or fails), bounded by ctx. Use this after Start() when callers want immediate
+// verification of server reachability and mutual authentication.
+func (c *Client) WaitConnected(ctx context.Context) error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.getSession()
+		done <- err
+	}()
+	if ctx == nil {
+		return <-done
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // DialStream opens a multiplexed Rill/3 byte stream to target ("host:port") over
 // the persistent multi-lane session, automatically establishing or reconnecting
 // the tunnel when needed.

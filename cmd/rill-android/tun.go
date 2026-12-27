@@ -231,7 +231,7 @@ func (t *tunStack) handleTCPForward(r *tcp.ForwarderRequest) {
 				return
 			}
 			defer up.Close()
-			bridgeRawTCP(conn, up)
+			t.bridgeDirectTCP(conn, up)
 			return
 		}
 
@@ -254,6 +254,7 @@ func (t *tunStack) handleTCPForward(r *tcp.ForwarderRequest) {
 
 		st, derr := cli.DialStream(t.ctx, target, initData)
 		if derr != nil {
+			t.engine.logDialErrorRateLimited(target, derr)
 			return
 		}
 		defer st.Close()
@@ -365,6 +366,7 @@ func (t *tunStack) handleDirectUDP(conn *gonet.UDPConn, target string) {
 			if _, werr := conn.Write(rbuf[:n]); werr != nil {
 				return
 			}
+			t.engine.addDirectBytes(uint64(n), 0)
 		}
 	}()
 
@@ -378,6 +380,7 @@ func (t *tunStack) handleDirectUDP(conn *gonet.UDPConn, target string) {
 		if _, werr := up.Write(wbuf[:n]); werr != nil {
 			break
 		}
+		t.engine.addDirectBytes(0, uint64(n))
 	}
 	_ = up.Close()
 	<-done
@@ -478,18 +481,36 @@ func trimAddr(s string) string {
 	return s
 }
 
-func bridgeRawTCP(a, b net.Conn) {
+func (t *tunStack) bridgeDirectTCP(clientConn, remoteConn net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
-	cp := func(dst, src net.Conn) {
+	cp := func(dst, src net.Conn, isDown bool) {
 		defer wg.Done()
 		buf := make([]byte, 32<<10)
-		_, _ = io.CopyBuffer(dst, src, buf)
+		for {
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				nw, werr := dst.Write(buf[:n])
+				if nw > 0 {
+					if isDown {
+						t.engine.addDirectBytes(uint64(nw), 0)
+					} else {
+						t.engine.addDirectBytes(0, uint64(nw))
+					}
+				}
+				if werr != nil {
+					break
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}
-	go cp(a, b)
-	go cp(b, a)
+	go cp(remoteConn, clientConn, false) // client -> remote (upload)
+	go cp(clientConn, remoteConn, true)  // remote -> client (download)
 	wg.Wait()
 }

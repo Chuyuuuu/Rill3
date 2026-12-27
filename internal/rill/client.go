@@ -106,12 +106,20 @@ func (c *Client) Serve(l net.Listener) error {
 		c.mu.Unlock()
 		return nil
 	}
-	c.ctx, c.cancel = context.WithCancel(context.Background())
+	ownedCtx := false
+	if c.ctx == nil {
+		c.ctx, c.cancel = context.WithCancel(context.Background())
+		ownedCtx = true
+	}
 	cancel := c.cancel
 	c.mu.Unlock()
-	defer cancel()
+	if ownedCtx {
+		defer cancel()
+	}
 	c.udpMu.Lock()
-	c.udpFlows = make(map[uint32]*clientUDPRelay)
+	if c.udpFlows == nil {
+		c.udpFlows = make(map[uint32]*clientUDPRelay)
+	}
 	c.udpMu.Unlock()
 
 	// Pre-warm the persistent pure-UDP multi-lane tunnel immediately on startup!
@@ -122,7 +130,9 @@ func (c *Client) Serve(l net.Listener) error {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			c.Close()
+			if ownedCtx {
+				c.Close()
+			}
 			return err
 		}
 		go func(app net.Conn) {
@@ -285,10 +295,16 @@ func (c *Client) handshakeSession() (*Session, error) {
 		attempts := 6
 		attemptTimeout := 4 * time.Second
 		if hasTCPFallback {
-			// Bound total QUIC wait to ~4s when TLS TCP fallback is configured so SOCKS5/HTTP
-			// connect deadlines (20s) never expire before TCP fallback takes over!
-			attempts = 2
-			attemptTimeout = 2 * time.Second
+			// Bound total QUIC wait to ~4s when TLS TCP fallback is configured (accounting for
+			// dual-stack Server+Alternate dialing inside each attempt) so high-RTT QUIC nodes
+			// complete handshakes cleanly while still leaving headroom for REALITY TCP takeover.
+			if c.Alternate != "" {
+				attempts = 1
+				attemptTimeout = 2 * time.Second
+			} else {
+				attempts = 2
+				attemptTimeout = 2 * time.Second
+			}
 		} else if c.Options.Cover == CoverAuto {
 			attempts = 3
 		}
@@ -671,9 +687,9 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 		return
 	}
 	// "auto" mode: continuously monitor UDP health and seamlessly attach (and reconnect if dropped)
-	// a standard Go crypto/tls TLS 1.3 TCP rail if UDP lanes suffer severe policing or blackhole.
+	// a standard Go crypto/tls TLS 1.3 TCP rail if UDP lanes suffer severe policing or 1-RTT blackhole.
 	go func() {
-		tick := time.NewTicker(1 * time.Second)
+		tick := time.NewTicker(500 * time.Millisecond)
 		defer tick.Stop()
 		degradedTicks := 0
 		backoff := time.Second
@@ -687,6 +703,7 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 				hasTCP := false
 				udpActive := 0
 				severe := true
+				var deadUDP []*laneState
 				for _, l := range sess.lanes {
 					if l.phase != laneActive {
 						continue
@@ -696,6 +713,14 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 						break
 					}
 					udpActive++
+					lastRxNs := l.lastRxNano.Load()
+					hasUnacked := l.nextPktNum > l.largestAcked+1
+					noReplyBlackhole := l.txBytes.Load() > 0 && l.rxBytes.Load() == 0 && now.Sub(l.createdAt) >= time.Second
+					stalledBlackhole := hasUnacked && lastRxNs > 0 && now.Sub(time.Unix(0, lastRxNs)) >= 2500*time.Millisecond
+					if noReplyBlackhole || stalledBlackhole || l.ptoBlackholes > 0 {
+						deadUDP = append(deadUDP, l)
+						continue
+					}
 					if l.cc.LossRate < 0.25 && l.cc.State != CCPolicerLock {
 						severe = false
 					}
@@ -711,8 +736,20 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 				} else {
 					degradedTicks = 0
 				}
-				if degradedTicks >= 3 && (nextTryAt.IsZero() || !now.Before(nextTryAt)) {
+				if degradedTicks >= 2 && (nextTryAt.IsZero() || !now.Before(nextTryAt)) {
 					if _, err := c.AttachRealityRail(sess, c.RealityAddr); err == nil {
+						// Drain completely blackholed UDP lanes so PTO & new streams immediately
+						// flow over the healthy REALITY TLS 1.3 TCP rail instead of stalling.
+						if len(deadUDP) > 0 {
+							sess.stateMu.Lock()
+							for _, dl := range deadUDP {
+								if dl.phase == laneActive && dl.rxBytes.Load() == 0 {
+									dl.phase = laneDraining
+								}
+							}
+							sess.stateMu.Unlock()
+							sess.wakeTX()
+						}
 						backoff = time.Second
 						nextTryAt = time.Time{}
 					} else {

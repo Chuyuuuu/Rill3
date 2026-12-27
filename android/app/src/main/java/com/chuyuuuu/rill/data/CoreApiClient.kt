@@ -39,7 +39,7 @@ class CoreApiClient(
             put("remote_dns", settings.remoteDns)
             put("direct_dns", directDns)
         }
-        val res = request("POST", "/api/connect", body, timeoutMs = 15000)
+        val res = request("POST", "/api/connect", body, timeoutMs = 18000)
         CoreStatus.fromJson(res)
     }
 
@@ -90,7 +90,7 @@ class CoreApiClient(
                 put("name", name)
                 put("config", config.toJson())
             }
-            val res = request("POST", "/api/probe", body, timeoutMs = 12000)
+            val res = request("POST", "/api/probe", body, timeoutMs = 16000)
             ProbeResult.fromJson(res)
         }
 

@@ -363,8 +363,8 @@ private fun HeroConnectionCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                MetricItem("下载", String.format(Locale.US, "%.1f Mbps", status.downMbps))
-                MetricItem("上传", String.format(Locale.US, "%.1f Mbps", status.upMbps))
+                MetricItem("下载", formatSpeed(status.downBps))
+                MetricItem("上传", formatSpeed(status.upBps))
                 val rtt = if (status.avgRttMs > 0) status.avgRttMs else status.minRttMs
                 MetricItem("延迟", if (connected && rtt > 0) "${rtt.toInt()} ms" else "—")
                 MetricItem("通道", if (connected) "${status.activeLanes}" else "0")
@@ -377,8 +377,10 @@ private fun HeroConnectionCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val transferred = (status.totalRxBytes + status.totalTxBytes)
+                        .takeIf { it > 0L } ?: (status.wireRxBytes + status.wireTxBytes)
                     Text(
-                        text = "${settings.routeMode.label} · 流量 ${formatBytes(status.wireRxBytes + status.wireTxBytes)}",
+                        text = "${settings.routeMode.label} · 流量 ${formatBytes(transferred)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = if (isDark) RillSuccessDark else RillSuccessLight,
                         maxLines = 1,
@@ -590,6 +592,15 @@ private fun formatUptime(sec: Long): String {
     val s = sec % 60
     return if (h > 0) String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
     else String.format(Locale.US, "%02d:%02d", m, s)
+}
+
+private fun formatSpeed(bps: Long): String {
+    val v = bps.coerceAtLeast(0L).toDouble()
+    return when {
+        v >= 1_048_576.0 -> String.format(Locale.US, "%.1f MB/s", v / 1_048_576.0)
+        v >= 1024.0 -> String.format(Locale.US, "%.1f KB/s", v / 1024.0)
+        else -> "${bps.coerceAtLeast(0L)} B/s"
+    }
 }
 
 private fun formatBytes(bytes: Long): String {

@@ -193,13 +193,7 @@ class RillVpnService : VpnService() {
                 if (st != null && st.connected) {
                     val rtt = if (st.avgRttMs > 0) st.avgRttMs else st.minRttMs
                     val rttPart = if (rtt > 0) " · ${rtt.toInt()} ms" else ""
-                    val body = String.format(
-                        Locale.US,
-                        "↓ %.1f Mbps  ↑ %.1f Mbps%s",
-                        st.downMbps,
-                        st.upMbps,
-                        rttPart,
-                    )
+                    val body = "↓ ${formatSpeed(st.downBps)}  ↑ ${formatSpeed(st.upBps)}$rttPart"
                     updateNotification("已连接 · ${st.activeNode.ifBlank { activeNodeName }}", body)
                 }
                 delay(1500)
@@ -330,6 +324,15 @@ class RillVpnService : VpnService() {
     private fun updateNotification(title: String, text: String) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
         nm.notify(NOTIFICATION_ID, buildNotification(title, text))
+    }
+
+    private fun formatSpeed(bps: Long): String {
+        val v = bps.coerceAtLeast(0L).toDouble()
+        return when {
+            v >= 1_048_576.0 -> String.format(Locale.US, "%.1f MB/s", v / 1_048_576.0)
+            v >= 1024.0 -> String.format(Locale.US, "%.1f KB/s", v / 1024.0)
+            else -> "${bps.coerceAtLeast(0L)} B/s"
+        }
     }
 
     companion object {

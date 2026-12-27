@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
@@ -97,6 +98,10 @@ type statusResponse struct {
 	RemoteDNS     string                `json:"remote_dns"`
 	DownMbps      float64               `json:"down_mbps"`
 	UpMbps        float64               `json:"up_mbps"`
+	DownBps       int64                 `json:"down_bps"`
+	UpBps         int64                 `json:"up_bps"`
+	TotalRxBytes  uint64                `json:"total_rx_bytes"`
+	TotalTxBytes  uint64                `json:"total_tx_bytes"`
 	UptimeSec     int64                 `json:"uptime_sec"`
 	Telemetry     rill.ClientTelemetry  `json:"telemetry"`
 	Logs          []logEntry            `json:"logs"`
@@ -119,11 +124,17 @@ type AndroidEngine struct {
 	ln  net.Listener
 	tun *tunStack
 
+	directRxBytes atomic.Uint64
+	directTxBytes atomic.Uint64
+	lastDialErrNs atomic.Int64
+
 	lastTxBytes uint64
 	lastRxBytes uint64
 	lastSample  time.Time
 	downMbps    float64
 	upMbps      float64
+	downBps     int64
+	upBps       int64
 }
 
 func newAndroidEngine(ctx context.Context, token string, logs *logRing, directDNS string) *AndroidEngine {
@@ -161,24 +172,55 @@ func (e *AndroidEngine) sampleRates(now time.Time) {
 	if !e.connected || e.cli == nil {
 		e.downMbps = 0
 		e.upMbps = 0
+		e.downBps = 0
+		e.upBps = 0
 		e.lastSample = now
 		return
 	}
 	snap := e.cli.Snapshot()
+	totalRx := snap.PayloadRxBytes + e.directRxBytes.Load()
+	totalTx := snap.PayloadTxBytes + e.directTxBytes.Load()
 	if !e.lastSample.IsZero() {
 		dt := now.Sub(e.lastSample).Seconds()
 		if dt > 0.1 {
-			if snap.WireRxBytes >= e.lastRxBytes {
-				e.downMbps = round2(float64(snap.WireRxBytes-e.lastRxBytes) * 8 / 1e6 / dt)
+			if totalRx >= e.lastRxBytes {
+				rxBps := float64(totalRx-e.lastRxBytes) / dt
+				e.downBps = int64(math.Round(rxBps))
+				e.downMbps = round2(rxBps * 8 / 1e6)
 			}
-			if snap.WireTxBytes >= e.lastTxBytes {
-				e.upMbps = round2(float64(snap.WireTxBytes-e.lastTxBytes) * 8 / 1e6 / dt)
+			if totalTx >= e.lastTxBytes {
+				txBps := float64(totalTx-e.lastTxBytes) / dt
+				e.upBps = int64(math.Round(txBps))
+				e.upMbps = round2(txBps * 8 / 1e6)
 			}
 		}
 	}
-	e.lastTxBytes = snap.WireTxBytes
-	e.lastRxBytes = snap.WireRxBytes
+	e.lastTxBytes = totalTx
+	e.lastRxBytes = totalRx
 	e.lastSample = now
+}
+
+func (e *AndroidEngine) addDirectBytes(rx, tx uint64) {
+	if rx > 0 {
+		e.directRxBytes.Add(rx)
+	}
+	if tx > 0 {
+		e.directTxBytes.Add(tx)
+	}
+}
+
+func (e *AndroidEngine) logDialErrorRateLimited(target string, err error) {
+	if err == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := e.lastDialErrNs.Load()
+	if now-prev < int64(5*time.Second) {
+		return
+	}
+	if e.lastDialErrNs.CompareAndSwap(prev, now) {
+		log.Printf("tunnel dial %s failed: %v", target, err)
+	}
 }
 
 func (e *AndroidEngine) routingSnapshot() (routeMode, *rill.Client, string) {
@@ -289,6 +331,23 @@ func (e *AndroidEngine) Connect(req connectRequest) error {
 		return fmt.Errorf("start Rill client: %w", err)
 	}
 
+	// Verify the initial Rill/3 session handshake succeeds instead of reporting
+	// a false "connected" state with zero lanes when auth or protocol fails.
+	hsCtx, hsCancel := context.WithTimeout(e.ctx, 12*time.Second)
+	hsErr := cli.WaitConnected(hsCtx)
+	hsCancel()
+	if hsErr != nil {
+		cli.Close()
+		msg := hsErr.Error()
+		log.Printf("handshake failed node=%q server=%s: %s", req.NodeName, req.Config.Server, msg)
+		if strings.Contains(msg, "authentication failed") ||
+			strings.Contains(msg, "CRYPTO_ERROR") ||
+			strings.Contains(msg, "Application error 0x100") {
+			return fmt.Errorf("握手认证失败（请确认服务端已升级到 Rill/3 v1.1.0+ 且密钥匹配）: %s", msg)
+		}
+		return fmt.Errorf("连接握手失败: %s", msg)
+	}
+
 	listenAddr := strings.TrimSpace(req.Listen)
 	var ln net.Listener
 	if listenAddr != "" && listenAddr != "off" {
@@ -339,11 +398,15 @@ func (e *AndroidEngine) Connect(req connectRequest) error {
 	if req.DirectDNS != "" {
 		e.directDNS = req.DirectDNS
 	}
+	e.directRxBytes.Store(0)
+	e.directTxBytes.Store(0)
 	e.lastTxBytes = 0
 	e.lastRxBytes = 0
 	e.lastSample = time.Now()
 	e.downMbps = 0
 	e.upMbps = 0
+	e.downBps = 0
+	e.upBps = 0
 	e.mu.Unlock()
 
 	if oldLn != nil {
@@ -370,6 +433,10 @@ func (e *AndroidEngine) Disconnect() {
 	e.localAddr = ""
 	e.downMbps = 0
 	e.upMbps = 0
+	e.downBps = 0
+	e.upBps = 0
+	e.directRxBytes.Store(0)
+	e.directTxBytes.Store(0)
 	e.mu.Unlock()
 
 	if oldTun != nil {
@@ -438,6 +505,8 @@ func (e *AndroidEngine) Status(includeLogs bool) statusResponse {
 	rdns := e.remoteDNS
 	down := e.downMbps
 	up := e.upMbps
+	downBps := e.downBps
+	upBps := e.upBps
 	cli := e.cli
 	var uptime int64
 	if connected && !e.connectedAt.IsZero() {
@@ -449,22 +518,28 @@ func (e *AndroidEngine) Status(includeLogs bool) statusResponse {
 	if cli != nil {
 		tele = cli.Snapshot()
 	}
+	totalRx := tele.PayloadRxBytes + e.directRxBytes.Load()
+	totalTx := tele.PayloadTxBytes + e.directTxBytes.Load()
 	var entries []logEntry
 	if includeLogs {
 		entries = e.logs.Snapshot()
 	}
 	return statusResponse{
-		Connected:   connected,
-		TunActive:   tunActive,
-		ActiveNode:  node,
-		LocalListen: localAddr,
-		RouteMode:   rm,
-		RemoteDNS:   rdns,
-		DownMbps:    down,
-		UpMbps:      up,
-		UptimeSec:   uptime,
-		Telemetry:   tele,
-		Logs:        entries,
+		Connected:    connected,
+		TunActive:    tunActive,
+		ActiveNode:   node,
+		LocalListen:  localAddr,
+		RouteMode:    rm,
+		RemoteDNS:    rdns,
+		DownMbps:     down,
+		UpMbps:       up,
+		DownBps:      downBps,
+		UpBps:        upBps,
+		TotalRxBytes: totalRx,
+		TotalTxBytes: totalTx,
+		UptimeSec:    uptime,
+		Telemetry:    tele,
+		Logs:         entries,
 	}
 }
 
@@ -491,7 +566,7 @@ func (e *AndroidEngine) ProbeNode(ctx context.Context, name string, cfg rill.Cli
 		TCPMode:     cfg.TCPMode,
 		Options:     opts,
 	}
-	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	if err := cli.Start(pctx); err != nil {
 		res.Error = err.Error()
@@ -500,7 +575,7 @@ func (e *AndroidEngine) ProbeNode(ctx context.Context, name string, cfg rill.Cli
 	defer cli.Close()
 
 	start := time.Now()
-	st, err := cli.DialStream(pctx, "1.1.1.1:80", []byte("GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"))
+	st, err := cli.DialStream(pctx, "1.1.1.1:80", []byte("GET /cdn-cgi/trace HTTP/1.1\r\nHost: cloudflare.com\r\nConnection: close\r\n\r\n"))
 	if err != nil {
 		res.Error = err.Error()
 		return res

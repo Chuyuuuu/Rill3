@@ -99,7 +99,7 @@ func fetchAndParseSubscription(ctx context.Context, rawURL, customName, userSalt
 		if rerr != nil {
 			return nil, fmt.Errorf("构造订阅请求失败: %w", rerr)
 		}
-		req.Header.Set("User-Agent", "Rill/3 Android")
+		req.Header.Set("User-Agent", "Rill/3")
 		req.Header.Set("Accept", "text/plain, application/json, */*")
 		return hc.Do(req)
 	}

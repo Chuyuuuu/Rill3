@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
 )
@@ -89,7 +93,7 @@ func TestEncryptedSubscriptionAndImportExportAPI(t *testing.T) {
 		t.Fatalf("EncryptSubscription: %v", err)
 	}
 	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != subPath {
+		if r.URL.Path != subPath || r.Header.Get("User-Agent") != "Rill/3" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -160,5 +164,139 @@ func TestEncryptedSubscriptionAndImportExportAPI(t *testing.T) {
 	resp, raw = postJSON("/api/import", map[string]string{"payload": exp.URI})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("re-import URI failed: %d %s", resp.StatusCode, string(raw))
+	}
+}
+
+func TestAndroidEngine_RealHandshakeAndLiveSpeed(t *testing.T) {
+	dir := t.TempDir()
+	if err := rill.Generate(dir, "server"); err != nil {
+		t.Fatalf("Generate server: %v", err)
+	}
+	if err := rill.Generate(dir, "client"); err != nil {
+		t.Fatalf("Generate client: %v", err)
+	}
+	srvID, err := rill.LoadIdentity(dir, true, "test-psk")
+	if err != nil {
+		t.Fatalf("LoadIdentity server: %v", err)
+	}
+	ck, sp, err := rill.ExportIdentityKeys(dir)
+	if err != nil {
+		t.Fatalf("ExportIdentityKeys: %v", err)
+	}
+
+	srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvSock.Close()
+
+	srv := &rill.Server{
+		Identity: srvID,
+		DialFunc: func(ctx context.Context, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", addr)
+		},
+		Options: rill.SessionOptions{
+			Lanes:           2,
+			InitialMbps:     80,
+			MaxMbps:         400,
+			Cover:           rill.CoverStdQUIC,
+			MimicServerName: "www.apple.com",
+		},
+	}
+	go func() { _ = srv.Serve(srvSock) }()
+	defer srv.Close()
+	time.Sleep(40 * time.Millisecond)
+
+	// Local TCP echo target behind the Rill server.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng := newAndroidEngine(ctx, "tok", newLogRing(32, nil), "223.5.5.5:53")
+	defer eng.Disconnect()
+
+	// 1. Wrong PSK must fail Connect immediately instead of reporting fake connected status.
+	badCfg := rill.ClientConfig{
+		Server:    srvSock.LocalAddr().String(),
+		SNI:       "www.apple.com",
+		Cover:     "quic",
+		Lanes:     2,
+		ClientKey: ck,
+		ServerPub: sp,
+		PSK:       "wrong-psk",
+	}
+	err = eng.Connect(connectRequest{
+		NodeName: "bad",
+		Config:   badCfg,
+		Listen:   "127.0.0.1:0",
+	})
+	if err == nil || !strings.Contains(err.Error(), "认证失败") {
+		t.Fatalf("expected auth failure on mismatched PSK, got err=%v", err)
+	}
+	if st := eng.Status(false); st.Connected {
+		t.Fatal("engine must not stay connected after failed handshake")
+	}
+
+	// 2. Valid credentials must connect cleanly and report live non-zero speed & bytes!
+	goodCfg := badCfg
+	goodCfg.PSK = "test-psk"
+	if err := eng.Connect(connectRequest{
+		NodeName:  "local",
+		Config:    goodCfg,
+		Listen:    "127.0.0.1:0",
+		RouteMode: "global",
+	}); err != nil {
+		t.Fatalf("valid Connect failed: %v", err)
+	}
+
+	_, cli, _ := eng.routingSnapshot()
+	payload := bytes.Repeat([]byte("RILL-SPEED-TEST-"), 4096) // 64 KiB
+	st, err := cli.DialStream(ctx, echoLn.Addr().String(), nil)
+	if err != nil {
+		t.Fatalf("DialStream: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, werr := st.Write(payload)
+		errCh <- werr
+	}()
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(st, got); err != nil {
+		t.Fatalf("ReadFull echo: %v", err)
+	}
+	if werr := <-errCh; werr != nil {
+		t.Fatalf("Write: %v", werr)
+	}
+	st.Close()
+
+	// Also account direct bypass traffic to verify combined accounting.
+	eng.addDirectBytes(32768, 16384)
+	eng.sampleRates(time.Now().Add(time.Second))
+
+	status := eng.Status(false)
+	if !status.Connected || status.Telemetry.ActiveLanes < 1 {
+		t.Fatalf("expected active connected session, got connected=%v lanes=%d", status.Connected, status.Telemetry.ActiveLanes)
+	}
+	if status.DownBps <= 0 || status.UpBps <= 0 {
+		t.Fatalf("expected non-zero live speed, got down=%d B/s up=%d B/s", status.DownBps, status.UpBps)
+	}
+	if status.TotalRxBytes < uint64(len(payload)+32768) || status.TotalTxBytes < uint64(len(payload)+16384) {
+		t.Fatalf("unexpected total bytes rx=%d tx=%d", status.TotalRxBytes, status.TotalTxBytes)
 	}
 }

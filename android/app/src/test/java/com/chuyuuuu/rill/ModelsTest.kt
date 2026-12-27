@@ -108,6 +108,10 @@ class ModelsTest {
               "route_mode": "rule",
               "down_mbps": 124.5,
               "up_mbps": 38.2,
+              "down_bps": 15562500,
+              "up_bps": 4775000,
+              "total_rx_bytes": 9000000,
+              "total_tx_bytes": 2000000,
               "uptime_sec": 3661,
               "telemetry": {
                 "active_lanes": 4,
@@ -133,6 +137,10 @@ class ModelsTest {
         assertTrue(st.connected)
         assertTrue(st.tunActive)
         assertEquals("hk-1", st.activeNode)
+        assertEquals(15562500L, st.downBps)
+        assertEquals(4775000L, st.upBps)
+        assertEquals(9000000L, st.totalRxBytes)
+        assertEquals(2000000L, st.totalTxBytes)
         assertEquals(4, st.activeLanes)
         assertEquals("quic", st.cover)
         assertEquals(1, st.logs.size)

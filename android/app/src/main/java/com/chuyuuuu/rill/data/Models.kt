@@ -293,6 +293,10 @@ data class CoreStatus(
     val routeMode: String = "rule",
     val downMbps: Double = 0.0,
     val upMbps: Double = 0.0,
+    val downBps: Long = 0L,
+    val upBps: Long = 0L,
+    val totalRxBytes: Long = 0L,
+    val totalTxBytes: Long = 0L,
     val uptimeSec: Long = 0L,
     val activeLanes: Int = 0,
     val v4Lanes: Int = 0,
@@ -320,14 +324,26 @@ data class CoreStatus(
                     }
                 }
             }
+            val downMbps = obj.optDouble("down_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0
+            val upMbps = obj.optDouble("up_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0
+            val downBps = if (obj.has("down_bps")) obj.optLong("down_bps", 0L) else (downMbps * 125_000.0).toLong()
+            val upBps = if (obj.has("up_bps")) obj.optLong("up_bps", 0L) else (upMbps * 125_000.0).toLong()
+            val wireTx = tele?.optLong("wire_tx_bytes", 0L) ?: 0L
+            val wireRx = tele?.optLong("wire_rx_bytes", 0L) ?: 0L
+            val totalRx = if (obj.has("total_rx_bytes")) obj.optLong("total_rx_bytes", 0L) else wireRx
+            val totalTx = if (obj.has("total_tx_bytes")) obj.optLong("total_tx_bytes", 0L) else wireTx
             return CoreStatus(
                 connected = obj.optBoolean("connected", false),
                 tunActive = obj.optBoolean("tun_active", false),
                 activeNode = obj.optString("active_node", ""),
                 localListen = obj.optString("local_listen", ""),
                 routeMode = obj.optString("route_mode", "rule"),
-                downMbps = obj.optDouble("down_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-                upMbps = obj.optDouble("up_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                downMbps = downMbps,
+                upMbps = upMbps,
+                downBps = downBps,
+                upBps = upBps,
+                totalRxBytes = totalRx,
+                totalTxBytes = totalTx,
                 uptimeSec = obj.optLong("uptime_sec", 0L),
                 activeLanes = tele?.optInt("active_lanes", 0) ?: 0,
                 v4Lanes = tele?.optInt("v4_lanes", 0) ?: 0,
@@ -338,8 +354,8 @@ data class CoreStatus(
                 minRttMs = tele?.optDouble("min_rtt_ms", 0.0)?.takeIf { !it.isNaN() } ?: 0.0,
                 lossPct = tele?.optDouble("loss_pct", 0.0)?.takeIf { !it.isNaN() } ?: 0.0,
                 fecPct = tele?.optDouble("fec_pct", 0.0)?.takeIf { !it.isNaN() } ?: 0.0,
-                wireTxBytes = tele?.optLong("wire_tx_bytes", 0L) ?: 0L,
-                wireRxBytes = tele?.optLong("wire_rx_bytes", 0L) ?: 0L,
+                wireTxBytes = wireTx,
+                wireRxBytes = wireRx,
                 cover = tele?.optString("cover", "") ?: "",
                 logs = logsList,
             )

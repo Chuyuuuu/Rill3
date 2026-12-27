@@ -64,6 +64,8 @@ class RillRepository(private val appContext: Context) {
             tunActive = false,
             downMbps = 0.0,
             upMbps = 0.0,
+            downBps = 0L,
+            upBps = 0L,
             uptimeSec = 0L,
             activeLanes = 0,
             activeStreams = 0,
