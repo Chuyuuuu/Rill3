@@ -108,8 +108,11 @@ func Run() {
 		logs := newLogBuffer(200, io.Discard)
 		log.SetOutput(logs)
 		mgr := newAppManager(resolvedCfg, settings, logs)
-		if hasPrefs && prefs.DarkTheme != nil {
-			mgr.darkTheme = prefs.DarkTheme
+		if hasPrefs {
+			if prefs.DarkTheme != nil {
+				mgr.darkTheme = prefs.DarkTheme
+			}
+			mgr.ignoredUpdate = prefs.IgnoredUpdate
 		}
 		if *nodeFlag != "" {
 			mgr.mu.Lock()
@@ -134,8 +137,11 @@ func Run() {
 	log.SetFlags(log.Ldate | log.Ltime)
 
 	mgr := newAppManager(resolvedCfg, settings, logs)
-	if hasPrefs && prefs.DarkTheme != nil {
-		mgr.darkTheme = prefs.DarkTheme
+	if hasPrefs {
+		if prefs.DarkTheme != nil {
+			mgr.darkTheme = prefs.DarkTheme
+		}
+		mgr.ignoredUpdate = prefs.IgnoredUpdate
 	}
 	if *nodeFlag != "" {
 		mgr.mu.Lock()

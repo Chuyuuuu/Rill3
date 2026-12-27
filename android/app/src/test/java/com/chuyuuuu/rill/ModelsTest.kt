@@ -9,6 +9,7 @@ import com.chuyuuuu.rill.data.RouteMode
 import com.chuyuuuu.rill.data.SplitTunnelMode
 import com.chuyuuuu.rill.data.SubscriptionItem
 import com.chuyuuuu.rill.data.ThemeMode
+import com.chuyuuuu.rill.data.UpdateInfo
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,6 +76,7 @@ class ModelsTest {
             themeMode = ThemeMode.DARK,
             dynamicColor = false,
             autoConnectOnBoot = true,
+            ignoredUpdateTag = "v1.2.0-alpha",
         )
 
         assertEquals("0.0.0.0:19090", settings.listenAddress())
@@ -153,5 +155,28 @@ class ModelsTest {
         assertEquals(42L, probe.latencyMs)
         assertEquals("203.0.113.99", probe.egressIp)
         assertFalse(probe.error.isNotEmpty())
+
+        val upd = UpdateInfo.fromJson(
+            JSONObject(
+                """
+                {
+                  "current_version": "v1.1.0-alpha",
+                  "latest_version": "v1.2.0-alpha",
+                  "has_update": true,
+                  "name": "Rill/3 v1.2.0-alpha",
+                  "notes": "Faster QUIC",
+                  "release_url": "https://github.com/Chuyuuuu/Rill3/releases/tag/v1.2.0-alpha",
+                  "download_url": "https://github.com/Chuyuuuu/Rill3/releases/download/v1.2.0-alpha/Rill-Android-universal.apk",
+                  "asset_name": "Rill-Android-universal.apk",
+                  "asset_size": 16324935,
+                  "prerelease": true
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(upd.hasUpdate)
+        assertEquals("v1.2.0-alpha", upd.latestVersion)
+        assertEquals("Rill-Android-universal.apk", upd.assetName)
+        assertEquals(16324935L, upd.assetSize)
     }
 }

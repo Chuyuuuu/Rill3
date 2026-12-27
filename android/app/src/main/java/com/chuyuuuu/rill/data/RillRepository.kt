@@ -3,6 +3,7 @@ package com.chuyuuuu.rill.data
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import com.chuyuuuu.rill.BuildConfig
 import com.chuyuuuu.rill.service.CoreProcessManager
 import com.chuyuuuu.rill.service.RillVpnService
 import kotlinx.coroutines.CoroutineScope
@@ -46,6 +47,12 @@ class RillRepository(private val appContext: Context) {
 
     private val _busyMessage = MutableStateFlow<String?>(null)
     val busyMessage: StateFlow<String?> = _busyMessage.asStateFlow()
+
+    private val _availableUpdate = MutableStateFlow<UpdateInfo?>(null)
+    val availableUpdate: StateFlow<UpdateInfo?> = _availableUpdate.asStateFlow()
+
+    private val _checkingUpdate = MutableStateFlow(false)
+    val checkingUpdate: StateFlow<Boolean> = _checkingUpdate.asStateFlow()
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
@@ -351,6 +358,45 @@ class RillRepository(private val appContext: Context) {
                 CoreProcessManager.ensureStarted(appContext).clearLogs()
                 refreshStatusNow(includeLogs = true)
             }
+        }
+    }
+
+    fun checkForUpdate(manual: Boolean) {
+        if (_checkingUpdate.value) return
+        scope.launch {
+            _checkingUpdate.value = true
+            try {
+                val curVer = "v${BuildConfig.VERSION_NAME}"
+                val api = CoreProcessManager.ensureStarted(appContext)
+                val info = api.checkUpdate(curVer)
+                if (info.hasUpdate) {
+                    val ignored = _settings.value.ignoredUpdateTag
+                    if (manual || !info.latestVersion.equals(ignored, ignoreCase = true)) {
+                        _availableUpdate.value = info
+                    }
+                } else if (manual) {
+                    postMessage("当前已是最新版本 ($curVer)")
+                }
+            } catch (e: Exception) {
+                if (manual) {
+                    postMessage("检查更新失败：${e.message ?: "网络异常"}")
+                }
+            } finally {
+                _checkingUpdate.value = false
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _availableUpdate.value = null
+    }
+
+    fun ignoreUpdate(tag: String) {
+        val clean = tag.trim()
+        _availableUpdate.value = null
+        if (clean.isNotBlank()) {
+            updateSettings(_settings.value.copy(ignoredUpdateTag = clean), reconnectIfRunning = false)
+            postMessage("已忽略版本 $clean")
         }
     }
 

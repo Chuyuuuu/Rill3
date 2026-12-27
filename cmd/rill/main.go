@@ -1,24 +1,36 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
+	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.LUTC)
 	if len(os.Args) < 2 {
-		log.Fatal("usage: rill keygen|server|client [options]")
+		log.Fatal("usage: rill keygen|server|client|update [options]")
 	}
 	mode := os.Args[1]
+	if mode == "update" {
+		runRillUpdate(os.Args[2:])
+		return
+	}
+	if mode == "version" || mode == "-v" || mode == "--version" {
+		fmt.Printf("rill %s (%s/%s)\n", update.CurrentVersion, runtime.GOOS, runtime.GOARCH)
+		return
+	}
 	fs := flag.NewFlagSet(mode, flag.ExitOnError)
 	dir := fs.String("identity", ".", "directory with local key and both public certificates")
 
@@ -32,18 +44,19 @@ func main() {
 		return
 	}
 	if mode != "server" && mode != "client" {
-		log.Fatal("usage: rill keygen|server|client [options]")
+		log.Fatal("usage: rill keygen|server|client|update [options]")
 	}
 
 	server := mode == "server"
 	var remote, alternate, iface, realityAddr, tcpRail string
 	var fallbackAddr, realityListen, realityFallback string
 	var lanes, workers, bufferMiB, originFamily int
-	var fixture, dual, elastic, fastOpen, strictOpen, probeSite bool
+	var fixture, dual, elastic, fastOpen, strictOpen, probeSite, noUpdateCheck bool
 
 	defListen := "0.0.0.0:443"
 	if !server {
 		defListen = "127.0.0.1:18780"
+		fs.BoolVar(&noUpdateCheck, "no-update-check", false, "skip automatic GitHub Release update check on startup")
 		fs.StringVar(&remote, "server", "", "server IPv4:port or [IPv6]:port")
 		fs.StringVar(&alternate, "alternate", "", "optional second address family endpoint for dual-stack UDP lanes")
 		fs.StringVar(&realityAddr, "reality", "", "optional REALITY TCP server endpoint for UDP-block survival & cross-protocol aggregation")
@@ -226,5 +239,66 @@ func main() {
 	} else {
 		log.Printf("Rill SOCKS5 TCP+UDP at %s (cover=%s stealth=%s %d lanes reality=%q)", tcp.Addr(), coverMode, *stealthName, opts.Lanes, realityAddr)
 	}
+	if !noUpdateCheck {
+		go func() {
+			time.Sleep(2 * time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			info, err := update.Check(ctx, update.Options{Kind: update.KindServer, CurrentVersion: update.CurrentVersion})
+			if err == nil && info != nil && info.HasUpdate && !strings.EqualFold(info.LatestVersion, update.LoadIgnoredVersion("")) {
+				log.Printf("[update] 发现新版本 %s（当前 %s）-> GitHub 下载: %s （运行 `rill update -download` 下载或 `rill update -ignore` 忽略）",
+					info.LatestVersion, info.CurrentVersion, info.DownloadURL)
+			}
+		}()
+	}
 	log.Fatal(cli.Serve(tcp))
+}
+
+func runRillUpdate(args []string) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	doDownload := fs.Bool("download", false, "download latest release asset directly from GitHub")
+	doIgnore := fs.Bool("ignore", false, "ignore latest release version")
+	outPath := fs.String("out", "", "optional download destination path")
+	proxyAddr := fs.String("proxy", "", "optional local HTTP proxy address")
+	_ = fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	info, err := update.Check(ctx, update.Options{
+		Kind:           update.KindServer,
+		CurrentVersion: update.CurrentVersion,
+		ProxyAddr:      *proxyAddr,
+	})
+	cancel()
+	if err != nil {
+		log.Fatalf("检查更新失败: %v", err)
+	}
+	if !info.HasUpdate {
+		fmt.Printf("当前已是最新版本 (%s)。\n", info.CurrentVersion)
+		return
+	}
+	fmt.Printf("发现新版本: %s（当前 %s）\n下载地址  : %s\n", info.LatestVersion, info.CurrentVersion, info.DownloadURL)
+	if *doIgnore {
+		if err := update.SaveIgnoredVersion("", info.LatestVersion); err != nil {
+			log.Fatalf("保存忽略记录失败: %v", err)
+		}
+		fmt.Printf("已忽略版本 %s。\n", info.LatestVersion)
+		return
+	}
+	if *doDownload {
+		dst := strings.TrimSpace(*outPath)
+		if dst == "" {
+			name := info.AssetName
+			if name == "" {
+				name = update.MatchAssetName(update.KindServer, runtime.GOOS, runtime.GOARCH)
+			}
+			dst = filepath.Join(".", name)
+		}
+		fmt.Printf("正在从 GitHub 下载到 %s ...\n", dst)
+		dlCtx, dlCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer dlCancel()
+		if err := update.DownloadAsset(dlCtx, info.DownloadURL, dst, *proxyAddr, nil); err != nil {
+			log.Fatalf("下载失败: %v", err)
+		}
+		fmt.Printf("下载完成：%s\n", dst)
+	}
 }

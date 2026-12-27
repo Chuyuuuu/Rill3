@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -18,9 +20,10 @@ import (
 	"time"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
+	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
-const clientVersion = "rill-client v3 (Rill mixed SOCKS5+HTTP)"
+var clientVersion = "rill-client " + update.CurrentVersion + " (Rill mixed SOCKS5+HTTP)"
 
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime)
@@ -29,6 +32,9 @@ func main() {
 		switch os.Args[1] {
 		case "version", "-v", "--version":
 			fmt.Printf("%s (%s/%s)\n", clientVersion, runtime.GOOS, runtime.GOARCH)
+			return
+		case "update":
+			runUpdateCmd(os.Args[2:])
 			return
 		case "export-url":
 			runExport(os.Args[2:], false)
@@ -58,6 +64,7 @@ Usage:
   rill-client 'rill://...'               Shorthand for -url
   rill-client export-url [flags]         Convert -identity dir + server settings to rill:// URI
   rill-client export-config [flags]      Convert -identity dir + server settings to standalone JSON
+  rill-client update [flags]             Check GitHub Releases, download update, or ignore version
   rill-client version                    Show version and platform
 
 If started with no arguments, rill-client automatically loads ./rill-client.json,
@@ -101,9 +108,10 @@ type flagBag struct {
 	elastic    bool
 	fastOpen   bool
 	strictOpen bool
-	rotate     time.Duration
-	iface      string
-	stats      bool
+	rotate        time.Duration
+	iface         string
+	stats         bool
+	noUpdateCheck bool
 }
 
 func registerFlags(fs *flag.FlagSet, b *flagBag) {
@@ -139,6 +147,7 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.DurationVar(&b.rotate, "rotate", 0, "optional proactive staggered lane rotation interval (e.g. 30s)")
 	fs.StringVar(&b.iface, "interface", "", "bind outbound UDP sockets to a specific network interface")
 	fs.BoolVar(&b.stats, "stats", false, "print periodic transport stats")
+	fs.BoolVar(&b.noUpdateCheck, "no-update-check", false, "skip automatic GitHub Release update check on startup")
 }
 
 func runClient(args []string) {
@@ -241,6 +250,13 @@ func runClient(args []string) {
 	}()
 
 	log.Print(summary)
+	if !b.noUpdateCheck {
+		proxyAddr := ""
+		if !b.socksOnly {
+			proxyAddr = ln.Addr().String()
+		}
+		go notifyCLIUpdate(proxyAddr)
+	}
 	if err := cli.Serve(ln); err != nil && !isNetClosed(err) {
 		log.Fatal(err)
 	}
@@ -283,6 +299,13 @@ func runAllNodes(bundle rill.ClientBundle, b *flagBag, setFlags map[string]bool)
 	}()
 
 	var wg sync.WaitGroup
+	if !b.noUpdateCheck && len(runners) > 0 {
+		proxyAddr := ""
+		if !b.socksOnly {
+			proxyAddr = runners[0].ln.Addr().String()
+		}
+		go notifyCLIUpdate(proxyAddr)
+	}
 	for _, r := range runners {
 		wg.Add(1)
 		go func(cur running) {
@@ -728,4 +751,130 @@ func parseCipher(name string) (byte, error) {
 
 func isNetClosed(err error) bool {
 	return strings.Contains(err.Error(), "use of closed network connection")
+}
+
+func notifyCLIUpdate(proxyAddr string) {
+	time.Sleep(2 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	info, err := update.Check(ctx, update.Options{
+		Kind:           update.KindCLI,
+		CurrentVersion: update.CurrentVersion,
+		ProxyAddr:      proxyAddr,
+	})
+	if err != nil || info == nil || !info.HasUpdate {
+		return
+	}
+	if strings.EqualFold(info.LatestVersion, update.LoadIgnoredVersion("")) {
+		return
+	}
+	log.Printf("[update] 发现新版本 %s（当前 %s）-> GitHub 下载: %s （运行 `rill-client update` 下载，或 `rill-client update -ignore` 忽略此版本）",
+		info.LatestVersion, info.CurrentVersion, info.DownloadURL)
+}
+
+func runUpdateCmd(args []string) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	doDownload := fs.Bool("download", false, "download the matched release asset directly from GitHub")
+	doIgnore := fs.Bool("ignore", false, "ignore the latest release tag so startup checks stop reminding")
+	outPath := fs.String("out", "", "optional output file path when downloading")
+	proxyAddr := fs.String("proxy", "", "optional local HTTP proxy address (e.g. 127.0.0.1:18780)")
+	_ = fs.Parse(args)
+
+	fmt.Printf("正在扫描 GitHub Release 更新（当前版本 %s）...\n", update.CurrentVersion)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	info, err := update.Check(ctx, update.Options{
+		Kind:           update.KindCLI,
+		CurrentVersion: update.CurrentVersion,
+		ProxyAddr:      *proxyAddr,
+	})
+	cancel()
+	if err != nil {
+		log.Fatalf("检查更新失败: %v", err)
+	}
+	if !info.HasUpdate {
+		fmt.Printf("当前已是最新版本 (%s)。\n", info.CurrentVersion)
+		return
+	}
+
+	fmt.Printf("\n发现新版本: %s（当前 %s）\n", info.LatestVersion, info.CurrentVersion)
+	if info.AssetName != "" {
+		fmt.Printf("匹配文件  : %s (%s)\n", info.AssetName, update.FormatSize(info.AssetSize))
+	}
+	fmt.Printf("下载地址  : %s\n", info.DownloadURL)
+	if info.Notes != "" {
+		fmt.Printf("\n更新说明:\n%s\n", info.Notes)
+	}
+
+	if *doIgnore {
+		if err := update.SaveIgnoredVersion("", info.LatestVersion); err != nil {
+			log.Fatalf("保存忽略记录失败: %v", err)
+		}
+		fmt.Printf("\n已忽略版本 %s。\n", info.LatestVersion)
+		return
+	}
+
+	downloadNow := *doDownload
+	openNow := false
+	if !downloadNow {
+		fi, err := os.Stdin.Stat()
+		if err != nil || (fi.Mode()&os.ModeCharDevice) == 0 {
+			return
+		}
+		fmt.Println("\n[1] 直接从 GitHub 下载到本地")
+		fmt.Println("[2] 在浏览器中打开 GitHub 下载页")
+		fmt.Println("[3] 忽略此版本")
+		fmt.Println("[0] 取消")
+		fmt.Print("请选择 [0-3]: ")
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		switch strings.TrimSpace(line) {
+		case "1":
+			downloadNow = true
+		case "2":
+			openNow = true
+		case "3":
+			if err := update.SaveIgnoredVersion("", info.LatestVersion); err != nil {
+				log.Fatalf("保存忽略记录失败: %v", err)
+			}
+			fmt.Printf("已忽略版本 %s。\n", info.LatestVersion)
+			return
+		default:
+			return
+		}
+	}
+
+	if openNow {
+		if err := update.OpenBrowser(info.DownloadURL); err != nil {
+			fmt.Printf("打开浏览器失败 (%v)，请手动访问：%s\n", err, info.DownloadURL)
+		} else {
+			fmt.Println("已打开浏览器前往 GitHub 下载。")
+		}
+		return
+	}
+
+	dst := strings.TrimSpace(*outPath)
+	if dst == "" {
+		name := info.AssetName
+		if name == "" {
+			name = update.MatchAssetName(update.KindCLI, runtime.GOOS, runtime.GOARCH)
+		}
+		dst = filepath.Join(".", name)
+	}
+	fmt.Printf("正在从 GitHub 下载到 %s ...\n", dst)
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer dlCancel()
+	lastPct := -1
+	err = update.DownloadAsset(dlCtx, info.DownloadURL, dst, *proxyAddr, func(got, total int64) {
+		if total > 0 {
+			pct := int(got * 100 / total)
+			if pct >= lastPct+10 || pct == 100 {
+				lastPct = pct
+				fmt.Printf("\r下载进度: %d%% (%s / %s)", pct, update.FormatSize(got), update.FormatSize(total))
+			}
+		}
+	})
+	fmt.Println()
+	if err != nil {
+		log.Fatalf("下载失败: %v", err)
+	}
+	fmt.Printf("下载完成：%s\n", dst)
 }

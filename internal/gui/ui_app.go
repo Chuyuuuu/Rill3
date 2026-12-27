@@ -35,6 +35,8 @@ import (
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
+
+	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
 //go:embed assets/rill-256.png
@@ -60,6 +62,7 @@ const (
 	modalConfirmQuit
 	modalConfirmClearTraffic
 	modalPickPath
+	modalUpdate
 )
 
 type nodeRowWidgets struct {
@@ -149,8 +152,16 @@ type guiApp struct {
 	autostartMu     sync.Mutex
 	autostartOn     bool
 	autostartMethod string
+	checkUpdateBtn  widget.Clickable
 	copyEnvBtn      widget.Clickable
 	copyMihomoBtn   widget.Clickable
+
+	// Update checker state
+	updateOnce    sync.Once
+	updateMu      sync.Mutex
+	updateBusy    bool
+	updateInfo    *update.ReleaseInfo
+	updatePending bool
 
 	// Modals state
 	modal           modalKind
@@ -314,9 +325,79 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	// Only create & show the GPU window upfront when not launched silently into tray/menubar.
 	if !startSilent || !hasNativeTray() {
 		g.ensureWindow()
+		g.scheduleAutoUpdateCheck()
 	}
 
 	app.Main()
+}
+
+func (g *guiApp) scheduleAutoUpdateCheck() {
+	g.updateOnce.Do(func() {
+		go func() {
+			time.Sleep(2500 * time.Millisecond)
+			g.runUpdateCheck(false)
+		}()
+	})
+}
+
+func (g *guiApp) isUpdateBusy() bool {
+	g.updateMu.Lock()
+	defer g.updateMu.Unlock()
+	return g.updateBusy
+}
+
+func (g *guiApp) currentUpdateInfo() *update.ReleaseInfo {
+	g.updateMu.Lock()
+	defer g.updateMu.Unlock()
+	return g.updateInfo
+}
+
+func (g *guiApp) consumePendingUpdateModal() bool {
+	g.updateMu.Lock()
+	defer g.updateMu.Unlock()
+	if !g.updatePending || g.updateInfo == nil {
+		return false
+	}
+	g.updatePending = false
+	return true
+}
+
+func (g *guiApp) runUpdateCheck(manual bool) {
+	g.updateMu.Lock()
+	if g.updateBusy {
+		g.updateMu.Unlock()
+		return
+	}
+	g.updateBusy = true
+	g.updateMu.Unlock()
+	g.invalidate()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	info, err := g.mgr.CheckUpdate(ctx, update.KindDesktopGUI)
+	cancel()
+
+	g.updateMu.Lock()
+	g.updateBusy = false
+	if err == nil && info != nil && info.HasUpdate {
+		ignored := g.mgr.IgnoredUpdate()
+		if manual || !strings.EqualFold(info.LatestVersion, ignored) {
+			g.updateInfo = info
+			g.updatePending = true
+		}
+	}
+	g.updateMu.Unlock()
+
+	if err != nil {
+		if manual {
+			g.showSnack(err.Error())
+		}
+		g.invalidate()
+		return
+	}
+	if manual && (info == nil || !info.HasUpdate) {
+		g.showSnack("当前已是最新版本 (" + update.CurrentVersion + ")")
+	}
+	g.invalidate()
 }
 
 func (g *guiApp) invalidate() {
@@ -329,6 +410,7 @@ func (g *guiApp) invalidate() {
 }
 
 func (g *guiApp) ensureWindow() {
+	g.scheduleAutoUpdateCheck()
 	g.winMu.Lock()
 	if g.winRun {
 		g.winMu.Unlock()
@@ -680,6 +762,11 @@ func (g *guiApp) layout(gtx layout.Context) layout.Dimensions {
 		}),
 	)
 
+	// Trigger pending GitHub update modal cleanly on the UI thread when no other modal is open.
+	if g.modal == modalNone && g.consumePendingUpdateModal() {
+		g.modal = modalUpdate
+	}
+
 	// Smooth MD3 modal dialog entry & exit (keeps closing dialog rendered while fading out)
 	if g.modal != modalNone {
 		if g.modalShown != g.modal {
@@ -787,6 +874,9 @@ func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 	if g.pickConfigBtn.Clicked(gtx) {
 		curPath := state.ConfigPath
 		go g.triggerConfigPick(curPath)
+	}
+	if g.checkUpdateBtn.Clicked(gtx) {
+		go g.runUpdateCheck(true)
 	}
 
 	// Mihomo companion mode toggle & one-click Clash Verge / FlClash import

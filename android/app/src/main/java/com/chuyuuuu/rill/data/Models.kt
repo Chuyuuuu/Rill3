@@ -212,6 +212,7 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
     val autoConnectOnBoot: Boolean = false,
+    val ignoredUpdateTag: String = "",
 ) {
     fun listenAddress(): String {
         if (!localProxyEnabled) return "off"
@@ -233,6 +234,7 @@ data class AppSettings(
         put("theme_mode", themeMode.wireValue)
         put("dynamic_color", dynamicColor)
         put("auto_connect_on_boot", autoConnectOnBoot)
+        if (ignoredUpdateTag.isNotBlank()) put("ignored_update_tag", ignoredUpdateTag)
     }
 
     companion object {
@@ -257,6 +259,7 @@ data class AppSettings(
                 themeMode = ThemeMode.fromWire(obj.optString("theme_mode", "system")),
                 dynamicColor = obj.optBoolean("dynamic_color", true),
                 autoConnectOnBoot = obj.optBoolean("auto_connect_on_boot", false),
+                ignoredUpdateTag = obj.optString("ignored_update_tag", ""),
             )
         }
     }
@@ -368,3 +371,33 @@ data class InstalledAppInfo(
     val label: String,
     val isSystem: Boolean,
 )
+
+data class UpdateInfo(
+    val currentVersion: String,
+    val latestVersion: String,
+    val hasUpdate: Boolean,
+    val name: String = "",
+    val notes: String = "",
+    val releaseUrl: String = "",
+    val downloadUrl: String = "",
+    val assetName: String = "",
+    val assetSize: Long = 0L,
+    val publishedAt: String = "",
+    val prerelease: Boolean = false,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): UpdateInfo = UpdateInfo(
+            currentVersion = obj.optString("current_version", ""),
+            latestVersion = obj.optString("latest_version", ""),
+            hasUpdate = obj.optBoolean("has_update", false),
+            name = obj.optString("name", ""),
+            notes = obj.optString("notes", ""),
+            releaseUrl = obj.optString("release_url", ""),
+            downloadUrl = obj.optString("download_url", ""),
+            assetName = obj.optString("asset_name", ""),
+            assetSize = obj.optLong("asset_size", 0L),
+            publishedAt = obj.optString("published_at", ""),
+            prerelease = obj.optBoolean("prerelease", false),
+        )
+    }
+}

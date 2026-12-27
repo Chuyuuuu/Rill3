@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
+	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
 type logEntry struct {
@@ -632,7 +633,30 @@ func (e *AndroidEngine) httpHandler() http.Handler {
 	}
 
 	mux.HandleFunc("/api/ping", auth(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": "Rill/3 Android"})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": update.CurrentVersion})
+	}))
+
+	mux.HandleFunc("/api/check-update", auth(func(w http.ResponseWriter, r *http.Request) {
+		curVer := strings.TrimSpace(r.URL.Query().Get("current"))
+		if curVer == "" {
+			curVer = update.CurrentVersion
+		}
+		e.mu.Lock()
+		proxyAddr := ""
+		if e.connected && e.localAddr != "" && e.localAddr != "off" {
+			proxyAddr = e.localAddr
+		}
+		e.mu.Unlock()
+		info, err := update.Check(r.Context(), update.Options{
+			Kind:           update.KindAndroid,
+			CurrentVersion: curVer,
+			ProxyAddr:      proxyAddr,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, info)
 	}))
 
 	mux.HandleFunc("/api/status", auth(func(w http.ResponseWriter, r *http.Request) {

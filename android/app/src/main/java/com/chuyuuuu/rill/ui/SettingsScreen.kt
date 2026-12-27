@@ -47,10 +47,12 @@ import com.chuyuuuu.rill.data.ThemeMode
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    checkingUpdate: Boolean,
     onUpdateSettings: (AppSettings, Boolean) -> Unit,
     onOpenSplitTunnel: () -> Unit,
     onImportJsonFile: () -> Unit,
     onExportJsonFile: () -> Unit,
+    onCheckUpdate: () -> Unit,
 ) {
     var showRouteDialog by remember { mutableStateOf(false) }
     var showDnsDialog by remember { mutableStateOf(false) }
@@ -195,6 +197,16 @@ fun SettingsScreen(
                     title = "导出全部节点为 JSON",
                     subtitle = "保存为独立备份文件供桌面端或其他设备导入",
                     onClick = onExportJsonFile,
+                )
+                GroupDivider()
+                SettingsClickRow(
+                    title = "检查更新",
+                    subtitle = if (checkingUpdate) {
+                        "正在从 GitHub Release 检查更新..."
+                    } else {
+                        "当前版本 v${BuildConfig.VERSION_NAME} · 点击扫描 GitHub Release"
+                    },
+                    onClick = onCheckUpdate,
                 )
                 GroupDivider()
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {

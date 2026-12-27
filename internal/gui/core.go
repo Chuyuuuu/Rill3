@@ -27,6 +27,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
+	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
 const (
@@ -137,11 +138,12 @@ type AppSettings struct {
 
 type AppManager struct {
 	mu          sync.Mutex
-	configPath  string
-	bundle      rill.ClientBundle
-	settings    AppSettings
-	darkTheme   *bool
-	connected   bool
+	configPath    string
+	bundle        rill.ClientBundle
+	settings      AppSettings
+	darkTheme     *bool
+	ignoredUpdate string
+	connected     bool
 	sysProxyOn  bool
 	sysProxyErr string
 	mihomoSub   *mihomoSubServer
@@ -221,6 +223,44 @@ func (m *AppManager) SetDarkThemePref(dark bool) {
 	m.darkTheme = &v
 	m.savePrefsLocked()
 	m.mu.Unlock()
+}
+
+func (m *AppManager) IgnoredUpdate() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return strings.TrimSpace(m.ignoredUpdate)
+}
+
+func (m *AppManager) IgnoreUpdate(tag string) {
+	m.mu.Lock()
+	m.ignoredUpdate = strings.TrimSpace(tag)
+	m.savePrefsLocked()
+	m.mu.Unlock()
+}
+
+func (m *AppManager) activeHTTPProxyAddr() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.connected || m.settings.SocksOnly {
+		return ""
+	}
+	if r, ok := m.runners[m.bundle.Active]; ok && r.listen != "" {
+		return r.listen
+	}
+	for _, r := range m.runners {
+		if r.listen != "" {
+			return r.listen
+		}
+	}
+	return ""
+}
+
+func (m *AppManager) CheckUpdate(ctx context.Context, kind update.ClientKind) (*update.ReleaseInfo, error) {
+	return update.Check(ctx, update.Options{
+		Kind:           kind,
+		CurrentVersion: update.CurrentVersion,
+		ProxyAddr:      m.activeHTTPProxyAddr(),
+	})
 }
 
 func (m *AppManager) startSampler(ctx context.Context) {
@@ -354,10 +394,11 @@ func (m *AppManager) saveLocked() error {
 
 func (m *AppManager) savePrefsLocked() {
 	_ = saveGUIPrefs(guiPrefs{
-		ConfigPath: m.configPath,
-		ActiveNode: m.bundle.Active,
-		DarkTheme:  m.darkTheme,
-		Settings:   m.settings,
+		ConfigPath:    m.configPath,
+		ActiveNode:    m.bundle.Active,
+		DarkTheme:     m.darkTheme,
+		IgnoredUpdate: m.ignoredUpdate,
+		Settings:      m.settings,
 	})
 }
 

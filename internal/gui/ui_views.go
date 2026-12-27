@@ -15,6 +15,8 @@ import (
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
+
+	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
 func (g *guiApp) layoutProxyTab(gtx layout.Context, state stateResponse) layout.Dimensions {
@@ -567,6 +569,20 @@ func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) lay
 
 			layout.Rigid(g.settingRowWidget("仅 SOCKS5", "关闭同端口 HTTP 代理自动识别", func(gtx layout.Context) layout.Dimensions {
 				return md3AnimatedSwitch(gtx, g.pal, &g.socksOnlySw, state.Settings.SocksOnly)
+			})),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
+
+			layout.Rigid(g.settingRowWidget("检查更新", func() string {
+				if g.isUpdateBusy() {
+					return "正在从 GitHub Release 检查更新..."
+				}
+				return "当前版本 " + update.CurrentVersion + " · 自动扫描 GitHub Release"
+			}(), func(gtx layout.Context) layout.Dimensions {
+				lbl := "检查更新"
+				if g.isUpdateBusy() {
+					lbl = "检查中..."
+				}
+				return pillButton(gtx, g.th, g.pal, &g.checkUpdateBtn, lbl, g.pal.PrimaryContainer, g.pal.OnPrimaryContainer, unit.Dp(18), unit.Dp(38))
 			})),
 		)
 	})

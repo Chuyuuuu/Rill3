@@ -6,6 +6,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 class CoreApiClient(
     private val baseUrl: String,
@@ -22,6 +23,12 @@ class CoreApiClient(
         val q = if (includeLogs) "1" else "0"
         val res = request("GET", "/api/status?logs=$q", null, timeoutMs = 4000)
         CoreStatus.fromJson(res)
+    }
+
+    suspend fun checkUpdate(currentVersion: String): UpdateInfo = withContext(Dispatchers.IO) {
+        val q = URLEncoder.encode(currentVersion, "UTF-8")
+        val res = request("GET", "/api/check-update?current=$q", null, timeoutMs = 15000)
+        UpdateInfo.fromJson(res)
     }
 
     suspend fun connect(

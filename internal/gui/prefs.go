@@ -11,10 +11,11 @@ import (
 var errPickerUnavailable = errors.New("native file picker unavailable")
 
 type guiPrefs struct {
-	ConfigPath string      `json:"config_path,omitempty"`
-	ActiveNode string      `json:"active_node,omitempty"`
-	DarkTheme  *bool       `json:"dark_theme,omitempty"`
-	Settings   AppSettings `json:"settings"`
+	ConfigPath    string      `json:"config_path,omitempty"`
+	ActiveNode    string      `json:"active_node,omitempty"`
+	DarkTheme     *bool       `json:"dark_theme,omitempty"`
+	IgnoredUpdate string      `json:"ignored_update,omitempty"`
+	Settings      AppSettings `json:"settings"`
 }
 
 func rillConfigDir() string {

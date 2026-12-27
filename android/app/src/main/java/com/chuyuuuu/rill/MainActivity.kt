@@ -111,6 +111,7 @@ class MainActivity : ComponentActivity() {
                 onLaunchJsonExportPicker = {
                     jsonExportLauncher.launch("rill3-nodes.json")
                 },
+                onOpenExternalUrl = { url -> openExternalUrl(url) },
             )
         }
     }
@@ -216,6 +217,17 @@ class MainActivity : ComponentActivity() {
             setOrientationLocked(false)
         }
         qrScanLauncher.launch(opts)
+    }
+
+    private fun openExternalUrl(url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }.onFailure {
+            repo.postMessage("无法打开下载链接：${it.message}")
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {

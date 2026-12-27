@@ -20,6 +20,7 @@ import (
 	"gioui.org/widget"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
+	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
 func (g *guiApp) openImportModal() {
@@ -225,6 +226,8 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 						})
 					case modalPickPath:
 						return g.layoutPickPathModalBody(gtx)
+					case modalUpdate:
+						return g.layoutUpdateModalBody(gtx)
 					default:
 						return layout.Dimensions{}
 					}
@@ -684,6 +687,85 @@ func (g *guiApp) layoutPickPathModalBody(gtx layout.Context) layout.Dimensions {
 				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return pillButton(gtx, g.th, g.pal, &g.modalPrimaryBtn, "应用", g.pal.Primary, g.pal.OnPrimary, unit.Dp(22), unit.Dp(38))
+				}),
+			)
+		}),
+	)
+}
+
+func (g *guiApp) layoutUpdateModalBody(gtx layout.Context) layout.Dimensions {
+	info := g.currentUpdateInfo()
+	if info == nil {
+		g.modal = modalNone
+		return layout.Dimensions{}
+	}
+
+	if g.modalPrimaryBtn.Clicked(gtx) {
+		dlURL := info.DownloadURL
+		if dlURL == "" {
+			dlURL = info.ReleaseURL
+		}
+		g.modal = modalNone
+		go func() {
+			if err := update.OpenBrowser(dlURL); err != nil {
+				g.showSnack("打开浏览器失败：" + err.Error())
+			} else {
+				g.showSnack("已打开 GitHub 下载链接")
+			}
+		}()
+	}
+	if g.modalAuxBtn.Clicked(gtx) {
+		tag := info.LatestVersion
+		g.modal = modalNone
+		g.mgr.IgnoreUpdate(tag)
+		g.showSnack("已忽略版本 " + tag)
+	}
+
+	sub := fmt.Sprintf("当前版本 %s → 最新版本 %s", info.CurrentVersion, info.LatestVersion)
+	if info.AssetName != "" {
+		sz := update.FormatSize(info.AssetSize)
+		if sz != "" {
+			sub += fmt.Sprintf(" · %s (%s)", info.AssetName, sz)
+		} else {
+			sub += " · " + info.AssetName
+		}
+	}
+	notes := strings.TrimSpace(info.Notes)
+	if notes == "" {
+		notes = "GitHub Release 已发布新版本，点击下方按钮前往 GitHub 下载更新。"
+	}
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return labelSingleLine(gtx, g.th, "发现新版本 "+info.LatestVersion, unit.Sp(20), g.pal.OnSurface, fontMedium)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return labelText(gtx, g.th, sub, unit.Sp(12.5), g.pal.OnSurfaceVariant, fontRegular)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return roundedCard(gtx, unit.Dp(14), g.pal.DrawerBg, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return md3List(gtx, g.th, g.pal, &g.modalScroll, g.scrollState(&g.modalScroll), 1, func(gtx layout.Context, _ int) layout.Dimensions {
+						return labelText(gtx, g.th, notes, unit.Sp(12.5), g.pal.OnSurface, fontRegular)
+					})
+				})
+			})
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(18)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return pillButton(gtx, g.th, g.pal, &g.modalAuxBtn, "忽略此版本", g.pal.Surface, g.pal.OnSurfaceVariant, unit.Dp(14), unit.Dp(38))
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return pillButton(gtx, g.th, g.pal, &g.modalCancelBtn, "稍后", g.pal.Surface, g.pal.Primary, unit.Dp(14), unit.Dp(38))
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return pillButton(gtx, g.th, g.pal, &g.modalPrimaryBtn, "前往 GitHub 下载", g.pal.Primary, g.pal.OnPrimary, unit.Dp(18), unit.Dp(38))
 				}),
 			)
 		}),

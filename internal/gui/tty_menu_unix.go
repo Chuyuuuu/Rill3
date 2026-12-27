@@ -9,12 +9,15 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
+	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
 func isStdinTerminal() bool {
@@ -114,6 +117,9 @@ func handleCLISubcommand(args []string, cfgPath, nodeName string, settings AppSe
 			return true, nil
 		}
 
+	case "update":
+		return true, handleTTYUpdateSubcommand(args[1:], settings)
+
 	case "menu", "tty":
 		return false, nil
 	default:
@@ -138,6 +144,20 @@ func runTTYMenu(mgr *AppManager) error {
 		_, _ = readLine("\n按回车返回主菜单...")
 	}
 
+	// Non-blocking startup GitHub Release scan for the TTY menu banner.
+	var updMu sync.Mutex
+	var pendingUpd *update.ReleaseInfo
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		info, err := checkTTYUpdate(ctx, mgr)
+		if err == nil && info != nil && info.HasUpdate && !strings.EqualFold(info.LatestVersion, mgr.IgnoredUpdate()) {
+			updMu.Lock()
+			pendingUpd = info
+			updMu.Unlock()
+		}
+	}()
+
 	for {
 		mgr.mu.Lock()
 		cfgPath := mgr.configPath
@@ -158,8 +178,15 @@ func runTTYMenu(mgr *AppManager) error {
 
 		fmt.Println()
 		fmt.Println("================================================")
-		fmt.Println("  Rill/3 终端交互管理")
+		fmt.Printf("  Rill/3 终端交互管理 (%s)\n", update.CurrentVersion)
 		fmt.Println("================================================")
+		updMu.Lock()
+		curUpd := pendingUpd
+		updMu.Unlock()
+		if curUpd != nil && curUpd.HasUpdate && !strings.EqualFold(curUpd.LatestVersion, mgr.IgnoredUpdate()) {
+			fmt.Printf("  ★ 发现新版本 %s（当前 %s）— 输入 u 下载或忽略\n", curUpd.LatestVersion, curUpd.CurrentVersion)
+			fmt.Println("------------------------------------------------")
+		}
 		if running {
 			fmt.Printf("  运行状态 : 运行中 (后台 PID %d)\n", meta.PID)
 			fmt.Printf("  当前节点 : %s (%s)\n", meta.ActiveNode, activeServer)
@@ -194,10 +221,11 @@ func runTTYMenu(mgr *AppManager) error {
 		fmt.Println("  [7] 开机自启动管理 (开启 / 关闭)")
 		fmt.Println("  [8] 查看后台日志")
 		fmt.Println("  [9] 显示代理环境变量与 Mihomo 配置")
+		fmt.Println("  [u] 检查更新 / 从 GitHub 下载新版")
 		fmt.Println("  [0] 退出菜单 (后台代理保持运行)")
 		fmt.Println("------------------------------------------------")
 
-		choice, ok := readLine("请输入编号 [0-9]: ")
+		choice, ok := readLine("请输入编号 [0-9/u]: ")
 		if !ok || choice == "0" || strings.EqualFold(choice, "q") {
 			fmt.Println("已退出终端菜单。")
 			return nil
@@ -252,8 +280,16 @@ func runTTYMenu(mgr *AppManager) error {
 			ttyPrintSnippets(mgr)
 			pause()
 
+		case "u", "U":
+			ttyCheckAndDownloadUpdate(mgr, readLine, func(info *update.ReleaseInfo) {
+				updMu.Lock()
+				pendingUpd = info
+				updMu.Unlock()
+			})
+			pause()
+
 		default:
-			fmt.Println("无效编号，请输入 0 到 9 之间的数字。")
+			fmt.Println("无效编号，请输入 0-9 或 u。")
 		}
 	}
 }
@@ -593,4 +629,163 @@ func ttyPrintSnippets(mgr *AppManager) {
 		h, p, _ := net.SplitHostPort(addr)
 		fmt.Printf("  - { name: Rill, type: socks5, server: %s, port: %s, udp: true }\n", h, p)
 	}
+}
+
+func ttyUpdateKind() update.ClientKind {
+	if defaultTTYMode {
+		return update.KindTTY
+	}
+	return update.KindDesktopGUI
+}
+
+func ttyActiveProxyAddr(settings AppSettings) string {
+	if meta, running := getDaemonStatus(); running && meta.Listen != "" && !meta.Settings.SocksOnly {
+		return meta.Listen
+	}
+	return ""
+}
+
+func checkTTYUpdate(ctx context.Context, mgr *AppManager) (*update.ReleaseInfo, error) {
+	proxyAddr := mgr.activeHTTPProxyAddr()
+	if proxyAddr == "" {
+		mgr.mu.Lock()
+		st := mgr.settings
+		mgr.mu.Unlock()
+		proxyAddr = ttyActiveProxyAddr(st)
+	}
+	return update.Check(ctx, update.Options{
+		Kind:           ttyUpdateKind(),
+		CurrentVersion: update.CurrentVersion,
+		ProxyAddr:      proxyAddr,
+	})
+}
+
+func ttyCheckAndDownloadUpdate(mgr *AppManager, readLine func(string) (string, bool), onFound func(*update.ReleaseInfo)) {
+	fmt.Printf("\n正在扫描 GitHub Release 更新（当前版本 %s）...\n", update.CurrentVersion)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	info, err := checkTTYUpdate(ctx, mgr)
+	cancel()
+	if err != nil {
+		fmt.Printf("检查更新失败：%v\n", err)
+		return
+	}
+	if !info.HasUpdate {
+		fmt.Printf("当前已是最新版本 (%s)。\n", info.CurrentVersion)
+		return
+	}
+	if onFound != nil {
+		onFound(info)
+	}
+
+	fmt.Printf("\n发现新版本: %s（当前 %s）\n", info.LatestVersion, info.CurrentVersion)
+	if info.AssetName != "" {
+		fmt.Printf("匹配文件  : %s (%s)\n", info.AssetName, update.FormatSize(info.AssetSize))
+	}
+	fmt.Printf("下载地址  : %s\n", info.DownloadURL)
+	if info.Notes != "" {
+		fmt.Printf("\n更新说明:\n%s\n", info.Notes)
+	}
+
+	fmt.Println("\n  [1] 直接从 GitHub 下载到当前目录")
+	fmt.Println("  [2] 忽略此版本（不再提示）")
+	fmt.Println("  [0] 返回主菜单")
+	ans, ok := readLine("请选择 [0-2]: ")
+	if !ok {
+		return
+	}
+	switch ans {
+	case "1":
+		name := info.AssetName
+		if name == "" {
+			name = update.MatchAssetName(ttyUpdateKind(), runtime.GOOS, runtime.GOARCH)
+		}
+		dst := filepath.Join(".", name)
+		mgr.mu.Lock()
+		st := mgr.settings
+		mgr.mu.Unlock()
+		proxyAddr := mgr.activeHTTPProxyAddr()
+		if proxyAddr == "" {
+			proxyAddr = ttyActiveProxyAddr(st)
+		}
+		fmt.Printf("正在从 GitHub 下载到 %s ...\n", dst)
+		dlCtx, dlCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		lastPct := -1
+		derr := update.DownloadAsset(dlCtx, info.DownloadURL, dst, proxyAddr, func(got, total int64) {
+			if total > 0 {
+				pct := int(got * 100 / total)
+				if pct >= lastPct+10 || pct == 100 {
+					lastPct = pct
+					fmt.Printf("\r下载进度: %d%% (%s / %s)", pct, update.FormatSize(got), update.FormatSize(total))
+				}
+			}
+		})
+		dlCancel()
+		fmt.Println()
+		if derr != nil {
+			fmt.Printf("下载失败：%v\n", derr)
+			return
+		}
+		fmt.Printf("下载完成：%s\n如需替换当前程序，请先停止后台代理后覆盖原可执行文件。\n", dst)
+	case "2":
+		mgr.IgnoreUpdate(info.LatestVersion)
+		if onFound != nil {
+			onFound(nil)
+		}
+		fmt.Printf("已忽略版本 %s。\n", info.LatestVersion)
+	}
+}
+
+func handleTTYUpdateSubcommand(args []string, settings AppSettings) error {
+	doDownload := false
+	doIgnore := false
+	for _, a := range args {
+		switch strings.TrimSpace(a) {
+		case "-download", "--download", "download":
+			doDownload = true
+		case "-ignore", "--ignore", "ignore":
+			doIgnore = true
+		}
+	}
+	proxyAddr := ttyActiveProxyAddr(settings)
+	fmt.Printf("正在扫描 GitHub Release 更新（当前版本 %s）...\n", update.CurrentVersion)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	info, err := update.Check(ctx, update.Options{
+		Kind:           ttyUpdateKind(),
+		CurrentVersion: update.CurrentVersion,
+		ProxyAddr:      proxyAddr,
+	})
+	cancel()
+	if err != nil {
+		return err
+	}
+	if !info.HasUpdate {
+		fmt.Printf("当前已是最新版本 (%s)。\n", info.CurrentVersion)
+		return nil
+	}
+	fmt.Printf("发现新版本: %s（当前 %s）\n", info.LatestVersion, info.CurrentVersion)
+	fmt.Printf("下载地址  : %s\n", info.DownloadURL)
+	if doIgnore {
+		prefs, _ := loadGUIPrefs()
+		prefs.IgnoredUpdate = info.LatestVersion
+		if err := saveGUIPrefs(prefs); err != nil {
+			return err
+		}
+		fmt.Printf("已忽略版本 %s。\n", info.LatestVersion)
+		return nil
+	}
+	if doDownload {
+		name := info.AssetName
+		if name == "" {
+			name = update.MatchAssetName(ttyUpdateKind(), runtime.GOOS, runtime.GOARCH)
+		}
+		dst := filepath.Join(".", name)
+		fmt.Printf("正在从 GitHub 下载到 %s ...\n", dst)
+		dlCtx, dlCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer dlCancel()
+		if err := update.DownloadAsset(dlCtx, info.DownloadURL, dst, proxyAddr, nil); err != nil {
+			return err
+		}
+		fmt.Printf("下载完成：%s\n", dst)
+	}
+	return nil
 }
