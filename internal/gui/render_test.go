@@ -64,13 +64,14 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 			pal = md3Dark
 		}
 		g := &guiApp{
-			mgr:         mgr,
-			th:          newMD3MaterialTheme(pal),
-			dark:        dark,
-			pal:         pal,
-			tab:         tab,
-			nodeClicks:  make(map[string]*nodeRowWidgets),
-			editorAnims: make(map[*widget.Editor]*editorFieldState),
+			mgr:             mgr,
+			th:              newMD3MaterialTheme(pal),
+			dark:            dark,
+			pal:             pal,
+			tab:             tab,
+			nodeClicks:      make(map[string]*nodeRowWidgets),
+			editorAnims:     make(map[*widget.Editor]*editorFieldState),
+			trafficHoverIdx: -1,
 		}
 		if dark {
 			g.themeAnim.SetImmediate(1)
@@ -81,6 +82,7 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 		g.tabAnim.SetImmediate(1)
 		g.connAnim.SetImmediate(1)
 		g.modalAnim.SetImmediate(1)
+		g.trafficAnim.SetImmediate(1)
 		if snackMsg != "" {
 			g.snackAnim.SetImmediate(1)
 			g.snackMsg = snackMsg
@@ -88,6 +90,7 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 			g.snackSeq = 1
 		}
 		g.proxyScroll.Axis = layout.Vertical
+		g.trafficScroll.Axis = layout.Vertical
 		g.logScroll.Axis = layout.Vertical
 		g.settingsScroll.Axis = layout.Vertical
 		if tab == tabSettings {
@@ -152,7 +155,48 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 	mgr.logs.Write([]byte("2026/12/27 15:24:03 imported 4 node(s) from subscription https://sub.example.com/<redacted> (3205 bytes)\n"))
 	mgr.logs.Write([]byte("2026/12/27 15:24:05 已切换到 hk，Mihomo 伴侣模式就绪\n"))
 
+	sampleNow := time.Date(2026, 12, 27, 16, 25, 0, 0, time.Local)
+	// Seed realistic hourly/daily traffic for visual verification of 24H, Week, and Month charts.
+	seedTraffic := func(ts *trafficStore) {
+		hourMB := []uint64{
+			18, 12, 6, 4, 3, 5, 14, 42, 68, 95, 120, 84,
+			156, 112, 88, 194, 248, 175, 134, 92, 164, 210, 145, 118,
+		}
+		nodes := []string{"hk", "us", "fr", "in"}
+		for i, mb := range hourMB {
+			at := sampleNow.Add(time.Duration(i-23) * time.Hour)
+			node := nodes[i%len(nodes)]
+			ts.Record(at, node, mb<<20, (mb/5+2)<<20)
+		}
+		for d := 2; d <= 29; d++ {
+			at := sampleNow.AddDate(0, 0, -d)
+			mb := uint64(320 + (d*137)%980)
+			ts.Record(at, "hk", (mb*55/100)<<20, (mb*10/100)<<20)
+			ts.Record(at, "us", (mb*28/100)<<20, (mb*6/100)<<20)
+			ts.Record(at, "fr", (mb*17/100)<<20, (mb*4/100)<<20)
+		}
+	}
+
 	render("gio_light_proxy.png", false, tabProxy, "", nil)
+	render("gio_light_traffic_empty.png", false, tabTraffic, "", func(g *guiApp, _ *input.Router) {
+		g.trafficNow = func() time.Time { return sampleNow }
+		g.trafficRange = TrafficRange24H
+	})
+	seedTraffic(mgr.traffic)
+	render("gio_light_traffic_24h.png", false, tabTraffic, "", func(g *guiApp, r *input.Router) {
+		g.trafficNow = func() time.Time { return sampleNow }
+		g.trafficRange = TrafficRange24H
+		// Move pointer over peak bar (#16) in 1960x1320 @2x viewport so frame 2 renders live hover pill.
+		r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(1450, 740)})
+	})
+	render("gio_dark_traffic_week.png", true, tabTraffic, "", func(g *guiApp, _ *input.Router) {
+		g.trafficNow = func() time.Time { return sampleNow }
+		g.trafficRange = TrafficRangeWeek
+	})
+	render("gio_light_traffic_month.png", false, tabTraffic, "", func(g *guiApp, _ *input.Router) {
+		g.trafficNow = func() time.Time { return sampleNow }
+		g.trafficRange = TrafficRangeMonth
+	})
 	render("gio_light_logs.png", false, tabLogs, "", nil)
 	render("gio_dark_settings.png", true, tabSettings, "", nil)
 	render("gio_light_settings_toast.png", false, tabSettings, "设置已应用", nil)
@@ -521,8 +565,8 @@ func TestEditorFieldFocusAnimation(t *testing.T) {
 		t.Fatalf("saving listenEd did not apply setting: got %q", got)
 	}
 
-	// Re-focus listenEd by clicking its outer left padding (4dp inside left border, vertically centered), edit, then click the "保存" button.
-	clickAt(690, 205)
+	// Re-focus listenEd by clicking its outer left padding (4dp inside left border at x=696), edit, then click the "保存" button.
+	clickAt(700, 205)
 	frame(16 * time.Millisecond)
 	frame(16 * time.Millisecond)
 	frame(320 * time.Millisecond)
@@ -539,7 +583,7 @@ func TestEditorFieldFocusAnimation(t *testing.T) {
 	if got := g.listenEd.Text(); got != "127.0.0.1:18888" {
 		t.Fatalf("second edit of listenEd failed: got %q", got)
 	}
-	clickAt(892, 205) // "保存" button right of listenEd
+	clickAt(902, 205) // "保存" button right of listenEd
 	frame(16 * time.Millisecond)
 	frame(16 * time.Millisecond)
 	frame(240 * time.Millisecond)
@@ -571,7 +615,7 @@ func TestEditorFieldFocusAnimation(t *testing.T) {
 	}
 
 	// Verify original Settings controls (e.g. "允许局域网接入" switch) remain clickable.
-	clickAt(896, 355)
+	clickAt(906, 355)
 	frame(16 * time.Millisecond)
 	deadline = time.Now().Add(time.Second)
 	for !mgr.BuildState().Settings.AllowLAN && time.Now().Before(deadline) {
@@ -1052,5 +1096,152 @@ func TestImportModalSubscriptionURLInteraction(t *testing.T) {
 	waitIdle()
 	if g.modal != modalNone {
 		t.Fatalf("clicking Cancel while fetching should close modal, got %v", g.modal)
+	}
+}
+
+func TestTrafficTabInteraction(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgPath := filepath.Join(t.TempDir(), "nodes.json")
+	mgr := newAppManager(cfgPath, AppSettings{Listen: "127.0.0.1:0", Mode: "single"}, newLogBuffer(64, io.Discard))
+
+	now := time.Date(2026, 12, 27, 16, 20, 0, 0, time.Local)
+	mgr.traffic.Record(now, "hk", 120<<20, 24<<20)
+	mgr.traffic.Record(now.Add(-3*time.Hour), "us", 60<<20, 12<<20)
+	mgr.traffic.Record(now.AddDate(0, 0, -2), "fr", 200<<20, 40<<20)
+
+	pal := md3Light
+	g := &guiApp{
+		mgr:             mgr,
+		th:              newMD3MaterialTheme(pal),
+		pal:             pal,
+		tab:             tabProxy,
+		nodeClicks:      make(map[string]*nodeRowWidgets),
+		editorAnims:     make(map[*widget.Editor]*editorFieldState),
+		trafficHoverIdx: -1,
+		trafficNow:      func() time.Time { return now },
+	}
+	g.proxyScroll.Axis = layout.Vertical
+	g.trafficScroll.Axis = layout.Vertical
+	g.logScroll.Axis = layout.Vertical
+	g.settingsScroll.Axis = layout.Vertical
+	g.trafficAnim.SetImmediate(1)
+
+	var ops op.Ops
+	var router input.Router
+	tClock := time.Unix(1_700_000_000, 0)
+	frame := func(dt time.Duration) {
+		tClock = tClock.Add(dt)
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         tClock,
+			Constraints: layout.Exact(image.Pt(980, 660)),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Source:      router.Source(),
+		}
+		g.layout(gtx)
+		router.Frame(&ops)
+	}
+	clickAt := func(x, y float32) {
+		router.Queue(
+			pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(x, y)},
+			pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(x, y)},
+			pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(x, y)},
+		)
+	}
+
+	frame(0)
+	// 1. Click "流量" item in the left navigation drawer (drawer x=12..212; item 0 y=78..126, item 1 "流量" y=130..178).
+	clickAt(100, 154)
+	frame(16 * time.Millisecond)
+	if g.tab != tabTraffic {
+		t.Fatalf("clicking 流量 nav item did not switch to tabTraffic (got tab=%d)", g.tab)
+	}
+	frame(300 * time.Millisecond)
+
+	// 2. Hover over the bar chart plot area (plotLeft ~ 346, right ~ 926, top ~ 256..442) and verify hover index updates.
+	router.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(910, 350)})
+	frame(16 * time.Millisecond)
+	frame(16 * time.Millisecond)
+	if g.trafficHoverIdx < 20 || g.trafficHoverIdx > 23 {
+		t.Fatalf("expected hovering right end of 24H chart to select late bucket (20..23), got %d", g.trafficHoverIdx)
+	}
+
+	// 3. Switch ranges via real clicks on the segmented switcher (header y ~ 46) and verify
+	// BOTH the MD3 pill indicator glide/width-morph AND bar growth animation animate smoothly.
+	startPillX := g.trafficSegAnim.xAnim.val
+	startPillW := g.trafficSegAnim.wAnim.val
+	clickAt(820, 46) // "周"
+	frame(16 * time.Millisecond)
+	if g.trafficRange != TrafficRangeWeek {
+		t.Fatalf("real mouse click on 周 pill did not switch trafficRange to Week (got %d)", g.trafficRange)
+	}
+	frame(80 * time.Millisecond)
+	midPillX := g.trafficSegAnim.xAnim.val
+	midPillW := g.trafficSegAnim.wAnim.val
+	if !(midPillX > startPillX && midPillX < g.trafficSegAnim.xAnim.to) {
+		t.Fatalf("expected segmented pill X to glide mid-transition (%v < %v < %v)", startPillX, midPillX, g.trafficSegAnim.xAnim.to)
+	}
+	if !(midPillW < startPillW && midPillW > g.trafficSegAnim.wAnim.to) {
+		t.Fatalf("expected segmented pill width to morph smoothly from 24小时 (%v) -> 周 (%v), mid=%v", startPillW, g.trafficSegAnim.wAnim.to, midPillW)
+	}
+	if !(g.trafficAnim.val > 0 && g.trafficAnim.val < 1) {
+		t.Fatalf("expected range switch to animate bar height (0,1), got %v", g.trafficAnim.val)
+	}
+	frame(240 * time.Millisecond)
+	if g.trafficAnim.val != 1 || g.trafficSegAnim.xAnim.val != g.trafficSegAnim.xAnim.to {
+		t.Fatalf("expected range bar & pill animation settled, bar=%v pillX=%v/%v", g.trafficAnim.val, g.trafficSegAnim.xAnim.val, g.trafficSegAnim.xAnim.to)
+	}
+
+	// Verify switching to Day and Month updates report point counts cleanly.
+	g.selectTrafficRange(TrafficRangeDay)
+	frame(16 * time.Millisecond)
+	if got := len(g.currentTrafficReport().Points); got != 24 {
+		t.Fatalf("expected 24 hourly slots in Day mode, got %d", got)
+	}
+	g.selectTrafficRange(TrafficRangeMonth)
+	frame(16 * time.Millisecond)
+	if got := len(g.currentTrafficReport().Points); got != 30 {
+		t.Fatalf("expected 30 daily slots in Month mode, got %d", got)
+	}
+
+	// 3b. Verify auto-hiding gutter scrollbar: hidden at rest, fades in on scroll, fades out after idle.
+	mgr.traffic.Record(now, "in", 80<<20, 16<<20)
+	mgr.traffic.Record(now, "sg", 40<<20, 8<<20)
+	g.selectTrafficRange(TrafficRangeMonth)
+	frame(300 * time.Millisecond)
+	sbSt := g.scrollState(&g.trafficScroll)
+	if sbSt.fadeAnim.val != 0 {
+		t.Fatalf("expected scrollbar hidden at rest (alpha=0), got %v", sbSt.fadeAnim.val)
+	}
+	router.Queue(pointer.Event{Kind: pointer.Scroll, Source: pointer.Mouse, Position: f32.Pt(500, 400), Scroll: f32.Pt(0, 80)})
+	frame(16 * time.Millisecond)
+	frame(16 * time.Millisecond)
+	frame(140 * time.Millisecond)
+	if sbSt.fadeAnim.val < 0.9 {
+		t.Fatalf("expected scrollbar faded in while scrolling, got %v", sbSt.fadeAnim.val)
+	}
+	frame(950 * time.Millisecond)
+	frame(260 * time.Millisecond)
+	if sbSt.fadeAnim.val != 0 {
+		t.Fatalf("expected scrollbar auto-hidden after idle, got %v", sbSt.fadeAnim.val)
+	}
+
+	// 4. Click "清空" button (rightmost in header, x ~ 922, y ~ 46) -> opens confirmation modal -> confirm clears stats.
+	clickAt(922, 46)
+	frame(16 * time.Millisecond)
+	if g.modal != modalConfirmClearTraffic {
+		t.Fatalf("clicking 清空 did not open modalConfirmClearTraffic (got modal=%v)", g.modal)
+	}
+	frame(250 * time.Millisecond)
+	// Confirm "清空" button in centered 380dp modal (right-aligned bottom action).
+	clickAt(620, 382)
+	frame(16 * time.Millisecond)
+	deadline := time.Now().Add(time.Second)
+	for mgr.TrafficReport(TrafficRangeMonth).TotalBytes != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := mgr.TrafficReport(TrafficRangeMonth).TotalBytes; got != 0 {
+		t.Fatalf("expected traffic stats cleared to 0 after confirm, got %d", got)
 	}
 }

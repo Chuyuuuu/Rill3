@@ -107,6 +107,8 @@ type runningNode struct {
 	listen string
 	ln     net.Listener
 	cli    *rill.Client
+	lastRx uint64
+	lastTx uint64
 }
 
 type ratePoint struct {
@@ -149,8 +151,9 @@ type AppManager struct {
 	lastTxBytes uint64
 	lastRxBytes uint64
 	lastSample  time.Time
-	downMbps    float64
-	upMbps      float64
+	downMbps      float64
+	upMbps        float64
+	traffic       *trafficStore
 	logs          *logBuffer
 	onChange      func()
 	quitFn        func()
@@ -163,6 +166,7 @@ func newAppManager(cfgPath string, settings AppSettings, logs *logBuffer) *AppMa
 		settings:   settings,
 		runners:    make(map[string]*runningNode),
 		probes:     make(map[string]probeResult),
+		traffic:    loadTrafficStore(trafficStatsFilePath()),
 		logs:       logs,
 		bundle: rill.ClientBundle{
 			Nodes: make(map[string]rill.ClientConfig),
@@ -244,23 +248,37 @@ func (m *AppManager) sampleRates(now time.Time) bool {
 	}
 
 	var totalTx, totalRx uint64
-	for _, r := range m.runners {
+	var deltaTx, deltaRx uint64
+	for name, r := range m.runners {
 		snap := r.cli.Snapshot()
 		// Measure application-layer goodput (excluding FEC repairs, retransmits, and framing/padding overhead).
 		totalTx += snap.PayloadTxBytes
 		totalRx += snap.PayloadRxBytes
+		var nRx, nTx uint64
+		if snap.PayloadRxBytes >= r.lastRx {
+			nRx = snap.PayloadRxBytes - r.lastRx
+		}
+		if snap.PayloadTxBytes >= r.lastTx {
+			nTx = snap.PayloadTxBytes - r.lastTx
+		}
+		r.lastRx = snap.PayloadRxBytes
+		r.lastTx = snap.PayloadTxBytes
+		deltaRx += nRx
+		deltaTx += nTx
+		if m.traffic != nil && (nRx > 0 || nTx > 0) {
+			m.traffic.Record(now, name, nRx, nTx)
+		}
+	}
+	if m.traffic != nil {
+		_ = m.traffic.SaveIfDirtyPeriodic(now, 30*time.Second)
 	}
 
 	var down, up float64
 	if !m.lastSample.IsZero() && m.connected {
 		dt := now.Sub(m.lastSample).Seconds()
 		if dt > 0.1 {
-			if totalRx >= m.lastRxBytes {
-				down = float64(totalRx-m.lastRxBytes) * 8 / 1e6 / dt
-			}
-			if totalTx >= m.lastTxBytes {
-				up = float64(totalTx-m.lastTxBytes) * 8 / 1e6 / dt
-			}
+			down = float64(deltaRx) * 8 / 1e6 / dt
+			up = float64(deltaTx) * 8 / 1e6 / dt
 		}
 	}
 	m.lastTxBytes = totalTx
@@ -281,6 +299,37 @@ func (m *AppManager) sampleRates(now time.Time) bool {
 		m.history[59] = pt
 	}
 	return m.connected
+}
+
+func (m *AppManager) TrafficReport(rng TrafficRange) TrafficReport {
+	m.mu.Lock()
+	ts := m.traffic
+	m.mu.Unlock()
+	if ts == nil {
+		return TrafficReport{Range: rng}
+	}
+	return ts.Query(time.Now(), rng)
+}
+
+func (m *AppManager) ClearTrafficStats() error {
+	m.mu.Lock()
+	ts := m.traffic
+	m.mu.Unlock()
+	if ts == nil {
+		return nil
+	}
+	err := ts.Reset(time.Now())
+	m.notifyChange()
+	return err
+}
+
+func (m *AppManager) FlushTrafficStats() {
+	m.mu.Lock()
+	ts := m.traffic
+	m.mu.Unlock()
+	if ts != nil {
+		_ = ts.SaveIfDirty(time.Now())
+	}
 }
 
 func (m *AppManager) ensureConfigPathLocked() string {
@@ -543,10 +592,27 @@ func (m *AppManager) stopAllLocked(clearSysProxy bool) {
 		}
 		m.sysProxyOn = false
 	}
+	now := time.Now()
 	for name, r := range m.runners {
+		if m.traffic != nil {
+			snap := r.cli.Snapshot()
+			var nRx, nTx uint64
+			if snap.PayloadRxBytes >= r.lastRx {
+				nRx = snap.PayloadRxBytes - r.lastRx
+			}
+			if snap.PayloadTxBytes >= r.lastTx {
+				nTx = snap.PayloadTxBytes - r.lastTx
+			}
+			if nRx > 0 || nTx > 0 {
+				m.traffic.Record(now, name, nRx, nTx)
+			}
+		}
 		_ = r.ln.Close()
 		r.cli.Close()
 		log.Printf("[%s] disconnected (%s)", name, r.listen)
+	}
+	if m.traffic != nil {
+		_ = m.traffic.SaveIfDirty(now)
 	}
 	m.runners = make(map[string]*runningNode)
 	m.connected = false

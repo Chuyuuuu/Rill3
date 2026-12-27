@@ -18,7 +18,6 @@ import (
 	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
-	"gioui.org/widget/material"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
 )
@@ -26,6 +25,7 @@ import (
 func (g *guiApp) openImportModal() {
 	g.cancelImportFetch()
 	g.impMode = 0
+	g.impSegAnim.reset()
 	g.impNameEd.SetText("")
 	g.impPayloadEd.SetText("")
 	g.impSubURLEd.SetText("")
@@ -154,7 +154,7 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 			maxW := gtx.Dp(520)
-			if kind == modalConfirmDelete || kind == modalConfirmQuit {
+			if kind == modalConfirmDelete || kind == modalConfirmQuit || kind == modalConfirmClearTraffic {
 				maxW = gtx.Dp(380)
 			}
 			if gtx.Constraints.Max.X-gtx.Dp(48) < maxW {
@@ -211,6 +211,17 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 						return g.layoutConfirmModalBody(gtx, "退出 Rill", "退出应用并自动关闭系统代理？", "退出", true, func() {
 							g.modal = modalNone
 							go g.shutdown()
+						})
+					case modalConfirmClearTraffic:
+						return g.layoutConfirmModalBody(gtx, "清空流量统计", "确定清空全部历史流量记录？", "清空", true, func() {
+							g.modal = modalNone
+							go func() {
+								if err := g.mgr.ClearTrafficStats(); err != nil {
+									g.showSnack(err.Error())
+								} else {
+									g.showSnack("已清空流量统计")
+								}
+							}()
 						})
 					case modalPickPath:
 						return g.layoutPickPathModalBody(gtx)
@@ -336,25 +347,12 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 					return labelSingleLine(gtx, g.th, "导入节点", unit.Sp(20), g.pal.OnSurface, fontMedium)
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return roundedCard(gtx, unit.Dp(20), g.pal.DrawerBg, func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(3), Right: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							rawBg, rawFg := g.pal.DrawerBg, g.pal.OnSurfaceVariant
-							subBg, subFg := g.pal.DrawerBg, g.pal.OnSurfaceVariant
-							if g.impMode == 0 {
-								rawBg, rawFg = g.pal.PrimaryContainer, g.pal.OnPrimaryContainer
-							} else {
-								subBg, subFg = g.pal.PrimaryContainer, g.pal.OnPrimaryContainer
-							}
-							return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return pillButton(gtx, g.th, g.pal, &g.impModeRawBtn, "链接 / JSON", rawBg, rawFg, unit.Dp(12), unit.Dp(30))
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return pillButton(gtx, g.th, g.pal, &g.impModeSubBtn, "订阅链接", subBg, subFg, unit.Dp(12), unit.Dp(30))
-								}),
-							)
-						})
-					})
+					return md3SegmentedControl(
+						gtx, g.th, g.pal, &g.impSegAnim, int(g.impMode),
+						unit.Dp(12), unit.Dp(30),
+						segmentedOption{btn: &g.impModeRawBtn, label: "链接 / JSON"},
+						segmentedOption{btn: &g.impModeSubBtn, label: "订阅链接"},
+					)
 				}),
 			)
 		}),
@@ -541,7 +539,7 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 			})
 		}),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			return material.List(g.th, &g.modalScroll).Layout(gtx, len(items), func(gtx layout.Context, i int) layout.Dimensions {
+			return md3List(gtx, g.th, g.pal, &g.modalScroll, g.scrollState(&g.modalScroll), len(items), func(gtx layout.Context, i int) layout.Dimensions {
 				return items[i](gtx)
 			})
 		}),
@@ -592,7 +590,7 @@ func (g *guiApp) layoutExportModalBody(gtx layout.Context) layout.Dimensions {
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			return roundedCard(gtx, unit.Dp(14), g.pal.DrawerBg, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return material.List(g.th, &g.modalScroll).Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+					return md3List(gtx, g.th, g.pal, &g.modalScroll, g.scrollState(&g.modalScroll), 1, func(gtx layout.Context, _ int) layout.Dimensions {
 						return labelText(gtx, g.th, g.exportJSON, unit.Sp(12), g.pal.OnSurface, fontMono)
 					})
 				})
