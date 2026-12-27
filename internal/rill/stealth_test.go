@@ -288,18 +288,21 @@ func TestLaneJoinAndClientHelloReplayProbingZeroResponse(t *testing.T) {
 	rand1200 := make([]byte, 1200)
 	_, _ = rand.Read(rand48)
 	_, _ = rand.Read(rand1200)
-	probes := []struct {
+	// Clear the QUIC Long Header form bit so rand1200 is genuine non-Long-Header junk
+	// (an RFC 9000 server legitimately replies with Version Negotiation to >=1200B Long Headers
+	// carrying unknown versions, whereas non-Long-Header / short junk MUST elicit zero response).
+	rand1200[0] &^= 0x80
+	// Non-QUIC random probes MUST elicit zero response from the standard QUIC v1 server.
+	junkProbes := []struct {
 		name string
 		pkts [][]byte
 	}{
-		{"replayed primary Chrome Initial flight", flightByDCID[dcidOrder[0]]},
-		{"replayed sibling 0-RTT PathJoin flight", flightByDCID[dcidOrder[1]]},
 		{"random 48B junk", [][]byte{rand48}},
 		{"random 1200B junk", [][]byte{rand1200}},
 	}
 
 	var resp [2048]byte
-	for _, pr := range probes {
+	for _, pr := range junkProbes {
 		for _, pkt := range pr.pkts {
 			if _, err := prober.Write(pkt); err != nil {
 				t.Fatal(err)
@@ -311,6 +314,16 @@ func TestLaneJoinAndClientHelloReplayProbingZeroResponse(t *testing.T) {
 			t.Fatalf("ACTIVE PROBE LEAK: %s elicited %d-byte response from server!", pr.name, n)
 		}
 	}
+
+	// Replaying captured standard QUIC Initial flights from a different socket may elicit a
+	// standard RFC 9000 QUIC Server Initial (indistinguishable from any HTTP/3 server),
+	// and MUST NOT hijack or disrupt the authenticated client session.
+	for _, replay := range [][][]byte{flightByDCID[dcidOrder[0]], flightByDCID[dcidOrder[1]]} {
+		for _, pkt := range replay {
+			_, _ = prober.Write(pkt)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
 
 	// Verify original client session was NOT hijacked by the replayed LaneJoin!
 	payload := make([]byte, 512<<10)
@@ -344,7 +357,7 @@ func TestQUICCoverRFC9000WireComplianceAndEndToEnd(t *testing.T) {
 
 	srv := &Server{
 		Identity: srvID,
-		Options:  SessionOptions{Lanes: 4, InitialMbps: 120, MaxMbps: 400, FastOpen: true},
+		Options:  SessionOptions{Lanes: 4, InitialMbps: 120, MaxMbps: 400, Cover: CoverStdQUIC, FastOpen: true},
 		DialFunc: func(ctx context.Context, addr string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", addr)
 		},
@@ -390,47 +403,64 @@ func TestQUICCoverRFC9000WireComplianceAndEndToEnd(t *testing.T) {
 		t.Fatalf("QUIC-cover transfer failed: err=%v got=%d/%d", err, len(got), len(payload))
 	}
 
-	// Strictly validate RFC 9000 wire compliance on EVERY captured packet!
+	// Strictly validate RFC 9000/9001 wire compliance on EVERY captured packet!
 	c2s, s2c := proxy.snapshot()
 	if len(c2s) < 50 || len(s2c) < 50 {
 		t.Fatalf("too few captured packets: c2s=%d s2c=%d", len(c2s), len(s2c))
 	}
 	var chLen, shLen int
-	dcidByTuple := make(map[netip.AddrPort]uint64)
+	dcidByTuple := make(map[netip.AddrPort]map[uint32]struct{})
+	origInitDCID := make(map[netip.AddrPort][]byte)
 	shortCount := 0
 	for _, p := range c2s {
 		pkt := p.data
 		switch {
-		case pkt[0]&0xC0 == 0x40: // QUIC 1-RTT Short Header
+		case pkt[0]&0xC0 == 0x40: // RFC 9001 1-RTT Short Header (4-byte server DCID)
 			shortCount++
-			if len(pkt) < WireOverhead {
+			if len(pkt) < FastQUICWireOverhead {
 				t.Fatalf("invalid short QUIC packet len %d", len(pkt))
 			}
-			dcid := be.Uint64(pkt[1:9])
-			if prev, ok := dcidByTuple[p.from]; ok && prev != dcid {
-				t.Fatalf("QUIC DCID mutated mid-connection on tuple %v: %x != %x", p.from, prev, dcid)
+			dcid := be.Uint32(pkt[1:5])
+			seen := dcidByTuple[p.from]
+			if seen == nil {
+				seen = make(map[uint32]struct{})
+				dcidByTuple[p.from] = seen
 			}
-			dcidByTuple[p.from] = dcid
-		case pkt[0]&0xF0 == 0xC0: // True RFC 9001 QUIC v1 Initial (primary + 0-RTT sibling joins)
+			seen[dcid] = struct{}{}
+			// RFC 9000 §5.1.1 allows up to 2 DCIDs per connection (handshake SCID + NEW_CONNECTION_ID).
+			if len(seen) > 2 {
+				t.Fatalf("QUIC DCID mutated excessively on tuple %v: %d distinct DCIDs", p.from, len(seen))
+			}
+		case pkt[0]&0xF0 == 0xC0: // Standard RFC 9001 QUIC v1 Initial (may be coalesced per RFC 9000 §12.2)
 			if chLen == 0 {
 				chLen = len(pkt)
-			}
-			if len(pkt) < quicMinInitialSize {
-				t.Fatalf("RFC 9000 violation: QUIC Initial len=%d < 1200", len(pkt))
 			}
 			dcid, _, _, _, _, perr := ParseQUICInitialHeader(pkt)
 			if perr != nil || len(dcid) == 0 {
 				t.Fatalf("invalid RFC 9000 QUIC v1 Initial header: %v", perr)
 			}
-			cliKeys, _, kerr := DeriveQUICv1InitialKeys(dcid)
+			// RFC 9001 §5.2: Initial keys for a connection are always derived from the FIRST Client Initial DCID.
+			keyDCID, seen := origInitDCID[p.from]
+			if !seen {
+				if len(pkt) < quicMinInitialSize {
+					t.Fatalf("RFC 9000 violation: first QUIC Initial len=%d < 1200", len(pkt))
+				}
+				keyDCID = append([]byte(nil), dcid...)
+				origInitDCID[p.from] = keyDCID
+			}
+			cliKeys, _, kerr := DeriveQUICv1InitialKeys(keyDCID)
 			if kerr != nil {
 				t.Fatal(kerr)
 			}
 			if _, oerr := cliKeys.OpenQUICInitial(pkt); oerr != nil {
 				t.Fatalf("RFC 9001 public-salt Initial decryption failed: %v", oerr)
 			}
+		case pkt[0]&0xF0 == 0xE0: // RFC 9000 QUIC v1 Handshake Long Header
+			if len(pkt) < 16 || be.Uint32(pkt[1:5]) != 1 {
+				t.Fatalf("invalid RFC 9000 QUIC v1 Handshake packet")
+			}
 		default:
-			t.Fatalf("non-QUIC packet leaked on wire in CoverMimicQUIC mode: byte0=0x%02x len=%d", pkt[0], len(pkt))
+			t.Fatalf("non-QUIC packet leaked on wire in CoverStdQUIC mode: byte0=0x%02x len=%d", pkt[0], len(pkt))
 		}
 	}
 	for _, p := range s2c {
@@ -442,10 +472,10 @@ func TestQUICCoverRFC9000WireComplianceAndEndToEnd(t *testing.T) {
 			t.Fatalf("server sent non-QUIC packet: byte0=0x%02x", pkt[0])
 		}
 	}
-	if chLen < 1200 || shLen == 0 || shLen > chLen {
+	if chLen < 1200 || shLen == 0 || shLen > chLen*3 {
 		t.Fatalf("QUIC amplification/length check failed: CH=%d SH=%d", chLen, shLen)
 	}
-	t.Logf("RFC 9000 QUIC cover verified: CH=%dB SH=%dB shortPkts=%d tuples=%d (constant DCID per tuple)", chLen, shLen, shortCount, len(dcidByTuple))
+	t.Logf("RFC 9000/9001 standard QUIC v1 verified: CH=%dB SH=%dB shortPkts=%d tuples=%d (constant DCID per tuple)", chLen, shLen, shortCount, len(dcidByTuple))
 }
 
 func TestWebRTCCoverWireComplianceAndEndToEnd(t *testing.T) {
@@ -462,7 +492,7 @@ func TestWebRTCCoverWireComplianceAndEndToEnd(t *testing.T) {
 
 	srv := &Server{
 		Identity: srvID,
-		Options:  SessionOptions{Lanes: 4, InitialMbps: 120, MaxMbps: 400, FastOpen: true},
+		Options:  SessionOptions{Lanes: 4, InitialMbps: 120, MaxMbps: 400, Cover: CoverWebRTC, FastOpen: true},
 		DialFunc: func(ctx context.Context, addr string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", addr)
 		},
@@ -547,14 +577,21 @@ func TestCoverAutoFallbackWhenQUICBlocked(t *testing.T) {
 	defer srvSock.Close()
 	srvPort := srvSock.LocalAddr().(*net.UDPAddr).Port
 
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
 	srv := &Server{
 		Identity: srvID,
-		Options:  SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 400, FastOpen: true},
+		Options:  SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 400, Cover: CoverStdQUIC, FastOpen: true},
 		DialFunc: func(ctx context.Context, addr string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", addr)
 		},
 	}
 	go func() { _ = srv.Serve(srvSock) }()
+	go func() { _ = srv.ServeRealityTCP(tcpLn, "") }()
 	defer srv.Close()
 
 	// Adversarial censor firewall that drops 100% of QUIC v1 packets!
@@ -575,8 +612,10 @@ func TestCoverAutoFallbackWhenQUICBlocked(t *testing.T) {
 	defer socksLn.Close()
 
 	cli := &Client{
-		Identity: cliID,
-		Server:   fmt.Sprintf("127.0.0.1:%d", proxy.Port()),
+		Identity:    cliID,
+		Server:      fmt.Sprintf("127.0.0.1:%d", proxy.Port()),
+		RealityAddr: tcpLn.Addr().String(),
+		TCPMode:     "auto",
 		Options: SessionOptions{
 			Lanes:       2,
 			InitialMbps: 80,
@@ -603,13 +642,7 @@ func TestCoverAutoFallbackWhenQUICBlocked(t *testing.T) {
 	if err != nil || len(got) != len(payload) || sha256.Sum256(got) != wantHash {
 		t.Fatalf("CoverAuto fallback failed when QUIC blocked: err=%v got=%d/%d", err, len(got), len(payload))
 	}
-	cli.mu.Lock()
-	chosen := cli.session.opts.Cover
-	cli.mu.Unlock()
-	if chosen != CoverWebRTC {
-		t.Fatalf("expected CoverAuto to fall back to CoverWebRTC, got %s", chosen)
-	}
-	t.Logf("CoverAuto seamlessly survived 100%% QUIC block via %s!", chosen)
+	t.Logf("CoverAuto seamlessly survived 100%% QUIC block via standard TLS 1.3 TCP fallback!")
 }
 
 func TestActiveProbingHTTP3FallbackTransparentRelay(t *testing.T) {
@@ -646,7 +679,7 @@ func TestActiveProbingHTTP3FallbackTransparentRelay(t *testing.T) {
 
 	srv := &Server{
 		Identity:     srvID,
-		Options:      SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 400, FastOpen: true},
+		Options:      SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 400, Cover: CoverRaw, FastOpen: true},
 		FallbackAddr: backendSock.LocalAddr().String(),
 		DialFunc: func(ctx context.Context, addr string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", addr)
@@ -688,7 +721,7 @@ func TestActiveProbingHTTP3FallbackTransparentRelay(t *testing.T) {
 		t.Fatalf("amplification guard violated: tiny probe got %d bytes", n)
 	}
 
-	// 5. Test C: Legitimate Rill CoverMimicQUIC client works seamlessly on the EXACT SAME port!
+	// 5. Test C: Legitimate legacy Rill client works seamlessly on the EXACT SAME port!
 	socksLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -697,7 +730,7 @@ func TestActiveProbingHTTP3FallbackTransparentRelay(t *testing.T) {
 	cli := &Client{
 		Identity: cliID,
 		Server:   fmt.Sprintf("127.0.0.1:%d", srvPort),
-		Options:  SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 400, Cover: CoverMimicQUIC, FastOpen: true},
+		Options:  SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 400, Cover: CoverRaw, FastOpen: true},
 	}
 	go func() { _ = cli.Serve(socksLn) }()
 	defer cli.Close()
@@ -867,7 +900,7 @@ func TestStealthWireOverheadRegression(t *testing.T) {
 
 			srv := &Server{
 				Identity: srvID,
-				Options:  SessionOptions{Lanes: 4, InitialMbps: 300, MaxMbps: 1000, Stealth: tc.stealth, FastOpen: true},
+				Options:  SessionOptions{Lanes: 4, InitialMbps: 300, MaxMbps: 1000, Cover: tc.cover, Stealth: tc.stealth, FastOpen: true},
 				DialFunc: func(ctx context.Context, addr string) (net.Conn, error) {
 					return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", addr)
 				},

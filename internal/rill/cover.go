@@ -14,40 +14,48 @@ import (
 type CoverMode uint8
 
 const (
-	CoverRaw       CoverMode = iota // Full-packet masked uniform-random wire format (diagnostics/internal)
-	CoverMimicQUIC                  // True RFC 9001 Chrome QUIC v1 Initial (TLS 1.3 + ML-KEM-768 + ECH) + Short Header
-	CoverWebRTC                     // RFC 6347 DTLS 1.2 Handshake + RFC 3550/3711 RTP/SRTP Data (QUIC-block fallback)
-	CoverAuto                       // Client tries MimicQUIC -> WebRTC -> Raw -> REALITY TCP automatically
+	CoverStdQUIC   CoverMode = iota // Standard RFC 9000/9001/9221 quic-go + Go crypto/tls TLS 1.3 (X25519MLKEM768)
+	CoverRaw                        // Legacy masked raw wire format (internal/unit diagnostics)
+	CoverMimicQUIC                  // Alias mapped to standard QUIC on this branch
+	CoverWebRTC                     // RFC 6347 DTLS 1.2 + RTP/SRTP (legacy diagnostics)
+	CoverAuto                       // Standard QUIC with automatic standard TLS 1.3 TCP fallback
 )
 
 func (m CoverMode) String() string {
 	switch m {
+	case CoverStdQUIC:
+		return "quic"
 	case CoverRaw:
 		return "raw"
 	case CoverMimicQUIC:
-		return "mimic"
+		return "quic"
 	case CoverWebRTC:
 		return "webrtc"
 	case CoverAuto:
 		return "auto"
 	default:
-		return "raw"
+		return "quic"
 	}
 }
 
 func ParseCoverMode(s string) (CoverMode, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "mimic", "quic", "h3", "http3", "quic-mimic", "chrome":
-		return CoverMimicQUIC, nil
+	case "", "quic", "std", "stdquic", "standard", "mimic", "h3", "http3", "quic-mimic", "chrome":
+		return CoverStdQUIC, nil
+	case "auto":
+		return CoverAuto, nil
 	case "webrtc", "dtls", "srtp":
 		return CoverWebRTC, nil
 	case "raw":
 		return CoverRaw, nil
-	case "auto":
-		return CoverAuto, nil
 	default:
-		return CoverMimicQUIC, fmt.Errorf("unknown cover mode %q (use mimic, webrtc, raw, or auto)", s)
+		return CoverStdQUIC, fmt.Errorf("unknown cover mode %q (use quic, auto, webrtc, or raw)", s)
 	}
+}
+
+// IsStandardQUIC reports whether this cover mode uses the standard quic-go + crypto/tls stack.
+func (m CoverMode) IsStandardQUIC() bool {
+	return m == CoverStdQUIC || m == CoverMimicQUIC || m == CoverAuto
 }
 
 // StealthLevel controls traffic-shaping aggressiveness (padding, jitter, stream-open padding).
@@ -73,19 +81,25 @@ func ParseStealthLevel(s string) (StealthLevel, error) {
 }
 
 const (
-	MaxWireOverhead    = 32 // CoverWebRTC: 16B RTP/CSRC header + 16B AEAD tag
-	quicHsHdrLen       = 25 // RFC 9000 QUIC v1 Handshake Long Header (used by MimicQUIC server reply)
-	dtlsCoverHdrLen    = 21 // 13B DTLS 1.2 record header + 8B cover auth tag
-	webrtcDataHdrLen   = 16 // 12B RTP v2 + 4B CSRC[0] (carries full 64-bit laneToken)
-	quicMinInitialSize = 1200
+	MaxWireOverhead     = 32 // CoverWebRTC: 16B RTP/CSRC header + 16B AEAD tag
+	StdQUICWireOverhead = 44 // Standard quic-go RFC 9001/9221: 1B flags + 18B CID + 2B PN + 3B DATAGRAM hdr + 16B AEAD + 4B Rill pktNum
+	StdPlainHdrLen      = 4  // 4-byte pktNum prefix inside RFC 9221 DATAGRAM / TLS 1.3 record
+	quicHsHdrLen        = 25 // RFC 9000 QUIC v1 Handshake Long Header
+	dtlsCoverHdrLen     = 21 // 13B DTLS 1.2 record header + 8B cover auth tag
+	webrtcDataHdrLen    = 16 // 12B RTP v2 + 4B CSRC[0] (carries full 64-bit laneToken)
+	quicMinInitialSize  = 1200
 )
 
-// CoverDataOverhead returns the wire overhead (header + 16B AEAD tag) for data packets.
+// CoverDataOverhead returns the wire overhead subtracted from lane.mtu to size Rill plaintext frames.
 func CoverDataOverhead(mode CoverMode) int {
-	if mode == CoverWebRTC {
+	switch mode {
+	case CoverStdQUIC, CoverMimicQUIC, CoverAuto:
+		return StdQUICWireOverhead
+	case CoverWebRTC:
 		return webrtcDataHdrLen + WireTagLen
+	default:
+		return WireHeaderLen + WireTagLen
 	}
-	return WireHeaderLen + WireTagLen
 }
 
 // --- Cover Control / Handshake Envelope (DTLS 1.2 Record for WebRTC fallback) ---

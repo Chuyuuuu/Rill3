@@ -74,9 +74,10 @@ func main() {
 	noFec := fs.Bool("no-fec", false, "disable sliding-window RLNC FEC")
 	noRacing := fs.Bool("no-racing", false, "disable 0-RTT dual-lane speculative first-flight packet racing")
 	cipherName := fs.String("cipher", "auto", "cipher: auto, aes, or chacha")
-	coverName := fs.String("cover", "mimic", "outer protocol cover: mimic (RFC 9001 Chrome QUIC + ML-KEM-768), webrtc, raw, or auto")
+	coverName := fs.String("cover", "quic", "outer protocol stack: quic (standard RFC 9000/9001/9221 quic-go + TLS 1.3 ML-KEM-768), auto, webrtc, or raw")
+	quicCC := fs.String("quic-cc", "rill", "standard quic-go congestion control: rill (Rill adaptive CC + RLNC) or cubic (quic-go default Cubic)")
 	stealthName := fs.String("stealth", "standard", "traffic shaping level: off, standard, or high")
-	sni := fs.String("sni", "www.apple.com", "mimic QUIC / REALITY TLS 1.3 SNI server name")
+	sni := fs.String("sni", "www.apple.com", "standard QUIC / REALITY TLS 1.3 SNI server name")
 	rotateInterval := fs.Duration("rotate", 0, "optional proactive staggered lane rotation interval (e.g. 24s)")
 	psk := fs.String("psk", "", "optional extra pre-shared obfuscation key")
 	stats := fs.Bool("stats", false, "print periodic transport stats")
@@ -134,6 +135,7 @@ func main() {
 		FastOpen:        fastOpen && !strictOpen,
 		RotateInterval:  *rotateInterval,
 		MimicServerName: *sni,
+		QuicCC:          strings.ToLower(strings.TrimSpace(*quicCC)),
 		Stats:           *stats,
 		Interface:       iface,
 		ServerPorts:     parsedPorts,
@@ -163,7 +165,9 @@ func main() {
 			FallbackAddr: fallbackAddr,
 			SiteProfile:  siteProf,
 		}
-		if fallbackAddr != "" {
+		if coverMode.IsStandardQUIC() {
+			log.Printf("Rill standard QUIC v1 (quic-go RFC 9000/9001/9221 + Go crypto/tls TLS 1.3 X25519MLKEM768, quic-cc=%s)", opts.QuicCC)
+		} else if fallbackAddr != "" {
 			log.Printf("Rill stealth fallback relay enabled -> %s (RFC 9000 3x anti-amp; accepting mimic/webrtc/raw)", fallbackAddr)
 		}
 		if realityListen != "" {

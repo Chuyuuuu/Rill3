@@ -71,6 +71,7 @@ func ReadUDPLoop(u *net.UDPConn, server bool, caps SocketCaps, handle PacketHand
 	if readPlatformLoop(u, server, caps, handle) {
 		return
 	}
+	useAddr := server || u.RemoteAddr() == nil
 	var buf [MaxWireDatagram + 1]byte
 	for {
 		var (
@@ -78,7 +79,7 @@ func ReadUDPLoop(u *net.UDPConn, server bool, caps SocketCaps, handle PacketHand
 			addr netip.AddrPort
 			err  error
 		)
-		if server {
+		if useAddr {
 			n, addr, err = u.ReadFromUDPAddrPort(buf[:])
 		} else {
 			n, err = u.Read(buf[:])
@@ -89,7 +90,7 @@ func ReadUDPLoop(u *net.UDPConn, server bool, caps SocketCaps, handle PacketHand
 			}
 			continue
 		}
-		if n >= WireOverhead && n <= MaxWireDatagram {
+		if n >= FastQUICWireOverhead && n <= MaxWireDatagram {
 			handle(buf[:n], addr)
 		}
 	}
@@ -101,15 +102,16 @@ func WriteUDPBatch(u *net.UDPConn, server bool, caps SocketCaps, pkts []TxPacket
 	if len(pkts) == 0 {
 		return 0, nil
 	}
+	useAddr := server || u.RemoteAddr() == nil
 	if len(pkts) > 1 || (caps.HasTxTime && !pkts[0].TxTime.IsZero()) {
-		if n, ok, err := writePlatformBatch(u, server, caps, pkts); ok {
+		if n, ok, err := writePlatformBatch(u, useAddr, caps, pkts); ok {
 			return n, err
 		}
 	}
 	sent := 0
 	for i := range pkts {
 		var err error
-		if server {
+		if useAddr {
 			_, err = u.WriteToUDPAddrPort(pkts[i].Data, pkts[i].To)
 		} else {
 			_, err = u.Write(pkts[i].Data)

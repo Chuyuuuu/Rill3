@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/quic-go"
 )
 
 var randReader = rand.Reader
@@ -55,12 +57,14 @@ type Server struct {
 	hybridEphMu   sync.Mutex
 	seenHybridEph map[[32]byte]time.Time
 
-	lifeMu        sync.Mutex
-	ctx           context.Context
-	cancel        context.CancelFunc
-	closed        bool
-	fallback      atomic.Pointer[FallbackRelay]
-	mimicAcceptor atomic.Pointer[MimicQUICAcceptor]
+	lifeMu         sync.Mutex
+	ctx            context.Context
+	cancel         context.CancelFunc
+	closed         bool
+	fallback       atomic.Pointer[FallbackRelay]
+	mimicAcceptor  atomic.Pointer[MimicQUICAcceptor]
+	quicListeners  []*quic.Listener
+	quicTransports []*quic.Transport
 }
 
 func (s *Server) peerRegistry() *MultiIdentity {
@@ -68,6 +72,18 @@ func (s *Server) peerRegistry() *MultiIdentity {
 		return s.Peers
 	}
 	return NewMultiIdentity(s.Identity)
+}
+
+func (s *Server) primaryIdentity() *Identity {
+	if s.Identity != nil {
+		return s.Identity
+	}
+	if s.Peers != nil {
+		if ps := s.Peers.Peers(); len(ps) > 0 {
+			return ps[0].ID
+		}
+	}
+	return nil
 }
 
 func (s *Server) acceptHybridEph(eph [32]byte) bool {
@@ -101,6 +117,39 @@ func (s *Server) ensureRuntimeInit() {
 		s.mimicAcceptor.Store(NewMimicQUICAcceptor(s.peerRegistry()))
 	}
 	s.lifeMu.Unlock()
+}
+
+func (s *Server) spawnPlainSession(sessionID uint64, coverMode CoverMode, reqLanes int) *Session {
+	s.ensureRuntimeInit()
+	opts := s.Options
+	opts.Cover = coverMode
+	if reqLanes >= 1 && reqLanes <= maxActiveLanes {
+		opts.Lanes = reqLanes
+	}
+	sess := NewPlainSession(s.ctx, true, sessionID, opts)
+	udpFlows := &serverUDPTable{
+		server: s,
+		sess:   sess,
+		flows:  make(map[uint32]*serverUDPFlow),
+	}
+	sess.onRegister = func(tok uint64, se *Session, l *laneState) {
+		s.laneTokens.Store(tok, laneBinding{session: se, lane: l})
+	}
+	sess.onUnregister = func(tok uint64) {
+		s.laneTokens.Delete(tok)
+	}
+	sess.onStreamOpen = func(st *Stream, addr string) {
+		s.serveStream(sess, st, addr)
+	}
+	sess.onDatagram = udpFlows.handleDatagram
+
+	s.sessions.Store(sessionID, sess)
+	go func() {
+		<-sess.Context().Done()
+		s.sessions.Delete(sessionID)
+		udpFlows.closeAll()
+	}()
+	return sess
 }
 
 func (s *Server) spawnSession(sc *SessionCrypto, coverMode CoverMode, reqLanes int) *Session {
@@ -141,6 +190,9 @@ func (s *Server) Serve(sockets ...*net.UDPConn) error {
 		return errors.New("rillv2 server requires at least one UDP socket")
 	}
 	s.Options.normalize()
+	if s.Options.Cover.IsStandardQUIC() {
+		return s.serveStdQUIC(sockets...)
+	}
 	var fb *FallbackRelay
 	if s.FallbackAddr != "" {
 		var err error
@@ -194,17 +246,29 @@ func (s *Server) Close() {
 	s.closed = true
 	cancel := s.cancel
 	fb := s.fallback.Swap(nil)
+	qlns := s.quicListeners
+	qtrs := s.quicTransports
+	s.quicListeners = nil
+	s.quicTransports = nil
 	s.lifeMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if fb != nil {
-		fb.Close()
-	}
+	// Close active sessions BEFORE tearing down listeners/UDP sockets so fast1RTT
+	// lanes can emit RFC 9000 CONNECTION_CLOSE packets cleanly onto the live socket.
 	s.sessions.Range(func(_, v any) bool {
 		v.(*Session).Close()
 		return true
 	})
+	if cancel != nil {
+		cancel()
+	}
+	for _, ln := range qlns {
+		_ = ln.Close()
+	}
+	for _, tr := range qtrs {
+		_ = tr.Close()
+	}
+	if fb != nil {
+		fb.Close()
+	}
 }
 
 func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from netip.AddrPort) {

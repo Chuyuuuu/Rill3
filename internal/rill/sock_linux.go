@@ -139,7 +139,7 @@ func readPlatformLoop(u *net.UDPConn, server bool, caps SocketCaps, handle Packe
 
 func readGROLoop(u *net.UDPConn, server bool, handle PacketHandler) bool {
 	buf := make([]byte, 64*1024)
-	oob := make([]byte, 128)
+	oob := make([]byte, 256)
 	for {
 		n, oobn, _, addr, err := u.ReadMsgUDPAddrPort(buf, oob)
 		if err != nil {
@@ -150,14 +150,14 @@ func readGROLoop(u *net.UDPConn, server bool, handle PacketHandler) bool {
 		}
 		segSize := parseGROSegmentSize(oob[:oobn])
 		if segSize <= 0 || segSize >= n {
-			if n >= WireOverhead && n <= MaxWireDatagram {
+			if n >= FastQUICWireOverhead && n <= MaxWireDatagram {
 				handle(buf[:n], addr)
 			}
 			continue
 		}
 		for off := 0; off < n; off += segSize {
 			end := min(off+segSize, n)
-			if end-off >= WireOverhead && end-off <= MaxWireDatagram {
+			if end-off >= FastQUICWireOverhead && end-off <= MaxWireDatagram {
 				handle(buf[off:end], addr)
 			}
 		}
@@ -229,7 +229,7 @@ func readMmsgLoop(u *net.UDPConn, server bool, handle PacketHandler) bool {
 		}
 		for i := range n {
 			m := &msgs[i]
-			if m.Hdr.Flags&unix.MSG_TRUNC != 0 || m.Len < WireOverhead || m.Len > MaxWireDatagram {
+			if m.Hdr.Flags&unix.MSG_TRUNC != 0 || m.Len < FastQUICWireOverhead || m.Len > MaxWireDatagram {
 				continue
 			}
 			var ap netip.AddrPort

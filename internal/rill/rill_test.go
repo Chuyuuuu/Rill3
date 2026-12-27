@@ -446,25 +446,33 @@ func TestEndToEndMultiLaneMuxAndUDPAssociate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify DPLPMTUD latched up to 1440B and all 4 lanes activated!
+	// Verify DPLPMTUD latched up to 1440B and multi-lane QUIC connections activated!
 	cli.mu.Lock()
 	sess := cli.session
 	cli.mu.Unlock()
 	if sess == nil {
 		t.Fatal("client session nil")
 	}
-	sess.stateMu.Lock()
 	activeCount := 0
 	maxMTU := 0
-	for _, l := range sess.lanes {
-		if l.phase == laneActive {
-			activeCount++
-			if m := int(l.mtu.Load()); m > maxMTU {
-				maxMTU = m
+	for deadline := time.Now().Add(1500 * time.Millisecond); time.Now().Before(deadline); {
+		sess.stateMu.Lock()
+		activeCount = 0
+		maxMTU = 0
+		for _, l := range sess.lanes {
+			if l.phase == laneActive {
+				activeCount++
+				if m := int(l.mtu.Load()); m > maxMTU {
+					maxMTU = m
+				}
 			}
 		}
+		sess.stateMu.Unlock()
+		if activeCount >= 2 && maxMTU >= MidProbeDatagram {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	sess.stateMu.Unlock()
 	if activeCount < 2 {
 		t.Fatalf("expected multi-lane active >= 2, got %d", activeCount)
 	}

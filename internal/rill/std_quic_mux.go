@@ -1,0 +1,250 @@
+package rill
+
+import (
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+)
+
+type fastQUICHandler func(rillPktNum uint64, rillPlain []byte, isClose bool, from netip.AddrPort)
+
+type fastQUICEntry struct {
+	crypto  *fastQUICCrypto
+	handler fastQUICHandler
+}
+
+// stdQUICMuxConn wraps *net.UDPConn for quic-go's OOBCapablePacketConn (and batchConn on
+// Unix/Linux). It passes all Initial, Handshake, TLS 1.3, Stream 0 auth, probe, and
+// -quic-cc cubic packets straight to quic-go, while intercepting authenticated 1-RTT
+// fast-path packets (pn >= stdFast1RTTStartPN) right at the socket layer with zero copy
+// and zero per-packet heap allocations.
+type stdQUICMuxConn struct {
+	*net.UDPConn
+
+	isServer bool
+	hasGRO   bool
+	caps     SocketCaps
+
+	// Lock-free copy-on-write lookup tables (mutated only on lane join/close).
+	tableMu     sync.Mutex
+	fastByDCID  atomic.Pointer[map[[stdFast1RTTCIDLen]byte]*fastQUICEntry]
+	suppressMap atomic.Pointer[map[[stdFast1RTTCIDLen]byte]struct{}]
+	suppressAll atomic.Bool
+
+	// Client-side handshake CID observation (set during quic-go handshake before auth stream).
+	cidMu          sync.Mutex
+	obsClientDCID  [stdFast1RTTCIDLen]byte
+	obsServerDCID  [stdFast1RTTCIDLen]byte
+	hasObsCIDs     bool
+
+	// Platform-specific RX state (e.g., Linux UDP_GRO 64 KiB buffer).
+	rxState muxConnRXState
+}
+
+func newStdQUICMuxConn(u *net.UDPConn, isServer, isV6 bool) *stdQUICMuxConn {
+	m := &stdQUICMuxConn{
+		UDPConn:  u,
+		isServer: isServer,
+	}
+	emptyFast := make(map[[stdFast1RTTCIDLen]byte]*fastQUICEntry)
+	m.fastByDCID.Store(&emptyFast)
+	emptySup := make(map[[stdFast1RTTCIDLen]byte]struct{})
+	m.suppressMap.Store(&emptySup)
+	m.initPlatformRX(isV6)
+	return m
+}
+
+func (m *stdQUICMuxConn) RegisterFast(dcid [stdFast1RTTCIDLen]byte, fc *fastQUICCrypto, h fastQUICHandler) {
+	m.tableMu.Lock()
+	defer m.tableMu.Unlock()
+	old := *m.fastByDCID.Load()
+	next := make(map[[stdFast1RTTCIDLen]byte]*fastQUICEntry, len(old)+1)
+	for k, v := range old {
+		next[k] = v
+	}
+	next[dcid] = &fastQUICEntry{crypto: fc, handler: h}
+	m.fastByDCID.Store(&next)
+}
+
+func (m *stdQUICMuxConn) UnregisterFast(dcid [stdFast1RTTCIDLen]byte) {
+	m.tableMu.Lock()
+	defer m.tableMu.Unlock()
+	old := *m.fastByDCID.Load()
+	if _, ok := old[dcid]; !ok {
+		return
+	}
+	next := make(map[[stdFast1RTTCIDLen]byte]*fastQUICEntry, len(old))
+	for k, v := range old {
+		if k != dcid {
+			next[k] = v
+		}
+	}
+	m.fastByDCID.Store(&next)
+}
+
+func (m *stdQUICMuxConn) SuppressOutgoingDCID(dcid [stdFast1RTTCIDLen]byte) {
+	m.tableMu.Lock()
+	defer m.tableMu.Unlock()
+	old := *m.suppressMap.Load()
+	next := make(map[[stdFast1RTTCIDLen]byte]struct{}, len(old)+1)
+	for k, v := range old {
+		next[k] = v
+	}
+	next[dcid] = struct{}{}
+	m.suppressMap.Store(&next)
+}
+
+func (m *stdQUICMuxConn) UnsuppressOutgoingDCID(dcid [stdFast1RTTCIDLen]byte) {
+	m.tableMu.Lock()
+	defer m.tableMu.Unlock()
+	old := *m.suppressMap.Load()
+	if _, ok := old[dcid]; !ok {
+		return
+	}
+	next := make(map[[stdFast1RTTCIDLen]byte]struct{}, len(old))
+	for k, v := range old {
+		if k != dcid {
+			next[k] = v
+		}
+	}
+	m.suppressMap.Store(&next)
+}
+
+func (m *stdQUICMuxConn) SuppressAllWrites() {
+	m.suppressAll.Store(true)
+}
+
+func (m *stdQUICMuxConn) ObservedClientHandshakeCIDs() (clientDCID, serverDCID [stdFast1RTTCIDLen]byte, ok bool) {
+	m.cidMu.Lock()
+	defer m.cidMu.Unlock()
+	return m.obsClientDCID, m.obsServerDCID, m.hasObsCIDs
+}
+
+// observeInboundCIDs inspects Server->Client QUIC v1 Long Header packets during handshake
+// to record the exact 4-byte ClientDCID and ServerDCID negotiated by quic-go.
+func (m *stdQUICMuxConn) observeInboundCIDs(raw []byte) {
+	if m.isServer || len(raw) < 7 || raw[0]&0x80 == 0 {
+		return
+	}
+	// Require QUIC v1 (0x00000001) so Version Negotiation packets are ignored.
+	if raw[1] != 0 || raw[2] != 0 || raw[3] != 0 || raw[4] != 1 {
+		return
+	}
+	dlen := int(raw[5])
+	if 6+dlen >= len(raw) {
+		return
+	}
+	slen := int(raw[6+dlen])
+	if dlen != stdFast1RTTCIDLen || slen != stdFast1RTTCIDLen || 7+dlen+slen > len(raw) {
+		return
+	}
+	m.cidMu.Lock()
+	copy(m.obsClientDCID[:], raw[6:6+dlen])
+	copy(m.obsServerDCID[:], raw[7+dlen:7+dlen+slen])
+	m.hasObsCIDs = true
+	m.cidMu.Unlock()
+}
+
+// tryDispatchFast inspects a received UDP datagram. If it is a fast1RTT Short Header
+// packet (pn >= startPN) matching a registered 4-byte DCID, it decrypts in-place and
+// dispatches directly to the Rill Session, returning true (so quic-go never sees it).
+func (m *stdQUICMuxConn) tryDispatchFast(raw []byte, from netip.AddrPort) bool {
+	if len(raw) < 1+stdFast1RTTCIDLen+4+16 {
+		return false
+	}
+	if raw[0]&0x80 != 0 {
+		if !m.isServer {
+			m.observeInboundCIDs(raw)
+		}
+		return false
+	}
+	tbl := m.fastByDCID.Load()
+	if tbl == nil || len(*tbl) == 0 {
+		return false
+	}
+	var dcid [stdFast1RTTCIDLen]byte
+	copy(dcid[:], raw[1:1+stdFast1RTTCIDLen])
+	entry := (*tbl)[dcid]
+	if entry == nil {
+		return false
+	}
+	rillPN, rillPlain, isFast, isClose, ok := entry.crypto.OpenDatagram(raw)
+	if !isFast {
+		return false
+	}
+	if ok && (len(rillPlain) > 0 || isClose) {
+		entry.handler(rillPN, rillPlain, isClose, from)
+	}
+	return true
+}
+
+func (m *stdQUICMuxConn) shouldSuppressWrite(b []byte) bool {
+	if m.suppressAll.Load() {
+		return true
+	}
+	if len(b) < 1+stdFast1RTTCIDLen || b[0]&0x80 != 0 {
+		return false
+	}
+	sup := m.suppressMap.Load()
+	if sup == nil || len(*sup) == 0 {
+		return false
+	}
+	var dcid [stdFast1RTTCIDLen]byte
+	copy(dcid[:], b[1:1+stdFast1RTTCIDLen])
+	_, found := (*sup)[dcid]
+	return found
+}
+
+// WriteMsgUDP overrides *net.UDPConn.WriteMsgUDP to suppress bootstrap quic-go
+// CONNECTION_CLOSE writes for handed-off lanes and avoid *net.UDPAddr -> Sockaddr allocs.
+func (m *stdQUICMuxConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error) {
+	if m.shouldSuppressWrite(b) {
+		return len(b), len(oob), nil
+	}
+	if addr == nil || addr.Zone != "" {
+		return m.UDPConn.WriteMsgUDP(b, oob, addr)
+	}
+	var ip netip.Addr
+	if ip4 := addr.IP.To4(); ip4 != nil {
+		ip = netip.AddrFrom4([4]byte(ip4))
+	} else if len(addr.IP) == net.IPv6len {
+		ip = netip.AddrFrom16([16]byte(addr.IP))
+	} else {
+		return m.UDPConn.WriteMsgUDP(b, oob, addr)
+	}
+	return m.UDPConn.WriteMsgUDPAddrPort(b, oob, netip.AddrPortFrom(ip, uint16(addr.Port)))
+}
+
+func (m *stdQUICMuxConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if m.shouldSuppressWrite(b) {
+		return len(b), nil
+	}
+	return m.UDPConn.WriteTo(b, addr)
+}
+
+func (m *stdQUICMuxConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		n, ap, err := m.UDPConn.ReadFromUDPAddrPort(b)
+		if err != nil {
+			return 0, nil, err
+		}
+		if n > 0 && m.tryDispatchFast(b[:n], ap) {
+			continue
+		}
+		return n, net.UDPAddrFromAddrPort(ap), nil
+	}
+}
+
+func (m *stdQUICMuxConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr, error) {
+	for {
+		n, oobn, flags, ap, err := m.UDPConn.ReadMsgUDPAddrPort(b, oob)
+		if err != nil {
+			return 0, 0, 0, nil, err
+		}
+		if n > 0 && m.tryDispatchFast(b[:n], ap) {
+			continue
+		}
+		return n, oobn, flags, net.UDPAddrFromAddrPort(ap), nil
+	}
+}

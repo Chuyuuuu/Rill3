@@ -57,7 +57,8 @@ type SessionOptions struct {
 	HasAlternate    bool          // Dual-stack alternate endpoint configured (base idle lanes = 2)
 	FastOpen        bool          // Optional 0-RTT optimistic stream open (default false: wait for upstream connect confirmation)
 	RotateInterval  time.Duration // Optional proactive staggered lane rotation interval (0 = reactive only)
-	MimicServerName string        // SNI hostname for CoverMimicQUIC / REALITY TLS 1.3 (e.g. www.apple.com)
+	MimicServerName string        // SNI hostname for standard TLS 1.3 / QUIC (e.g. www.apple.com)
+	QuicCC          string        // Standard quic-go CC mode: "rill" (default, Rill adaptive CC) or "cubic" (quic-go built-in Cubic)
 	Stats           bool
 	Interface       string
 	ServerPorts     []uint16 // Candidate server UDP ports for multi-lane & dynamic rotation
@@ -138,10 +139,14 @@ type laneState struct {
 	socket     *net.UDPConn
 	remoteAddr netip.AddrPort
 	caps       SocketCaps
-	isV6       bool
-	isTCP      bool                // true for heterogeneous REALITY TLS 1.3 / Fake-TCP rails
-	railSend   func([]byte) error  // optional custom rail TX (used by REALITY / Fake-TCP)
-	railClose  func()              // optional custom rail teardown
+	isV6           bool
+	isTCP          bool                 // true for heterogeneous standard TLS 1.3 TCP rails
+	plainTransport bool                 // true when underlying rail (quic-go / crypto/tls) provides RFC 9001/8446 encryption
+	fastQUIC       *fastQUICCrypto      // non-nil for zero-copy RFC 9001 1-RTT fast-path lanes after quic-go TLS 1.3 handshake
+	railSend       func([]byte) error   // optional custom rail TX (used by standard QUIC / TLS TCP)
+	railSendBatch  func([]TxPacket) error // optional batch rail TX (preserves GSO trains across async QUIC pumps)
+	railCanSend    func() bool          // optional non-blocking backpressure check for async rail TX queues
+	railClose      func()               // optional custom rail teardown
 	phase      lanePhase
 	createdAt  time.Time
 	lastRxNano atomic.Int64
@@ -183,7 +188,8 @@ type laneState struct {
 	rxLargestAt   time.Time
 	rxBitmap      uint64
 	rxExtra       []AckRange
-	rxAckDirty    bool
+	rxAckDirty     bool
+	rxAckDirtyFlag atomic.Bool
 	rxUnackedPkts int
 	rxAckDeadline time.Time
 	rxGapSeen     bool
@@ -254,6 +260,7 @@ func (l *laneState) recordRxPkt(pktNum uint64, ackEliciting bool, now time.Time)
 			l.rxAckDeadline = now.Add(maxAckDelay)
 		}
 		l.rxAckDirty = true
+		l.rxAckDirtyFlag.Store(true)
 		l.rxUnackedPkts++
 	}
 	return true
@@ -344,12 +351,16 @@ func (l *laneState) snapshotAckBudget(now, epoch time.Time, maxRanges int) (larg
 	}
 
 	l.rxAckDirty = false
+	l.rxAckDirtyFlag.Store(false)
 	l.rxUnackedPkts = 0
 	l.rxGapSeen = false
 	return largest, cumAck, delayUS, rxMonoUS, bitmap, ranges, true
 }
 
 func (l *laneState) needsImmediateAck(now time.Time) bool {
+	if !l.rxAckDirtyFlag.Load() {
+		return false
+	}
 	l.rxMu.Lock()
 	defer l.rxMu.Unlock()
 	if !l.rxAckDirty {
@@ -362,7 +373,7 @@ func (l *laneState) needsImmediateAck(now time.Time) bool {
 }
 
 func (l *laneState) storeSent(slot sentSlot) {
-	idx := slot.meta.PktNum % sentRingSize
+	idx := slot.meta.PktNum & (sentRingSize - 1)
 	if old := &l.sentRing[idx]; old.meta.PktNum != 0 && !old.meta.Acked && !old.meta.Lost && old.meta.PktNum != slot.meta.PktNum {
 		cp := *old
 		l.sentOverflow[cp.meta.PktNum] = &cp
@@ -371,14 +382,19 @@ func (l *laneState) storeSent(slot sentSlot) {
 }
 
 func (l *laneState) getSent(pktNum uint64) *sentSlot {
-	if slot := &l.sentRing[pktNum%sentRingSize]; slot.meta.PktNum == pktNum {
+	if slot := &l.sentRing[pktNum&(sentRingSize-1)]; slot.meta.PktNum == pktNum {
 		return slot
+	}
+	if len(l.sentOverflow) == 0 {
+		return nil
 	}
 	return l.sentOverflow[pktNum]
 }
 
 func (l *laneState) deleteOverflow(pktNum uint64) {
-	delete(l.sentOverflow, pktNum)
+	if len(l.sentOverflow) != 0 {
+		delete(l.sentOverflow, pktNum)
+	}
 }
 
 // fecRxTracker tracks received/recovered FEC source symbols with BOTH an exact
@@ -465,16 +481,18 @@ type Session struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	epoch  time.Time // monotonic session start for pure forward OWD measurements
-	server bool
-	opts   SessionOptions
-	crypto *SessionCrypto
+	server    bool
+	opts      SessionOptions
+	sessionID uint64
+	crypto    *SessionCrypto
 
 	// Callbacks set by Client or Server.
-	onStreamOpen  func(st *Stream, addr string)
-	onDatagram    func(flowID uint32, addr string, payload []byte)
-	onRegister    func(token uint64, s *Session, l *laneState)
-	onUnregister  func(token uint64)
-	dialClientUDP func(port uint16, preferFamily int) (*net.UDPConn, netip.AddrPort, bool, SocketCaps, error)
+	onStreamOpen   func(st *Stream, addr string)
+	onDatagram     func(flowID uint32, addr string, payload []byte)
+	onRegister     func(token uint64, s *Session, l *laneState)
+	onUnregister   func(token uint64)
+	dialClientUDP  func(port uint16, preferFamily int) (*net.UDPConn, netip.AddrPort, bool, SocketCaps, error)
+	dialClientQUIC func(port uint16, preferFamily int, laneID uint32, joinSeq uint64) (*laneState, error)
 
 	// Lanes protected by stateMu (ONLY held briefly for event processing, never during blocking syscalls).
 	stateMu         sync.Mutex
@@ -607,11 +625,45 @@ type Session struct {
 	peerFastFecRing    []uint32
 
 	// Diagnostics & liveness.
-	lastActivity atomic.Int64
-	Stats        SessionStats
+	fastQUICActive atomic.Bool
+	lastActivity   atomic.Int64
+	Stats          SessionStats
+}
+
+func (s *Session) wireOverhead() int {
+	if s.fastQUICActive.Load() {
+		return FastQUICWireOverhead
+	}
+	return CoverDataOverhead(s.opts.Cover)
+}
+
+func (s *Session) enqueueConfirmPing(laneID uint32) {
+	s.txQMu.Lock()
+	s.pingQ = append(s.pingQ, struct {
+		laneID uint32
+		pong   bool
+		token  uint64
+		padLen int
+	}{laneID: laneID, pong: false, token: randomUint64(), padLen: 0})
+	s.txQMu.Unlock()
+	s.wakeTX()
 }
 
 func NewSession(parent context.Context, server bool, crypto *SessionCrypto, opts SessionOptions) *Session {
+	var sid uint64
+	if crypto != nil {
+		sid = crypto.sessionID
+	}
+	return newSessionInternal(parent, server, sid, crypto, opts)
+}
+
+// NewPlainSession creates a Session whose transport encryption & handshake are handled
+// natively by standard quic-go (RFC 9001) and/or Go crypto/tls (TLS 1.3), with zero custom AEAD.
+func NewPlainSession(parent context.Context, server bool, sessionID uint64, opts SessionOptions) *Session {
+	return newSessionInternal(parent, server, sessionID, nil, opts)
+}
+
+func newSessionInternal(parent context.Context, server bool, sessionID uint64, crypto *SessionCrypto, opts SessionOptions) *Session {
 	opts.normalize()
 	ctx, cancel := context.WithCancel(parent)
 	now := time.Now()
@@ -621,6 +673,7 @@ func NewSession(parent context.Context, server bool, crypto *SessionCrypto, opts
 		epoch:          now,
 		server:         server,
 		opts:           opts,
+		sessionID:      sessionID,
 		crypto:         crypto,
 		retiredLaneIDs:  make(map[uint32]struct{}),
 		nextLaneID:      1,
@@ -871,6 +924,195 @@ func (s *Session) AddRail(laneID uint32, token uint64, isV6 bool, mtu int, sendF
 	return l
 }
 
+// AddPlainRail registers a standard Go crypto/tls TLS 1.3 TCP rail (zero double encryption).
+// Sets plainTransport BEFORE registering or waking txLoop to eliminate any race with nil crypto.
+func (s *Session) AddPlainRail(laneID uint32, token uint64, isV6 bool, mtu int, sendFn func([]byte) error, canSendFn func() bool, closeFn func()) *laneState {
+	now := time.Now()
+	cc := s.makeLaneCC(now)
+	s.stateMu.Lock()
+	if laneID == 0 {
+		laneID = s.nextLaneID
+		s.nextLaneID++
+	} else if laneID >= s.nextLaneID {
+		s.nextLaneID = laneID + 1
+	}
+	l := newLaneState(laneID, token, nil, netip.AddrPort{}, isV6, SocketCaps{}, cc, laneActive, now)
+	l.isTCP = true
+	l.plainTransport = true
+	l.railSend = sendFn
+	l.railCanSend = canSendFn
+	l.railClose = closeFn
+	l.probedMid = true
+	l.probedWide = true
+	if mtu < MinSafeDatagram {
+		mtu = WideProbeDatagram
+	}
+	l.mtu.Store(int32(min(mtu, MaxWireDatagram)))
+	s.lanes = append(s.lanes, l)
+	s.stateMu.Unlock()
+	if s.onRegister != nil {
+		s.onRegister(token, s, l)
+	}
+	s.wakeTX()
+	return l
+}
+
+// AddStdQUICLane registers a standard RFC 9000/9001/9221 quic-go lane into the multi-lane
+// session with warm-start rate/loss inheritance, native DPLPMTUD, and zero double encryption.
+func (s *Session) AddStdQUICLane(laneID uint32, token uint64, remote netip.AddrPort, isV6 bool, initialMTU int, sendFn func([]byte) error, sendBatchFn func([]TxPacket) error, canSendFn func() bool, closeFn func()) *laneState {
+	now := time.Now()
+	cc := s.makeLaneCC(now)
+	s.stateMu.Lock()
+	var bestSiblingBw float64
+	policed := s.sharedPoliced.Load()
+	for _, existing := range s.lanes {
+		if existing.phase == laneActive && existing.cc != nil {
+			bw := existing.cc.BtlBw
+			if policed {
+				bw = existing.cc.EffectivePacingRate()
+			}
+			if bw > bestSiblingBw {
+				bestSiblingBw = bw
+			}
+		}
+	}
+	if bestSiblingBw > 0 {
+		scale := 0.85
+		if policed {
+			scale = 1.0
+		}
+		cc.InheritWarmRate(bestSiblingBw*scale, policed)
+	}
+	if s.sharedCapActive {
+		perLane := max(float64(minLaneRateBytes), s.sharedCapStartDeliv*0.84/float64(max(1, len(s.lanes)+1)))
+		cc.capProbing = true
+		cc.capLocked = false
+		cc.AggCap = perLane
+		cc.PacingRate = perLane
+		cc.BtlBw = perLane
+		cc.FecRatio = 0
+	} else if s.sharedCapBps > 0 {
+		perLane := max(float64(minLaneRateBytes), s.sharedCapBps/float64(max(1, len(s.lanes)+1)))
+		cc.capLocked = true
+		cc.AggCap = perLane
+		cc.PacingRate = min(cc.PacingRate, perLane)
+		cc.BtlBw = min(cc.BtlBw, perLane)
+	}
+	for _, existing := range s.lanes {
+		if existing.phase == laneActive && existing.cc != nil && existing.cc.ProvenRandomLoss {
+			cc.ProvenRandomLoss = true
+			break
+		}
+	}
+	if !policed {
+		if sessLoss := math.Float64frombits(s.sessionLossBits.Load()); sessLoss >= 0.04 {
+			cc.RandomLoss = min(sessLoss, 0.40)
+			cc.updateFecForRandomLoss()
+		}
+	}
+	if laneID == 0 {
+		laneID = s.nextLaneID
+		s.nextLaneID++
+	} else if laneID >= s.nextLaneID {
+		s.nextLaneID = laneID + 1
+	}
+	if initialMTU < MinSafeDatagram {
+		initialMTU = MinSafeDatagram
+	}
+	if initialMTU > stdQUICMaxMTU {
+		initialMTU = stdQUICMaxMTU
+	}
+	l := newLaneState(laneID, token, nil, remote, isV6, SocketCaps{HasBatch: true, HasGSO: true}, cc, laneActive, now)
+	l.plainTransport = true
+	l.railSend = sendFn
+	l.railSendBatch = sendBatchFn
+	l.railCanSend = canSendFn
+	l.railClose = closeFn
+	l.probedMid = true
+	l.probedWide = true
+	l.mtu.Store(int32(initialMTU))
+	s.lanes = append(s.lanes, l)
+	s.stateMu.Unlock()
+	if s.onRegister != nil {
+		s.onRegister(token, s, l)
+	}
+	s.wakeTX()
+	return l
+}
+
+// AddFastQUICLane registers a zero-copy RFC 9000/9001/9221 1-RTT lane backed directly by
+// the native UDP socket (Linux UDP_SEGMENT GSO + UDP_GRO + DF-bit DPLPMTUD) after a
+// genuine standard quic-go + TLS 1.3 (X25519MLKEM768) handshake and auth exchange.
+func (s *Session) AddFastQUICLane(laneID uint32, token uint64, sock *net.UDPConn, remote netip.AddrPort, isV6 bool, caps SocketCaps, fc *fastQUICCrypto, phase lanePhase, closeFn func()) *laneState {
+	now := time.Now()
+	cc := s.makeLaneCC(now)
+	s.fastQUICActive.Store(true)
+	s.stateMu.Lock()
+	var bestSiblingBw float64
+	policed := s.sharedPoliced.Load()
+	for _, existing := range s.lanes {
+		if existing.phase == laneActive && existing.cc != nil {
+			bw := existing.cc.BtlBw
+			if policed {
+				bw = existing.cc.EffectivePacingRate()
+			}
+			if bw > bestSiblingBw {
+				bestSiblingBw = bw
+			}
+		}
+	}
+	if bestSiblingBw > 0 {
+		scale := 0.85
+		if policed {
+			scale = 1.0
+		}
+		cc.InheritWarmRate(bestSiblingBw*scale, policed)
+	}
+	if s.sharedCapActive {
+		perLane := max(float64(minLaneRateBytes), s.sharedCapStartDeliv*0.84/float64(max(1, len(s.lanes)+1)))
+		cc.capProbing = true
+		cc.capLocked = false
+		cc.AggCap = perLane
+		cc.PacingRate = perLane
+		cc.BtlBw = perLane
+		cc.FecRatio = 0
+	} else if s.sharedCapBps > 0 {
+		perLane := max(float64(minLaneRateBytes), s.sharedCapBps/float64(max(1, len(s.lanes)+1)))
+		cc.capLocked = true
+		cc.AggCap = perLane
+		cc.PacingRate = min(cc.PacingRate, perLane)
+		cc.BtlBw = min(cc.BtlBw, perLane)
+	}
+	for _, existing := range s.lanes {
+		if existing.phase == laneActive && existing.cc != nil && existing.cc.ProvenRandomLoss {
+			cc.ProvenRandomLoss = true
+			break
+		}
+	}
+	if !policed {
+		if sessLoss := math.Float64frombits(s.sessionLossBits.Load()); sessLoss >= 0.04 {
+			cc.RandomLoss = min(sessLoss, 0.40)
+			cc.updateFecForRandomLoss()
+		}
+	}
+	if laneID == 0 {
+		laneID = s.nextLaneID
+		s.nextLaneID++
+	} else if laneID >= s.nextLaneID {
+		s.nextLaneID = laneID + 1
+	}
+	l := newLaneState(laneID, token, sock, remote, isV6, caps, cc, phase, now)
+	l.fastQUIC = fc
+	l.railClose = closeFn
+	s.lanes = append(s.lanes, l)
+	s.stateMu.Unlock()
+	if s.onRegister != nil {
+		s.onRegister(token, s, l)
+	}
+	s.wakeTX()
+	return l
+}
+
 // AddLane registers a lane (initial or joined) into the session.
 func (s *Session) AddLane(laneID uint32, token uint64, sock *net.UDPConn, remote netip.AddrPort, isV6 bool, caps SocketCaps, phase lanePhase) *laneState {
 	now := time.Now()
@@ -985,7 +1227,7 @@ func (s *Session) desiredLaneCount() int {
 
 // maybeTriggerElasticScaleUp smoothly scales up lanes when real traffic demand appears.
 func (s *Session) maybeTriggerElasticScaleUp() {
-	if s.server || !s.opts.ElasticLanes || s.dialClientUDP == nil {
+	if s.server || !s.opts.ElasticLanes || (s.dialClientUDP == nil && s.dialClientQUIC == nil) {
 		return
 	}
 	s.lastDataActivity.Store(time.Now().UnixNano())
@@ -1079,7 +1321,7 @@ func (s *Session) AcceptLaneJoin(laneID uint32, laneToken, joinSeq uint64, sock 
 
 // SpawnClientSiblingLanes brings up additional UDP 5-tuple lanes with staggered anti-DPI jitter.
 func (s *Session) SpawnClientSiblingLanes() {
-	if s.server || s.dialClientUDP == nil {
+	if s.server || (s.dialClientUDP == nil && s.dialClientQUIC == nil) {
 		return
 	}
 	target := s.desiredLaneCount()
@@ -1153,7 +1395,7 @@ func (s *Session) nextServerPort() uint16 {
 
 // joinNewLane executes Make-Before-Break lane addition (and optional replacement of retireOldID).
 func (s *Session) joinNewLane(port uint16, retireOldID uint32, preferFamily int) {
-	if s.ctx.Err() != nil || s.dialClientUDP == nil {
+	if s.ctx.Err() != nil || (s.dialClientUDP == nil && s.dialClientQUIC == nil) {
 		return
 	}
 	s.stateMu.Lock()
@@ -1167,6 +1409,34 @@ func (s *Session) joinNewLane(port uint16, retireOldID uint32, preferFamily int)
 		}
 	}
 	s.stateMu.Unlock()
+
+	if s.dialClientQUIC != nil {
+		s.stateMu.Lock()
+		newID := s.nextLaneID
+		s.nextLaneID++
+		s.stateMu.Unlock()
+		joinSeq := s.nextJoinSeq.Add(1)
+		l, err := s.dialClientQUIC(port, preferFamily, newID, joinSeq)
+		if err != nil || l == nil {
+			return
+		}
+		// Send an immediate tiny Ping on this lane to sample initial SRTT promptly.
+		s.txQMu.Lock()
+		s.pingQ = append(s.pingQ, struct {
+			laneID uint32
+			pong   bool
+			token  uint64
+			padLen int
+		}{laneID: l.id, pong: false, token: randomUint64(), padLen: 0})
+		s.txQMu.Unlock()
+		s.wakeTX()
+		if retireOldID != 0 {
+			s.retireLane(retireOldID)
+			s.Stats.LaneRotations.Add(1)
+		}
+		return
+	}
+
 	if baseRTT < 150*time.Millisecond {
 		baseRTT = 220 * time.Millisecond
 	} else if baseRTT > 450*time.Millisecond {
@@ -1422,7 +1692,9 @@ func (s *Session) retireLane(laneID uint32) {
 		if s.onUnregister != nil {
 			s.onUnregister(target.token)
 		}
-		if !s.server && target.socket != nil {
+		if target.railClose != nil {
+			target.railClose()
+		} else if !s.server && target.socket != nil {
 			_ = target.socket.Close()
 		}
 	})
@@ -1502,6 +1774,44 @@ func (s *Session) HandleDataDatagram(l *laneState, pkt []byte, hdr *[WireHeaderL
 	s.HandleDataDatagramCovered(l, CoverRaw, pkt, hdr, from)
 }
 
+// HandleFastQUICDatagram processes an RFC 9001 1-RTT Short Header DATAGRAM decrypted
+// in-place by fastQUICCrypto with zero copies and zero heap allocations.
+func (s *Session) HandleFastQUICDatagram(l *laneState, pktNum uint64, plain []byte, from netip.AddrPort) {
+	if l == nil || len(plain) == 0 {
+		return
+	}
+	now := time.Now()
+	s.lastActivity.Store(now.UnixNano())
+	wireEst := uint64(len(plain) + FastQUICWireOverhead)
+	s.Stats.WireRxBytes.Add(wireEst)
+	l.rxBytes.Add(wireEst)
+	s.processPlainDatagram(l, pktNum, plain, from, now)
+}
+
+// HandlePlainDatagram processes an already-authenticated, decrypted payload delivered by
+// standard quic-go (RFC 9001/9221 DATAGRAM) or standard Go crypto/tls (TLS 1.3 TCP rail).
+// Wire format inside the transport payload is [4B uint32 pktNumLow | coalesced Rill frames].
+func (s *Session) HandlePlainDatagram(l *laneState, payload []byte) {
+	if l == nil || len(payload) <= StdPlainHdrLen {
+		return
+	}
+	now := time.Now()
+	s.lastActivity.Store(now.UnixNano())
+	wireEst := uint64(len(payload) + StdQUICWireOverhead - StdPlainHdrLen)
+	if l.isTCP {
+		wireEst = uint64(len(payload) + 24)
+	}
+	s.Stats.WireRxBytes.Add(wireEst)
+	l.rxBytes.Add(wireEst)
+
+	l.rxMu.Lock()
+	largest := l.rxLargest
+	l.rxMu.Unlock()
+
+	pktNum := ReconstructPktNum(largest, be.Uint32(payload[0:StdPlainHdrLen]))
+	s.processPlainDatagram(l, pktNum, payload[StdPlainHdrLen:], netip.AddrPort{}, now)
+}
+
 // HandleDataDatagramCovered decodes data packets across CoverMimicQUIC, CoverWebRTC, and CoverRaw.
 func (s *Session) HandleDataDatagramCovered(l *laneState, mode CoverMode, pkt []byte, hdr *[WireHeaderLen]byte, from netip.AddrPort) {
 	now := time.Now()
@@ -1534,7 +1844,11 @@ func (s *Session) HandleDataDatagramCovered(l *laneState, mode CoverMode, pkt []
 		putPlainBuf(plainBuf)
 		return
 	}
+	s.processPlainDatagram(l, pktNum, plain, from, now)
+	putPlainBuf(plainBuf)
+}
 
+func (s *Session) processPlainDatagram(l *laneState, pktNum uint64, plain []byte, from netip.AddrPort, now time.Time) {
 	// Check whether this packet is ack-eliciting (contains anything besides FrameAck / FrameFecAck / FrameStripeAck / FramePadding).
 	ackEliciting := false
 	hasAppData := false
@@ -1556,7 +1870,6 @@ func (s *Session) HandleDataDatagramCovered(l *laneState, mode CoverMode, pkt []
 	}
 
 	if !l.recordRxPkt(pktNum, ackEliciting, now) {
-		putPlainBuf(plainBuf)
 		return
 	}
 
@@ -1579,7 +1892,6 @@ func (s *Session) HandleDataDatagramCovered(l *laneState, mode CoverMode, pkt []
 		}
 		return nil
 	})
-	putPlainBuf(plainBuf)
 
 	if needWake || l.needsImmediateAck(now) {
 		s.wakeTX()
@@ -1886,14 +2198,97 @@ func (s *Session) retireLaneLocal(laneID uint32, drainWait time.Duration) {
 		if s.onUnregister != nil {
 			s.onUnregister(target.token)
 		}
-		if !s.server && target.socket != nil {
+		if target.railClose != nil {
+			target.railClose()
+		} else if !s.server && target.socket != nil {
 			_ = target.socket.Close()
 		}
 	})
 }
 
+func (s *Session) canDialClientLanes() bool {
+	return s.dialClientUDP != nil || s.dialClientQUIC != nil
+}
+
+// onRailClosed is called when an underlying standard QUIC or TLS TCP connection terminates.
+// If sibling rails remain, it rescues in-flight items onto them; if this was the final rail,
+// it closes a standalone/server session immediately so callers never reuse a dead session for 3m.
+func (s *Session) onRailClosed(laneID uint32) {
+	s.stateMu.Lock()
+	activeOthers := 0
+	found := false
+	for _, l := range s.lanes {
+		if l.id == laneID {
+			found = true
+			continue
+		}
+		if l.phase == laneActive || l.phase == laneJoining {
+			activeOthers++
+		}
+	}
+	s.stateMu.Unlock()
+	if !found {
+		return
+	}
+	if activeOthers > 0 {
+		s.retireLaneLocal(laneID, 100*time.Millisecond)
+		return
+	}
+	// Last remaining rail just died!
+	if s.server || !s.canDialClientLanes() {
+		s.Close()
+		return
+	}
+	// Client with QUIC dialer: remove dead lane and immediately attempt replacement; if none comes up,
+	// maintainLoop will close the dead session quickly instead of lingering for sessionIdleTimeout.
+	var rescued []txItem
+	var tok uint64
+	var closeFn func()
+	s.stateMu.Lock()
+	for i, l := range s.lanes {
+		if l.id == laneID {
+			rescued = s.rescueLaneItemsLocked(l)
+			l.phase = laneRetired
+			tok = l.token
+			closeFn = l.railClose
+			s.retiredLaneIDs[laneID] = struct{}{}
+			copy(s.lanes[i:], s.lanes[i+1:])
+			s.lanes[len(s.lanes)-1] = nil
+			s.lanes = s.lanes[:len(s.lanes)-1]
+			break
+		}
+	}
+	s.stateMu.Unlock()
+	if len(rescued) > 0 {
+		s.txQMu.Lock()
+		s.retryQ = append(s.retryQ, rescued...)
+		s.txQMu.Unlock()
+	}
+	if s.onUnregister != nil && tok != 0 {
+		s.onUnregister(tok)
+	}
+	if closeFn != nil {
+		closeFn()
+	}
+	go func() {
+		port := s.nextServerPort()
+		s.joinNewLane(port, 0, 0)
+		s.stateMu.Lock()
+		alive := 0
+		for _, l := range s.lanes {
+			if l.phase == laneActive || l.phase == laneJoining {
+				alive++
+			}
+		}
+		s.stateMu.Unlock()
+		if alive == 0 {
+			s.Close()
+		}
+	}()
+}
+
 func (s *Session) handleLaneRetire(laneID uint32) {
-	if !s.server && s.dialClientUDP != nil {
+	if !s.server && s.canDialClientLanes() {
 		// Server detected this downlink lane was QoS-throttled or dead -> Client executes Make-Before-Break replacement!
 		s.stateMu.Lock()
 		foundActive := false
@@ -2203,10 +2598,8 @@ func (s *Session) processAckFrame(f Frame, now time.Time) {
 		}
 		s.Stats.PktsLost.Add(1)
 
-		// DPLPMTUD blackhole guard: NEVER drop a DPLPMTUD-verified MTU on congestion/overflow loss!
-		// Only drop a verified MTU if small (<=1200B) packets ARE getting ACKed while 96+ consecutive
-		// large packets drop (proving a genuine mid-session path-MTU drop rather than congestion!).
-		if slot.meta.Bytes > MinSafeDatagram && !lane.isTCP {
+		// DPLPMTUD blackhole guard: skip on plainTransport rails (quic-go owns RFC 8899 DPLPMTUD natively).
+		if slot.meta.Bytes > MinSafeDatagram && !lane.isTCP && !lane.plainTransport {
 			lane.largeConsecLos++
 			verified := lane.probedWide || lane.probedMid
 			mtuBlackholed := (!verified && lane.largeConsecLos >= 32) ||
@@ -2379,6 +2772,8 @@ func (s *Session) txLoop() {
 	var innerBuf [MaxPlaintext]byte
 	var plainBuf [MaxPlaintext]byte
 	var streamScratch [MaxPlaintext]byte
+	var batchBufs [BatchMax]*[MaxWireDatagram]byte
+	var batchPkts [BatchMax]TxPacket
 	ackTimer := time.NewTimer(maxAckDelay)
 	defer ackTimer.Stop()
 
@@ -2437,26 +2832,31 @@ func (s *Session) txLoop() {
 				} else if queuedLane {
 					// Queue draining: keep learned RandomLoss intact, just don't add congestion drops on top!
 				} else if l.cc.LossRate > 0 {
-					// Blend true smoothed round LossRate (0.98x) once at least 1 round completed.
-					el := min(0.48, l.cc.LossRate*0.98)
+					// Blend smoothed round LossRate anchored gently to RandomLoss so transient
+					// shallow-buffer overshoot drops never spike proactive FEC to 45%.
+					el := min(0.48, l.cc.LossRate*0.92)
+					if est > 0 && el > est*1.12+0.02 {
+						el = min(el, est*1.12+0.02)
+					}
 					if el > est {
 						est = el
 					}
 				} else if l.cc.FastDecided >= 12 {
 					// Round-1 bootstrap before first round tick finishes.
-					el := min(0.48, l.cc.FastLoss*0.95)
+					el := min(0.48, l.cc.FastLoss*0.92)
 					if el > est {
 						est = el
 					}
 				}
-				if est > 0 {
+				if l.cc.FastDecided >= 12 || l.cc.DeliveredBytes >= 16*1024 {
 					randLosses[rlN] = est
 					rlN++
-				}
-				if l.cc.FastDecided >= 12 || l.cc.DeliveredBytes >= 16*1024 {
 					w := max(1.0, l.cc.EffectivePacingRate())
 					weightedRandNum += est * w
 					weightedRandDen += w
+				} else if est > 0 {
+					randLosses[rlN] = est
+					rlN++
 				}
 			}
 		}
@@ -2486,36 +2886,34 @@ func (s *Session) txLoop() {
 				}
 				p75Rand = randLosses[idx]
 			}
-			// Use pace-weighted active-lane loss so heavier lanes accurately govern bulk Stripe RLNC sizing!
+			// Use unbiased pace-weighted expected loss across active lanes (not max(p50, wMean))
+			// so clean sibling lanes accurately dilute single-lane transient spikes!
 			baseBulk := p50Rand
 			if weightedRandDen > 0 {
-				wMean := weightedRandNum / weightedRandDen
-				if wMean > baseBulk {
-					baseBulk = wMean
-				}
+				baseBulk = weightedRandNum / weightedRandDen
 			}
 			if baseBulk > 0 {
 				effBulkLoss = baseBulk
 				if !lockedCap && !probingCap && sessLoss > effBulkLoss && !allLanesClean {
 					if baseBulk < 0.04 {
 						// Cold-start Round-1 bootstrap before lanes complete their first round.
-						effBulkLoss = min(sessLoss, effBulkLoss*1.12+0.010)
+						effBulkLoss = min(sessLoss, effBulkLoss*1.10+0.008)
 					} else {
-						// Lanes already have measured baseline loss: allow at most +4% prior smoothing
-						// so transient single-lane spikes never over-provision 38% FEC on a 15% link!
-						effBulkLoss = min(sessLoss, effBulkLoss*1.04)
+						// Lanes already have measured baseline loss: allow at most +3% prior smoothing.
+						effBulkLoss = min(sessLoss, effBulkLoss*1.03)
 					}
 				}
 			} else if !lockedCap && !probingCap && sessLoss >= 0.006 && !allLanesClean {
 				effBulkLoss = min(sessLoss, 0.48)
 			} else if !lockedCap && !probingCap && maxRTT >= 50*time.Millisecond && !allLanesClean {
-				// Unverified high-RTT WAN Round-1 protection: start with lean 4% Stripe RLNC
-				// so the very first 12 MiB of Round 1 is 100% stripe-protected (zero raw ARQ gap!).
-				effBulkLoss = 0.04
+				// Unverified high-RTT WAN Round-1 protection: lean 2.5% Stripe RLNC
+				// so Round 1 stays 100% stripe-protected without over-provisioning clean links,
+				// scaling immediately on the first ACK round.
+				effBulkLoss = 0.025
 			}
 			// On non-policed high-RTT international WAN links (>=60ms RTT), ALWAYS keep a whisper-thin
-			// >=1.0% Stripe RLNC floor (2 repairs / 64 pkts = 3.1% wire!) so transient clean ticks NEVER
-			// drop Stripe RLNC to 0% and trigger 3,000-packet raw ARQ tail collapses!
+			// >=1.0% Stripe RLNC floor (1 repair / 64 pkts = 1.56% wire!) so transient clean ticks NEVER
+			// drop Stripe RLNC to 0% and trigger raw ARQ tail collapses!
 			// Skip this floor during sharedCap probes or when locked onto a clean (~0%-loss) shared hard cap!
 			if probingCap {
 				effBulkLoss = 0
@@ -2677,7 +3075,7 @@ func (s *Session) txLoop() {
 		}
 		if bulkTailDue {
 			if sid, cnt, ok := s.stripeEnc.CloseOpen(now); ok {
-				nRep := CalcStripeRepairs(int(cnt), max(effBulkLoss, 0.02), false) + 2
+				nRep := CalcStripeRepairsZone(int(cnt), max(effBulkLoss, 0.01), false, true) + 1
 				s.sendStripeRepairsBatch(0, now, sid, nRep, false, false)
 			}
 			continue
@@ -2736,11 +3134,7 @@ func (s *Session) txLoop() {
 		}
 
 		// 4. 100%-hit-rate GSO / sendmmsg batch packing on this lane!
-		var (
-			batchBufs [BatchMax]*[MaxWireDatagram]byte
-			batchPkts [BatchMax]TxPacket
-			batchN    int
-		)
+		batchN := 0
 		var pendingStripeRepairs []stripeRepairJob
 		var racePayloads [][]byte
 
@@ -2753,9 +3147,8 @@ func (s *Session) txLoop() {
 		lookahead := time.Duration(0)
 		if !isTCPRail {
 			if caps.HasGSO {
-				// 8x1430B = 11.4 KiB GSO super-packet: 8x syscall reduction while eliminating 46 KiB
-				// router micro-burst tail-drops AND spreading every K=64 disjoint stripe across all
-				// 8 ECMP lanes (8x8) for full burst-loss decorrelation!
+				// 8x1430B = 11.4 KiB GSO super-packet: optimal sweet spot for high-throughput
+				// syscall amortization without tripping residential NAT/router burst drops.
 				maxBatch = 8
 				lookahead = 2000 * time.Microsecond
 			} else if caps.HasTxTime {
@@ -2783,7 +3176,7 @@ func (s *Session) txLoop() {
 		}
 
 		// Compute uniform GSO targetPlainLen ONCE for this batch so packets 0..N-2 have IDENTICAL wire size!
-		overhead := CoverDataOverhead(s.opts.Cover)
+		overhead := s.wireOverhead()
 		laneMTU := int(lane.mtu.Load())
 		if s.dropWin != nil && !isTCPRail {
 			if _, splitCap := s.dropWin.PlanAvoidance(laneMTU, laneMTU); splitCap > 0 && splitCap < laneMTU {
@@ -2795,9 +3188,9 @@ func (s *Session) txLoop() {
 			if sibMTU := s.minUpgradedActiveMTU(laneMTU); sibMTU < fecCapMTU {
 				fecCapMTU = sibMTU
 			}
-			// Reserve 8B for per-lane wideProbeSize stealth jitter (1432..1440B) so NO newly joined
-			// upgraded lane can ever have maxRepair < stripe.maxLen!
-			if fecCapMTU > WideProbeDatagram-8 {
+			// Reserve 8B for per-lane wideProbeSize stealth jitter (1432..1440B) on raw UDP lanes;
+			// standard quic-go lanes use deterministic RFC 8899 DPLPMTUD (1452B) without stealth probe jitter.
+			if !lane.plainTransport && fecCapMTU > WideProbeDatagram-8 {
 				fecCapMTU = WideProbeDatagram - 8
 			}
 		}
@@ -2811,7 +3204,8 @@ func (s *Session) txLoop() {
 		for bIdx := 0; bIdx < maxBatch; bIdx++ {
 			if bIdx > 0 {
 				s.stateMu.Lock()
-				canMore := lane.phase == laneActive &&
+				railOK := lane.railCanSend == nil || lane.railCanSend()
+				canMore := lane.phase == laneActive && railOK &&
 					((bypassPacing && lane.cc.Inflight < 96<<10) ||
 						(lane.cc.CanSend() && !lane.cc.NextSend.After(now.Add(lookahead))))
 				s.stateMu.Unlock()
@@ -2847,9 +3241,13 @@ func (s *Session) txLoop() {
 			}
 			// Apply stealth MTU jitter on final segment (or non-GSO single packets) so GSO trains stay 100% uniform!
 			if s.opts.Stealth != StealthOff && avail >= 900 && (!caps.HasGSO || bIdx == maxBatch-1) {
-				r := randomUint32()
+				r := fastRandomUint32()
 				if r&0xFF < 38 {
-					avail -= 1 + int((r>>8)%64)
+					if lane.plainTransport && !isTCPRail {
+						avail -= 17 + int((r>>8)%48)
+					} else {
+						avail -= 1 + int((r>>8)%64)
+					}
 				}
 			}
 
@@ -2865,7 +3263,13 @@ func (s *Session) txLoop() {
 				inner, items = s.packQueue(&s.retryQ, inner, items, avail)
 				hasRetry = len(inner) > retryBefore
 				dgramBefore := len(inner)
-				inner = s.packDatagrams(inner, avail)
+				maxLanePlain := laneMTU - overhead
+				maxSessPlain := s.maxActiveLanePlain(overhead)
+				dgramAvail := maxLanePlain - len(plain)
+				if dgramAvail < avail {
+					dgramAvail = avail
+				}
+				inner = s.packDatagrams(inner, dgramAvail, maxLanePlain, maxSessPlain)
 				hasDgram = len(inner) > dgramBefore
 			}
 			// Priority 4: SRPT-prioritized multiplexed TCP streams (zero-alloc when pure Stripe data!).
@@ -3012,7 +3416,11 @@ func (s *Session) txLoop() {
 			}
 			nRep := CalcStripeRepairsZone(int(job.count), loss, job.fast, job.tailZone)
 			if job.tailBonus && nRep > 0 {
-				nRep += 4
+				if loss >= 0.10 {
+					nRep += 2
+				} else {
+					nRep += 1
+				}
 			}
 			if nRep > 0 {
 				if job.fast || job.tailBonus {
@@ -3196,11 +3604,11 @@ func (s *Session) sendStripePTORepairs(now time.Time, maxRTT time.Duration, effB
 	if s.sharedCapActiveAt.Load() {
 		return
 	}
-	bulkPTO := max(260*time.Millisecond, maxRTT*3/2+40*time.Millisecond)
+	bulkPTO := max(320*time.Millisecond, maxRTT*2+80*time.Millisecond)
 	fastPTO := max(180*time.Millisecond, maxRTT*4/3+20*time.Millisecond)
 	if retry, expired := s.fastStripeEnc.CollectPTOStripes(now, fastPTO, 4); len(retry) > 0 || len(expired) > 0 {
 		for _, sid := range retry {
-			s.sendStripeRepairsSpread(0, now, sid, 4, true)
+			s.sendStripeRepairsSpread(0, now, sid, 3, true)
 		}
 		for _, sid := range expired {
 			s.requeueOversizedStripe(s.fastStripeEnc, sid, true, now)
@@ -3208,7 +3616,7 @@ func (s *Session) sendStripePTORepairs(now time.Time, maxRTT time.Duration, effB
 	}
 	if retry, expired := s.stripeEnc.CollectPTOStripes(now, bulkPTO, 4); len(retry) > 0 || len(expired) > 0 {
 		for _, sid := range retry {
-			s.sendStripeRepairsBatch(0, now, sid, 3, false, true)
+			s.sendStripeRepairsBatch(0, now, sid, 2, false, true)
 		}
 		for _, sid := range expired {
 			s.requeueOversizedStripe(s.stripeEnc, sid, false, now)
@@ -3231,7 +3639,7 @@ func (s *Session) sendStripeRepairsBatch(excludeLaneID uint32, now time.Time, st
 	}
 	needMTU := s.minUpgradedActiveMTU(MinSafeDatagram)
 	if ml := enc.StripeMaxLen(stripeID); ml > 0 {
-		exactMTU := ml + CoverDataOverhead(s.opts.Cover) + 11
+		exactMTU := ml + s.wireOverhead() + 11
 		if exactMTU > needMTU {
 			needMTU = exactMTU
 		}
@@ -3252,7 +3660,7 @@ func (s *Session) sendStripeRepairsBatch(excludeLaneID uint32, now time.Time, st
 		if l.phase != laneActive || int(l.mtu.Load()) < needMTU {
 			continue
 		}
-		if s.server && !l.isTCP && !l.remoteAddr.IsValid() {
+		if s.server && l.railSend == nil && !l.remoteAddr.IsValid() {
 			continue
 		}
 		if l.ptoBlackholes > 0 || l.cc.Quarantined {
@@ -3326,7 +3734,7 @@ func (s *Session) sendStripeRepairsBatch(excludeLaneID uint32, now time.Time, st
 			minMTU = m
 		}
 	}
-	maxRepair := minMTU - CoverDataOverhead(s.opts.Cover) - 11
+	maxRepair := minMTU - s.wireOverhead() - 11
 	if maxRepair < 32 {
 		return 0
 	}
@@ -3445,7 +3853,7 @@ func (s *Session) sendStripeRepairsSpread(excludeLaneID uint32, now time.Time, s
 	}
 	needMTU := s.minUpgradedActiveMTU(MinSafeDatagram)
 	if ml := enc.StripeMaxLen(stripeID); ml > 0 {
-		exactMTU := ml + CoverDataOverhead(s.opts.Cover) + 11
+		exactMTU := ml + s.wireOverhead() + 11
 		if exactMTU > needMTU {
 			needMTU = exactMTU
 		}
@@ -3457,7 +3865,7 @@ func (s *Session) sendStripeRepairsSpread(excludeLaneID uint32, now time.Time, s
 		if l.phase != laneActive || (!fast && l.id == excludeLaneID) || int(l.mtu.Load()) < needMTU {
 			continue
 		}
-		if s.server && !l.isTCP && !l.remoteAddr.IsValid() {
+		if s.server && l.railSend == nil && !l.remoteAddr.IsValid() {
 			continue
 		}
 		if l.ptoBlackholes > 0 || l.cc.Quarantined {
@@ -3543,7 +3951,7 @@ func (s *Session) sendStripeRepairsSpread(excludeLaneID uint32, now time.Time, s
 			continue
 		}
 		target := lanes[i]
-		maxRepair := int(target.mtu.Load()) - CoverDataOverhead(s.opts.Cover) - 11
+		maxRepair := int(target.mtu.Load()) - s.wireOverhead() - 11
 		if maxRepair < 32 {
 			continue
 		}
@@ -3636,7 +4044,7 @@ func (s *Session) sendCodedRetxRepairs(now time.Time) {
 		if lane == nil {
 			return
 		}
-		maxRepair := int(lane.mtu.Load()) - CoverDataOverhead(s.opts.Cover) - 10
+		maxRepair := int(lane.mtu.Load()) - s.wireOverhead() - 10
 		if maxRepair < 32 {
 			continue
 		}
@@ -3766,7 +4174,7 @@ func (s *Session) pickLane(now time.Time, lowLatency bool, excludeID uint32) *la
 		if l.phase != laneActive || l.id == excludeID {
 			continue
 		}
-		if s.server && !l.isTCP && !l.remoteAddr.IsValid() {
+		if s.server && l.railSend == nil && !l.remoteAddr.IsValid() {
 			continue
 		}
 		stale := l.ptoBlackholes > 0 || (l.cc.Inflight > 0 && now.Sub(time.Unix(0, l.lastRxNano.Load())) > staleCutoff)
@@ -3785,7 +4193,7 @@ func (s *Session) pickLane(now time.Time, lowLatency bool, excludeID uint32) *la
 		if l.phase != laneActive || l.id == excludeID {
 			continue
 		}
-		if s.server && !l.isTCP && !l.remoteAddr.IsValid() {
+		if s.server && l.railSend == nil && !l.remoteAddr.IsValid() {
 			continue
 		}
 		stale := l.ptoBlackholes > 0 || (l.cc.Inflight > 0 && now.Sub(time.Unix(0, l.lastRxNano.Load())) > staleCutoff)
@@ -3827,6 +4235,9 @@ func (s *Session) pickLane(now time.Time, lowLatency bool, excludeID uint32) *la
 // Uses 2-tier Clean-Lane-First scheduling so pinned ~0%-loss ECMP lanes absorb interactive and
 // bulk traffic instead of letting degraded 50%-loss lanes steal packets and cause HOL stalls!
 func (s *Session) pickSendLane(now time.Time, bypassCap, lowLatency bool) (*laneState, time.Time) {
+	minDgramNeed := s.minDatagramNeed()
+	overhead := s.wireOverhead()
+
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	refRTT := s.maxActiveSRTTLocked()
@@ -3836,11 +4247,21 @@ func (s *Session) pickSendLane(now time.Time, bypassCap, lowLatency bool) (*lane
 	minLoss := 1.0
 	hasProvenClean := false
 	bestRTT := time.Duration(math.MaxInt64)
+	hasWiderForDgram := false
+	if minDgramNeed > 0 {
+		for _, other := range s.lanes {
+			if other.phase == laneActive && (other.railCanSend == nil || other.railCanSend()) && int(other.mtu.Load())-overhead >= minDgramNeed {
+				hasWiderForDgram = true
+				break
+			}
+		}
+	}
+
 	for _, l := range s.lanes {
 		if l.phase != laneActive {
 			continue
 		}
-		if s.server && !l.isTCP && !l.remoteAddr.IsValid() {
+		if s.server && l.railSend == nil && !l.remoteAddr.IsValid() {
 			continue
 		}
 		stale := l.ptoBlackholes > 0 || (l.cc.Inflight > 0 && now.Sub(time.Unix(0, l.lastRxNano.Load())) > staleCutoff)
@@ -3870,7 +4291,10 @@ func (s *Session) pickSendLane(now time.Time, bypassCap, lowLatency bool) (*lane
 		if l.phase != laneActive {
 			continue
 		}
-		if s.server && !l.isTCP && !l.remoteAddr.IsValid() {
+		if s.server && l.railSend == nil && !l.remoteAddr.IsValid() {
+			continue
+		}
+		if hasWiderForDgram && int(l.mtu.Load())-overhead < minDgramNeed {
 			continue
 		}
 		stale := l.ptoBlackholes > 0 || (l.cc.Inflight > 0 && now.Sub(time.Unix(0, l.lastRxNano.Load())) > staleCutoff)
@@ -3882,6 +4306,13 @@ func (s *Session) pickSendLane(now time.Time, bypassCap, lowLatency bool) (*lane
 		degraded := !stale && (l.cc.Quarantined || (hasProvenClean && isProven && el > minLoss+0.25 && el >= 0.35))
 
 		// Only small control frames bypass BDP cap; retransmissions & stream data obey pacing!
+		if l.railCanSend != nil && !l.railCanSend() {
+			soon := now.Add(500 * time.Microsecond)
+			if earliestAny.IsZero() || soon.Before(earliestAny) {
+				earliestAny = soon
+			}
+			continue
+		}
 		if !bypassCap && !l.cc.CanSend() {
 			continue
 		}
@@ -4032,12 +4463,12 @@ func (s *Session) appendPendingAcks(dst []byte, budget int, now time.Time) []byt
 	if ackAppended && budget-len(dst) >= 11 {
 		s.stripeRxMu.Lock()
 		if rem := budget - len(dst); rem >= 11 {
-			if cum, hi, nacks, ok := s.stripeDec.SnapshotStatusBudget(now, refRTT, rem, true); ok {
+			if cum, hi, nacks, ok := s.stripeDec.SnapshotStatusBudgetSpread(now, refRTT, rttSpread, rem, true); ok {
 				dst = AppendStripeAck(dst, 0, cum, hi, nacks)
 			}
 		}
 		if rem := budget - len(dst); rem >= 11 {
-			if cum, hi, nacks, ok := s.fastStripeDec.SnapshotStatusBudget(now, refRTT, rem, true); ok {
+			if cum, hi, nacks, ok := s.fastStripeDec.SnapshotStatusBudgetSpread(now, refRTT, rttSpread, rem, true); ok {
 				dst = AppendStripeAck(dst, StripeFlagFast, cum, hi, nacks)
 			}
 		}
@@ -4065,7 +4496,7 @@ func (s *Session) appendPendingAcks(dst []byte, budget int, now time.Time) []byt
 
 func (s *Session) sendAckOnly(lane *laneState, now time.Time) bool {
 	buf := getPlainBuf()
-	plain := s.appendPendingAcks(buf[:0], int(lane.mtu.Load())-CoverDataOverhead(s.opts.Cover), now)
+	plain := s.appendPendingAcks(buf[:0], int(lane.mtu.Load())-s.wireOverhead(), now)
 	sent := len(plain) > 0
 	if sent {
 		s.transmitPacket(lane, now, plain, 0, false, nil, false)
@@ -4108,7 +4539,7 @@ func (s *Session) pickRepairLane(now time.Time, lowLatency bool, excludeID uint3
 		if l.phase != laneActive || l.id == excludeID {
 			continue
 		}
-		if s.server && !l.isTCP && !l.remoteAddr.IsValid() {
+		if s.server && l.railSend == nil && !l.remoteAddr.IsValid() {
 			continue
 		}
 		stale := l.ptoBlackholes > 0 || (l.cc.Inflight > 0 && now.Sub(time.Unix(0, l.lastRxNano.Load())) > staleCutoff)
@@ -4157,7 +4588,7 @@ func (s *Session) sendRepairBatch(srcLane *laneState, now time.Time, flags []boo
 	if repairLane == nil || int(repairLane.mtu.Load()) < needMTU {
 		repairLane = srcLane
 	}
-	maxRepair := int(repairLane.mtu.Load()) - CoverDataOverhead(s.opts.Cover) - 10
+	maxRepair := int(repairLane.mtu.Load()) - s.wireOverhead() - 10
 	if maxRepair < 32 {
 		return
 	}
@@ -4218,7 +4649,7 @@ func (s *Session) sendRepairPacket(lane *laneState, now time.Time) {
 }
 
 func (s *Session) sendRepairPacketTrack(lane *laneState, now time.Time, fast bool) {
-	maxRepair := int(lane.mtu.Load()) - CoverDataOverhead(s.opts.Cover) - 10
+	maxRepair := int(lane.mtu.Load()) - s.wireOverhead() - 10
 	if maxRepair < 32 {
 		return
 	}
@@ -4329,14 +4760,41 @@ func (s *Session) packQueue(q *[]txItem, dst []byte, items []txItem, limit int) 
 	return dst, items
 }
 
-func (s *Session) packDatagrams(dst []byte, limit int) []byte {
+func (s *Session) maxActiveLanePlain(overhead int) int {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	best := MinSafeDatagram - overhead
+	for _, l := range s.lanes {
+		if l.phase != laneActive {
+			continue
+		}
+		if p := int(l.mtu.Load()) - overhead; p > best {
+			best = p
+		}
+	}
+	return best
+}
+
+func (s *Session) minDatagramNeed() int {
+	s.txQMu.Lock()
+	defer s.txQMu.Unlock()
+	if len(s.dgramQ) == 0 {
+		return 0
+	}
+	it := s.dgramQ[0]
+	return 1 + 4 + 2 + len(it.addr) + 2 + len(it.data)
+}
+
+func (s *Session) packDatagrams(dst []byte, limit, maxPacketLimit, maxSessLimit int) []byte {
 	s.txQMu.Lock()
 	defer s.txQMu.Unlock()
 	for len(s.dgramQ) > 0 {
 		it := s.dgramQ[0]
 		need := 1 + 4 + 2 + len(it.addr) + 2 + len(it.data)
 		if len(dst)+need > limit {
-			if len(dst) > 0 {
+			// Defer to another packet/lane if dst already has data, ACK temporarily shrunk limit,
+			// or a wider-MTU sibling lane can carry this datagram.
+			if len(dst) > 0 || (maxPacketLimit > limit && need <= maxPacketLimit) || (maxSessLimit > maxPacketLimit && need <= maxSessLimit) {
 				break
 			}
 			s.dgramQ[0] = txItem{}
@@ -4405,7 +4863,10 @@ func (s *Session) packStreamsInto(dst []byte, items []txItem, scratch []byte, li
 	if bdpBytes <= 0 {
 		bdpBytes = 512 << 10
 	}
-	perStreamTail := max(256<<10, bdpBytes/max(1, len(order)))
+	// Dynamic 1-BDP tail zone [256 KiB, 2 MiB]: protects EOF stripes whose HARQ RTT
+	// cannot hide behind remaining stream bytes while keeping bulk wire overhead lean.
+	tailZoneBytes := max(256<<10, min(2<<20, bdpBytes))
+	perStreamTail := max(256<<10, tailZoneBytes/max(1, len(order)))
 	totalRemBytes := 0
 	allEOF := true
 	anyStreamTail := false
@@ -4481,7 +4942,7 @@ func (s *Session) packStreamsInto(dst []byte, items []txItem, scratch []byte, li
 	remAfter := totalRemBytes - packedBytes
 	// Dynamic ~1 BDP tail zone (derived from live measured bandwidth * RTT, clamped [256 KiB, 6 MiB]):
 	// protects stripes near EOF whose HARQ round-trip cannot hide behind remaining stream bytes.
-	inTailZone := anyFIN || anyStreamTail || (packedAny && allEOF && remAfter <= bdpBytes)
+	inTailZone := anyFIN || anyStreamTail || (packedAny && allEOF && remAfter <= tailZoneBytes)
 	hasMore := remAfter > 0 || (len(list) > 1 && !anyFIN)
 	return dst, items, packedAny && allInteractive, anyFIN, anyFirstReq, inTailZone, hasMore
 }
@@ -4526,7 +4987,7 @@ func (s *Session) shapePlainPadding(lane *laneState, plain []byte, items []txIte
 	if len(plain) == 0 {
 		return plain
 	}
-	maxPlain := min(MaxPlaintext, int(lane.mtu.Load())-CoverDataOverhead(s.opts.Cover))
+	maxPlain := min(MaxPlaintext, int(lane.mtu.Load())-s.wireOverhead())
 	room := maxPlain - len(plain)
 	if room <= 0 {
 		return plain
@@ -4577,7 +5038,7 @@ func (s *Session) shapePlainPadding(lane *laneState, plain []byte, items []txIte
 	// Drop-Window Pad-Up avoidance: if final wire size falls inside a detected/peer-reported
 	// ISP length drop window, pad past the upper edge automatically (inside AEAD)!
 	if s.dropWin != nil && !lane.isTCP {
-		overhead := CoverDataOverhead(s.opts.Cover)
+		overhead := s.wireOverhead()
 		laneMTU := min(MaxWireDatagram, int(lane.mtu.Load()))
 		if extraPad, _ := s.dropWin.PlanAvoidance(len(plain)+overhead, laneMTU); extraPad > 0 {
 			maxRoom := min(MaxPlaintext, laneMTU-overhead) - len(plain)
@@ -4606,6 +5067,10 @@ func (s *Session) sealAndRecordPacketAppLim(lane *laneState, now time.Time, plai
 	token := lane.token
 	remote := lane.remoteAddr
 	caps := lane.caps
+	plainTx := lane.plainTransport
+	fc := lane.fastQUIC
+	laneMTU := int(lane.mtu.Load())
+	isTCP := lane.isTCP
 	// Refresh DeliveredTime and txBurstStartAt before snapshotting when launching out of an idle gap!
 	if lane.cc.Inflight == 0 || (!lane.cc.LastSentAt.IsZero() && now.Sub(lane.cc.LastSentAt) > 400*time.Millisecond) {
 		lane.cc.DeliveredTime = now
@@ -4616,48 +5081,119 @@ func (s *Session) sealAndRecordPacketAppLim(lane *laneState, now time.Time, plai
 	delivered := lane.cc.DeliveredBytes
 	deliveredTime := lane.cc.DeliveredTime
 	round := lane.cc.Round
-	s.stateMu.Unlock()
 
-	pkt, err := s.crypto.SealDataCovered(s.opts.Cover, wireBuf[:], token, lane.id, pktNum, plain)
-	if err != nil {
-		putWireBuf(wireBuf)
-		return nil, TxPacket{}, false
-	}
-
+	var pkt []byte
+	var wireBytes int
 	var txAt time.Time
-	s.stateMu.Lock()
-	if ackEliciting {
-		txAt = lane.cc.OnPacketSent(now, pktNum, len(pkt))
-		if appLimited {
-			lane.cc.MarkAppLimited()
+	if plainTx {
+		if StdPlainHdrLen+len(plain) > MaxWireDatagram {
+			s.stateMu.Unlock()
+			putWireBuf(wireBuf)
+			return nil, TxPacket{}, false
 		}
-		lane.storeSent(sentSlot{
-			meta: SentPktMeta{
-				PktNum:         pktNum,
-				SentAt:         now,
-				Bytes:          len(pkt),
-				DeliveredAtSnd: delivered,
-				DeliveredTime:  deliveredTime,
-				Round:          round,
-				AppLimited:     appLimited,
-				HasFecSource:   hasFec,
-				FastFec:        fastFec,
-				FecSymID:       symID,
-			},
-			items:    items,
-			hadItems: hadReliable || len(items) > 0,
-		})
+		be.PutUint32(wireBuf[0:StdPlainHdrLen], uint32(pktNum))
+		copy(wireBuf[StdPlainHdrLen:], plain)
+		outLen := StdPlainHdrLen + len(plain)
+		if !isTCP && s.server {
+			// Server->Client uses 18B Client DCID: pad near-full bulk/FEC datagrams (1..16B short due to
+			// FEC headroom) with FramePadding (0x00) to exact quic-go maxPayloadSizeEstimate so Short Header
+			// size == maxSize and native UDP GSO fires! Client->Server uses 4B Server DCID (no padding waste).
+			fullPlain := int(lane.mtu.Load()) - StdQUICWireOverhead
+			if len(plain) >= 900 && len(plain) < fullPlain && fullPlain-len(plain) <= 16 && StdPlainHdrLen+fullPlain <= MaxWireDatagram {
+				clear(wireBuf[outLen : StdPlainHdrLen+fullPlain])
+				outLen = StdPlainHdrLen + fullPlain
+			}
+		}
+		pkt = wireBuf[:outLen]
+		if isTCP {
+			wireBytes = len(pkt) + 24
+		} else if s.server {
+			wireBytes = len(pkt) + StdQUICWireOverhead - StdPlainHdrLen
+		} else {
+			// Client->Server: 1B flags + 4B Server DCID + 2B PN + 3B DATAGRAM hdr + 16B AEAD = 26B
+			wireBytes = len(pkt) + 26
+		}
+		// Plain transport performs no AEAD here; record under the same lock to halve mutex traffic!
+		if ackEliciting {
+			txAt = lane.cc.OnPacketSent(now, pktNum, wireBytes)
+			if appLimited {
+				lane.cc.MarkAppLimited()
+			}
+			lane.storeSent(sentSlot{
+				meta: SentPktMeta{
+					PktNum:         pktNum,
+					SentAt:         now,
+					Bytes:          wireBytes,
+					DeliveredAtSnd: delivered,
+					DeliveredTime:  deliveredTime,
+					Round:          round,
+					AppLimited:     appLimited,
+					HasFecSource:   hasFec,
+					FastFec:        fastFec,
+					FecSymID:       symID,
+				},
+				items:    items,
+				hadItems: hadReliable || len(items) > 0,
+			})
+		} else {
+			lane.storeSent(sentSlot{
+				meta: SentPktMeta{
+					PktNum: pktNum,
+					SentAt: now,
+					Bytes:  wireBytes,
+					Acked:  true,
+				},
+			})
+		}
+		s.stateMu.Unlock()
 	} else {
-		lane.storeSent(sentSlot{
-			meta: SentPktMeta{
-				PktNum: pktNum,
-				SentAt: now,
-				Bytes:  len(pkt),
-				Acked:  true,
-			},
-		})
+		s.stateMu.Unlock()
+		var err error
+		if fc != nil {
+			pkt, err = fc.SealDatagram(wireBuf[:], pktNum, plain, laneMTU)
+		} else {
+			pkt, err = s.crypto.SealDataCovered(s.opts.Cover, wireBuf[:], token, lane.id, pktNum, plain)
+		}
+		if err != nil {
+			putWireBuf(wireBuf)
+			return nil, TxPacket{}, false
+		}
+		wireBytes = len(pkt)
+
+		s.stateMu.Lock()
+		if ackEliciting {
+			txAt = lane.cc.OnPacketSent(now, pktNum, wireBytes)
+			if appLimited {
+				lane.cc.MarkAppLimited()
+			}
+			lane.storeSent(sentSlot{
+				meta: SentPktMeta{
+					PktNum:         pktNum,
+					SentAt:         now,
+					Bytes:          wireBytes,
+					DeliveredAtSnd: delivered,
+					DeliveredTime:  deliveredTime,
+					Round:          round,
+					AppLimited:     appLimited,
+					HasFecSource:   hasFec,
+					FastFec:        fastFec,
+					FecSymID:       symID,
+				},
+				items:    items,
+				hadItems: hadReliable || len(items) > 0,
+			})
+		} else {
+			lane.storeSent(sentSlot{
+				meta: SentPktMeta{
+					PktNum: pktNum,
+					SentAt: now,
+					Bytes:  wireBytes,
+					Acked:  true,
+				},
+			})
+		}
+		s.stateMu.Unlock()
 	}
-	s.stateMu.Unlock()
 
 	tp := TxPacket{Data: pkt, To: remote}
 	if caps.HasTxTime && !txAt.IsZero() {
@@ -4674,13 +5210,28 @@ func (s *Session) writePreparedBatch(lane *laneState, pkts []TxPacket) {
 	sock := lane.socket
 	caps := lane.caps
 	railSend := lane.railSend
+	railSendBatch := lane.railSendBatch
+	plainTx := lane.plainTransport
+	isTCP := lane.isTCP
 	s.stateMu.Unlock()
 
 	var totalBytes uint64
-	for i := range pkts {
-		totalBytes += uint64(len(pkts[i].Data))
+	extraPerPkt := uint64(0)
+	if plainTx {
+		if isTCP {
+			extraPerPkt = 24
+		} else if s.server {
+			extraPerPkt = uint64(StdQUICWireOverhead - StdPlainHdrLen)
+		} else {
+			extraPerPkt = 26
+		}
 	}
-	if railSend != nil {
+	for i := range pkts {
+		totalBytes += uint64(len(pkts[i].Data)) + extraPerPkt
+	}
+	if railSendBatch != nil {
+		_ = railSendBatch(pkts)
+	} else if railSend != nil {
 		for i := range pkts {
 			_ = railSend(pkts[i].Data)
 		}
@@ -4857,7 +5408,7 @@ func (s *Session) checkDPLPMTUD(now time.Time) {
 			if l.wideProbeTok == 0 {
 				l.wideProbeTok = randomUint64()
 			}
-			padW := l.wideProbeSize - CoverDataOverhead(s.opts.Cover) - 11
+			padW := l.wideProbeSize - s.wireOverhead() - 11
 			if padW > 0 {
 				probes = append(probes, struct {
 					laneID uint32
@@ -4870,7 +5421,7 @@ func (s *Session) checkDPLPMTUD(now time.Time) {
 			if l.midProbeTok == 0 {
 				l.midProbeTok = randomUint64()
 			}
-			padM := l.midProbeSize - CoverDataOverhead(s.opts.Cover) - 11
+			padM := l.midProbeSize - s.wireOverhead() - 11
 			if padM > 0 {
 				probes = append(probes, struct {
 					laneID uint32
@@ -5204,27 +5755,19 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 					sn.CC.updateCruiseRate()
 				}
 			}
-		} else if winDecided >= 60 && ((winLoss >= pClean+0.10 && sumPaceNow > physWire*1.25) || (pClean >= 0.25 && winLoss >= pClean+0.12 && sumPaceNow > physWire*1.15)) {
+		} else if winDecided >= 60 && winLoss >= pClean+0.10 && sumPaceNow > physWire*1.25 {
 			// Excess loss spike above baseline random loss while pacing above estimated wire capacity ->
 			// clamp gently onto physWire to avoid shaper-overflow feedback at any link speed.
 			mult = 1.06
 		} else if aggBwMax < initAggBps*0.5 {
 			// Still ramping below half of initial rate with no queue/overshoot -> do not throttle startup.
 			skipAggCeil = true
-		} else if (!queueRecentlySeen || (winLoss < 0.12 && winTxRate >= sumPaceNow*0.70)) && queuedLanes == 0 && maxLaneQ < 12*time.Millisecond && pClean < 0.25 && winLoss < pClean+0.08 {
-			// Zero-queue, steady low/moderate-loss path -> brisk Startup / ProbeBW discovery headroom
-			// without multi-path over-summation smashing into shallow peering buffers.
+		} else if (!queueRecentlySeen || (winLoss < 0.12 && winTxRate >= sumPaceNow*0.70)) && queuedLanes == 0 && maxLaneQ < 12*time.Millisecond && winLoss < pClean+0.08 {
+			// Smooth continuous zero-queue conservation ceiling (no hard loss-tier cliffs).
 			if startupLanes >= 2 {
-				mult = 1.45
+				mult = max(1.30, 1.45-0.40*pClean)
 			} else {
-				mult = 1.28
-			}
-		} else if pClean >= 0.25 {
-			// High baseline random-loss path -> scale-invariant moderate headroom without over-driving shapers.
-			if startupLanes >= 2 {
-				mult = 1.30
-			} else {
-				mult = 1.25
+				mult = max(1.22, 1.28-0.15*pClean)
 			}
 		} else {
 			// Shallow bottleneck buffer recently observed -> conservative 1.25x ceiling.
@@ -5367,17 +5910,19 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 						c.updateFecForRandomLoss()
 					}
 				}
-			} else if activeNonIdle > 0 && freshDecided >= 35 && freshDeliv > 0 &&
-				freshLoss >= 0.22 && probeCapUsed > freshDeliv*1.18 && s.sharedCapReprobes < 1 {
+			} else if activeNonIdle > 0 && freshDecided >= 35 && freshDeliv > 0 && s.sharedCapReprobes < 1 &&
+				((freshLoss >= 0.22 && probeCapUsed > freshDeliv*1.18) ||
+					(freshLoss > maxLockLoss && freshLoss < s.sharedCapStartLoss*0.60)) {
 				probeOutcome = "reprobe"
 				s.sharedCapReprobes++
-				// Burst-bucket trap: startDeliv was inflated by initial ISP burst allowance -> re-probe once at 0.76*freshDeliv.
+				// Either burst-bucket trap (startDeliv inflated by ISP burst) OR partial policer relief
+				// (loss fell >40% when cutting rate, so link is rate-dependent, NOT random loss!) -> re-probe once.
 				beginCapProbe(freshDeliv, freshLoss)
 			} else if activeNonIdle > 0 && freshDecided >= 45 && freshLoss > maxLockLoss &&
-				(freshLoss >= s.sharedCapStartLoss*0.55 || (freshDecided >= 75 && freshDeliv >= s.sharedCapStartDeliv*0.50)) {
+				freshLoss >= s.sharedCapStartLoss*0.60 {
 				probeOutcome = "random"
 				s.sharedCapReprobes = 0
-				// Pure post-cut loss stayed high after cutting pacing -> non-hard-policer (random/RED loss).
+				// Pure post-cut loss stayed rate-independent (>=60% of startLoss) after cutting pacing -> random/RED loss.
 				s.sharedCapProvenRandom = true
 				for _, sn := range snaps {
 					if sn.Active && sn.CC != nil {
@@ -5442,13 +5987,11 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 				}
 			}
 		}
-		climbDelay := 850 * time.Millisecond
-		if s.sharedCapClimbStreak == 1 {
-			climbDelay = max(550*time.Millisecond, maxSRTT*3)
-		}
+		climbDelay := max(500*time.Millisecond, maxSRTT*2)
 		if activeNonIdle > 0 && accDt >= 0.35 && (accDecided >= 40 || winDecided >= 40) {
-			severeOvershoot := winDecided >= 40 && winLoss >= baseRand+0.20 && winExactDeliv > 0 && accTxRate >= s.sharedCapBps*0.55
-			if severeOvershoot || (accDecided >= 50 && accLoss >= baseRand+0.045 && accTxRate >= s.sharedCapBps*0.60 && accDelivRate > 0 && now.Sub(s.sharedCapLastAdjustAt) >= 450*time.Millisecond) {
+			adjustReady := now.Sub(s.sharedCapLastAdjustAt) >= max(450*time.Millisecond, maxSRTT*2)
+			severeOvershoot := adjustReady && winDecided >= 40 && winLoss >= baseRand+0.20 && winExactDeliv > 0 && accTxRate >= s.sharedCapBps*0.55
+			if severeOvershoot || (adjustReady && accDecided >= 50 && accLoss >= baseRand+0.045 && accTxRate >= s.sharedCapBps*0.60 && accDelivRate > 0) {
 				obsDeliv := max(accDelivRate, winExactDeliv)
 				// Physics discriminator (Hard Token-Bucket Policer vs Elastic Soft-RED/AQM Link):
 				// On a true hard policer at cap C, sending R > C yields FLAT delivery D(R) <= C*(1-baseRand).
@@ -5561,13 +6104,13 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 					accTxRate >= s.sharedCapBps*0.75 && accDelivRate >= s.sharedCapBps*(1.0-baseRand)*0.70 {
 					if accLoss <= baseRand+0.030 && now.Sub(s.sharedCapLastAdjustAt) >= climbDelay {
 						canClimb = true
-						mult = 1.06
-						if s.sharedCapClimbStreak == 1 || s.sharedCapClimbStreak >= 3 {
-							mult = 1.08
+						mult = 1.08
+						if s.sharedCapClimbStreak >= 2 {
+							mult = 1.12
 						}
-					} else if accLoss < baseRand+0.045 && now.Sub(s.sharedCapLastAdjustAt) >= max(1500*time.Millisecond, climbDelay) {
+					} else if accLoss < baseRand+0.045 && now.Sub(s.sharedCapLastAdjustAt) >= max(1200*time.Millisecond, climbDelay*2) {
 						canClimb = true
-						mult = 1.05
+						mult = 1.06
 					}
 				}
 				if canClimb {
@@ -5634,11 +6177,9 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 		winExactDeliv >= float64(minLaneRateBytes*max(1, activeNonIdle)) &&
 		winLoss >= 0.25 && sumPaceNow > winExactDeliv*1.45 {
 		s.sharedCapStreak++
-		needStreak := 2
-		if winLoss >= 0.45 && sumPaceNow > winExactDeliv*2.0 {
-			needStreak = 1
-		}
-		if s.sharedCapStreak >= needStreak {
+		// Always require at least 2 consecutive coordinator ticks (~320ms) of sustained
+		// overflow before stepping all lanes down (prevents 1-tick transient misfires).
+		if s.sharedCapStreak >= 2 {
 			s.sharedCapReprobes = 0
 			beginCapProbe(winExactDeliv, winLoss)
 		}
@@ -5747,7 +6288,7 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 	// (b) the user explicitly configured -rotate <interval> > 0!
 	// On non-QoS ECMP networks, clean ~0%-loss winner lanes stay PINNED indefinitely!
 	proactiveArmed := s.opts.RotateInterval > 0 || s.qosProf.HasObservedThrottle()
-	if rotateID == 0 && proactiveArmed && !anyLossy && !dec.SharedBottleneck && !s.sharedCapActive && s.sharedCapBps == 0 && !s.server && s.dialClientUDP != nil && canRotate {
+	if rotateID == 0 && proactiveArmed && !anyLossy && !dec.SharedBottleneck && !s.sharedCapActive && s.sharedCapBps == 0 && !s.server && s.canDialClientLanes() && canRotate {
 		if s.qosProf.HasObservedThrottle() && byteHeavyID != 0 {
 			rotateID = byteHeavyID
 			s.qosProf.RecordCleanRotation()
@@ -5787,7 +6328,7 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 	targetLanes := s.desiredLaneCount()
 	replenish := false
 	var replenishFam int
-	if rotateID == 0 && !s.server && s.dialClientUDP != nil && liveCnt < targetLanes && now.Sub(s.lastReplenishAt) >= 3*time.Second {
+	if rotateID == 0 && !s.server && s.canDialClientLanes() && liveCnt < targetLanes && now.Sub(s.lastReplenishAt) >= 3*time.Second {
 		s.lastReplenishAt = now
 		replenish = true
 		replenishFam = s.preferredDialFamilyLocked(0)
@@ -5859,7 +6400,7 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 				// Dead/blackholed lane on server: evict locally & rescue unacked items immediately!
 				s.retireLaneLocal(rotateID, 300*time.Millisecond)
 			}
-		} else if s.dialClientUDP != nil {
+		} else if s.canDialClientLanes() {
 			port := s.nextServerPort()
 			go s.joinNewLane(port, rotateID, rotatePreferFam)
 		}

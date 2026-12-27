@@ -117,7 +117,7 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.StringVar(&b.alternate, "alternate", "", "optional second address family endpoint for dual-stack")
 	fs.StringVar(&b.reality, "reality", "", "optional Rill/3 REALITY TCP server endpoint for UDP-block survival & aggregation")
 	fs.StringVar(&b.tcpRail, "tcp-rail", "auto", "REALITY TCP rail mode when -reality is set: off, auto, or always")
-	fs.StringVar(&b.sni, "sni", "www.apple.com", "Rill/3 mimic QUIC / REALITY TLS 1.3 SNI hostname")
+	fs.StringVar(&b.sni, "sni", "www.apple.com", "standard QUIC / REALITY TLS 1.3 SNI hostname")
 	fs.BoolVar(&b.noRacing, "no-racing", false, "disable 0-RTT dual-lane speculative first-flight packet racing")
 	fs.StringVar(&b.listen, "listen", "127.0.0.1:18780", "local mixed proxy listen address")
 	fs.BoolVar(&b.allowLAN, "lan", false, "allow binding non-loopback listen addresses (e.g. 0.0.0.0:18780)")
@@ -131,7 +131,7 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.Float64Var(&b.fecMin, "fec-min", 0, "minimum sliding-window RLNC FEC ratio (0..0.35)")
 	fs.BoolVar(&b.noFec, "no-fec", false, "disable sliding-window RLNC FEC")
 	fs.StringVar(&b.cipher, "cipher", "auto", "cipher: auto, aes, or chacha")
-	fs.StringVar(&b.cover, "cover", "mimic", "outer protocol cover: mimic (Chrome QUIC + ML-KEM-768), webrtc, raw, or auto")
+	fs.StringVar(&b.cover, "cover", "quic", "outer protocol stack: quic (standard RFC 9000/9001/9221 quic-go + TLS 1.3 ML-KEM-768), auto, webrtc, or raw (mimic accepted as alias)")
 	fs.StringVar(&b.stealth, "stealth", "standard", "traffic shaping level: off, standard, or high")
 	fs.BoolVar(&b.elastic, "elastic", false, "elastic lazy lane scaling (1-2 lanes idle, scales on demand)")
 	fs.BoolVar(&b.fastOpen, "fast-open", false, "optimistically reply before upstream connect confirmation (0-RTT)")
@@ -689,7 +689,7 @@ func applyConfigDefaults(cfg *rill.ClientConfig) {
 		cfg.MaxMbps = 1000
 	}
 	if cfg.Cover == "" {
-		cfg.Cover = "mimic"
+		cfg.Cover = "quic"
 	}
 	if cfg.SNI == "" {
 		cfg.SNI = "www.apple.com"

@@ -22,11 +22,12 @@ import (
 //    receiver re-framing when NIC GRO/LRO merges TCP segments on the path!
 
 const (
-	tcpFlagFIN byte = 1 << 0
-	tcpFlagSYN byte = 1 << 1
-	tcpFlagRST byte = 1 << 2
-	tcpFlagPSH byte = 1 << 3
-	tcpFlagACK byte = 1 << 4
+	tcpFlagFIN            byte = 1 << 0
+	tcpFlagSYN            byte = 1 << 1
+	tcpFlagRST            byte = 1 << 2
+	tcpFlagPSH            byte = 1 << 3
+	tcpFlagACK            byte = 1 << 4
+	tlsRecApplicationData byte = 0x17
 )
 
 // FakeTCPSegment is a parsed TCP header + payload (network byte order on wire).

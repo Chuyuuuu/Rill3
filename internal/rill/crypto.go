@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	randv2 "math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -119,8 +120,12 @@ type Identity struct {
 	LocalPriv ed25519.PrivateKey
 	LocalPub  ed25519.PublicKey
 	PeerPub   ed25519.PublicKey
+	PSK       string
 	ObfsKey   [32]byte
 	HPBlock   cipher.Block
+
+	tlsCertMu sync.Mutex
+	tlsCerts  map[string][]byte // cached self-signed X.509 DER cert per SNI for standard TLS 1.3
 }
 
 // LoadIdentity loads client/server Ed25519 certificates and private key from dir.
@@ -293,6 +298,7 @@ func NewIdentityFromKeys(server bool, localPriv ed25519.PrivateKey, peerPub ed25
 		LocalPriv: localPriv,
 		LocalPub:  localPub,
 		PeerPub:   peerPub,
+		PSK:       psk,
 		ObfsKey:   obfs,
 		HPBlock:   blk,
 	}, nil
@@ -886,4 +892,9 @@ func randomUint32() uint32 {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return be.Uint32(b[:])
+}
+
+// fastRandomUint32 uses Go's lock-free OS-seeded ChaCha8 PRNG for non-secret hot-path jitter.
+func fastRandomUint32() uint32 {
+	return randv2.Uint32()
 }

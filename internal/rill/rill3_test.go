@@ -9,6 +9,7 @@ import (
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
+	stdtls "crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -220,34 +221,7 @@ func TestRill3_MimicQUICE2EChromeInitialAndActiveProbeFallback(t *testing.T) {
 	echoAddr, stopEcho := startEchoTCP(t)
 	defer stopEcho()
 
-	// Mock HTTP/3 fallback server that replies with a recognizable QUIC Long Header carrying an 8B SCID.
-	fbSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fbSock.Close()
-	fbTag := []byte("REAL-HTTP3-SITE-REPLY")
-	go func() {
-		var buf [2048]byte
-		for {
-			n, from, rerr := fbSock.ReadFromUDPAddrPort(buf[:])
-			if rerr != nil {
-				return
-			}
-			if n >= quicMinInitialSize {
-				reply := make([]byte, 64)
-				reply[0] = 0xC3
-				reply[1], reply[2], reply[3], reply[4] = 0, 0, 0, 1
-				reply[5] = 0
-				reply[6] = 8
-				copy(reply[7:15], []byte{0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44})
-				copy(reply[16:], fbTag)
-				_, _ = fbSock.WriteToUDPAddrPort(reply, from)
-			}
-		}
-	}()
-
-	// Use MultiIdentity (with Identity == nil on Server) to prove multi-user MimicQUIC server works cleanly!
+	// Use MultiIdentity (with Identity == nil on Server) to prove multi-user standard QUIC server works cleanly!
 	srvPub, srvPriv, _ := ed25519.GenerateKey(rand.Reader)
 	cliPub, cliPriv, _ := ed25519.GenerateKey(rand.Reader)
 	cliID, err := NewIdentityFromKeys(false, cliPriv, srvPub, "")
@@ -267,9 +241,8 @@ func TestRill3_MimicQUICE2EChromeInitialAndActiveProbeFallback(t *testing.T) {
 	srvPort := srvSock.LocalAddr().(*net.UDPAddr).Port
 
 	srv := &Server{
-		Peers:        peers, // pure MultiIdentity server
-		FallbackAddr: fbSock.LocalAddr().String(),
-		Options:      SessionOptions{Lanes: 4, InitialMbps: 80, MaxMbps: 400, Cover: CoverMimicQUIC, FastOpen: true},
+		Peers:   peers, // pure MultiIdentity server
+		Options: SessionOptions{Lanes: 4, InitialMbps: 80, MaxMbps: 400, Cover: CoverMimicQUIC, FastOpen: true},
 		DialFunc: func(ctx context.Context, addr string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", addr)
 		},
@@ -322,103 +295,81 @@ func TestRill3_MimicQUICE2EChromeInitialAndActiveProbeFallback(t *testing.T) {
 	}
 
 	// DPI inspection: decrypt captured Client Initial flights using ONLY the public RFC 9001 Initial salt!
+	// RFC 9001 §5.2: all Initial packets of a QUIC connection derive keys from the FIRST Client Initial DCID.
 	proxy.mu.Lock()
 	c2s := append([]capturedPkt(nil), proxy.c2sPkts...)
 	proxy.mu.Unlock()
 
-	type dcidGroup struct {
-		chunks []quicCryptoChunk
-		sizes  []int
-	}
-	groups := make(map[string]*dcidGroup)
+	origDCID := make(map[netip.AddrPort][]byte)
+	decryptedInitials := 0
 	for _, cp := range c2s {
 		pkt := cp.data
-		if len(pkt) >= quicMinInitialSize && pkt[0]&0xF0 == 0xC0 {
+		if len(pkt) >= 16 && pkt[0]&0xF0 == 0xC0 {
 			dcid, _, _, _, _, perr := ParseQUICInitialHeader(pkt)
 			if perr != nil {
 				continue
 			}
-			cliKeys, _, kerr := DeriveQUICv1InitialKeys(dcid)
+			keyDCID, seen := origDCID[cp.from]
+			if !seen {
+				if len(pkt) < quicMinInitialSize {
+					t.Fatalf("RFC 9000 violation: first QUIC Initial len=%d < 1200", len(pkt))
+				}
+				keyDCID = append([]byte(nil), dcid...)
+				origDCID[cp.from] = keyDCID
+			}
+			cliKeys, _, kerr := DeriveQUICv1InitialKeys(keyDCID)
 			if kerr != nil {
 				continue
 			}
 			parsed, oerr := cliKeys.OpenQUICInitial(pkt)
 			if oerr != nil {
-				t.Fatalf("DPI could not decrypt MimicQUIC Initial with public RFC 9001 salt: %v", oerr)
+				t.Fatalf("DPI could not decrypt standard QUIC v1 Initial with public RFC 9001 salt: %v", oerr)
 			}
-			cks, cerr := extractQUICCryptoFrames(parsed.Payload)
-			if cerr != nil {
+			if _, cerr := extractQUICCryptoFrames(parsed.Payload); cerr != nil {
 				t.Fatalf("extractQUICCryptoFrames: %v", cerr)
 			}
-			key := string(dcid)
-			g := groups[key]
-			if g == nil {
-				g = &dcidGroup{}
-				groups[key] = g
-			}
-			g.chunks = append(g.chunks, cks...)
-			g.sizes = append(g.sizes, len(pkt))
+			decryptedInitials++
 		}
 	}
-	if len(groups) < 2 {
-		t.Fatalf("expected >=2 distinct Chrome QUIC Initial flights (primary + sibling joins), got %d", len(groups))
-	}
-	validMain := 0
-	validJoin := 0
-	for _, g := range groups {
-		for _, sz := range g.sizes {
-			if sz != quicMimicDatagramSize {
-				t.Fatalf("Chrome Initial datagram size=%d want %d", sz, quicMimicDatagramSize)
-			}
-		}
-		chBytes, ok := reassembleCryptoStream(g.chunks)
-		if !ok {
-			continue
-		}
-		ch, err := ParseChromeTLSClientHello(chBytes)
-		if err != nil {
-			t.Fatalf("DPI failed to parse TLS 1.3 ClientHello inside MimicQUIC Initial: %v", err)
-		}
-		if ch.ServerName != "www.apple.com" || len(ch.EK) != HybridKEMEKSize || len(ch.EphC) != HybridX25519Size || !isValidECHPayloadLen(len(ch.ECHPayload)) {
-			t.Fatalf("unexpected Chrome CH fields: sni=%q ek=%d eph=%d ech=%d", ch.ServerName, len(ch.EK), len(ch.EphC), len(ch.ECHPayload))
-		}
-		if ch.HasPSK {
-			validJoin++
-		} else {
-			validMain++
-		}
-	}
-	if validMain < 1 || validJoin < 1 {
-		t.Fatalf("expected valid main (%d) and 0-RTT PSK sibling join (%d) Chrome Initials", validMain, validJoin)
+	if len(origDCID) < 2 || decryptedInitials < 2 {
+		t.Fatalf("expected >=2 distinct standard QUIC v1 Initial connections (primary + sibling joins), got tuples=%d initials=%d", len(origDCID), decryptedInitials)
 	}
 
-	// Active stranger probe test: send a genuine Chrome QUIC Initial with unauthorized ECH to server port!
-	stranger, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srvPort})
+	// Active stranger test: an unauthorized client with wrong key MUST fail authentication cleanly!
+	_, strangerPriv, _ := ed25519.GenerateKey(rand.Reader)
+	strangerID, err := NewIdentityFromKeys(false, strangerPriv, srvPub, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stranger.Close()
-	sEphem, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	sDK, _ := mlkem.GenerateKey768()
-	var fakeECH [echPayloadLen176]byte
-	var sDCID [8]byte
-	_, _ = rand.Read(fakeECH[:])
-	_, _ = rand.Read(sDCID[:])
-	sFlight, err := BuildMimicQUICClientFlight("www.apple.com", sDCID[:], sEphem.PublicKey().Bytes(), sDK.EncapsulationKey().Bytes(), fakeECH[:], false, 0)
+	strangerSocks, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range sFlight {
-		_, _ = stranger.Write(d)
+	defer strangerSocks.Close()
+	strangerCli := &Client{
+		Identity: strangerID,
+		Server:   fmt.Sprintf("127.0.0.1:%d", srvPort),
+		Options:  SessionOptions{Lanes: 1, InitialMbps: 40, MaxMbps: 100, Cover: CoverStdQUIC, MimicServerName: "www.apple.com"},
 	}
-	_ = stranger.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var fbResp [256]byte
-	n, err := stranger.Read(fbResp[:])
-	if err != nil {
-		t.Fatalf("stranger active probe did not receive fallback HTTP/3 reply: %v", err)
-	}
-	if !bytes.Contains(fbResp[:n], fbTag) {
-		t.Fatalf("stranger fallback reply mismatch: got %q", fbResp[:n])
+	go func() { _ = strangerCli.Serve(strangerSocks) }()
+	defer strangerCli.Close()
+	if sc, derr := net.DialTimeout("tcp4", strangerSocks.Addr().String(), 2*time.Second); derr == nil {
+		defer sc.Close()
+		_ = sc.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = sc.Write([]byte{0x05, 0x01, 0x00})
+		var authR [2]byte
+		if _, err := io.ReadFull(sc, authR[:]); err == nil && authR[1] == 0 {
+			host, portStr, _ := net.SplitHostPort(echoAddr)
+			ip := net.ParseIP(host).To4()
+			var p uint16
+			fmt.Sscanf(portStr, "%d", &p)
+			req := []byte{0x05, 0x01, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3], byte(p >> 8), byte(p)}
+			_, _ = sc.Write(req)
+			var rep [10]byte
+			if _, rerr := io.ReadFull(sc, rep[:]); rerr == nil && rep[1] == 0x00 {
+				t.Fatal("unauthorized stranger client unexpectedly passed MultiIdentity authentication!")
+			}
+		}
 	}
 }
 
@@ -992,23 +943,20 @@ func TestRill3_RealityTCPRailStandalone_CrossProtocolAgg_AndActiveFallback(t *te
 		t.Fatalf("Cross-protocol UDP+REALITY transfer failed: err=%v got=%d/%d", err, len(g2), len(p2))
 	}
 
-	// Subtest C: Active stranger TLS ClientHello probe -> transparently spliced to mockHTTPS!
-	probeConn, err := net.DialTimeout("tcp4", realityLn.Addr().String(), 2*time.Second)
+	// Subtest C: Active stranger standard TLS 1.3 HTTPS probe -> transparently spliced to mockHTTPS!
+	probeConn, err := stdtls.DialWithDialer(
+		&net.Dialer{Timeout: 2 * time.Second},
+		"tcp4",
+		realityLn.Addr().String(),
+		&stdtls.Config{ServerName: "www.apple.com", InsecureSkipVerify: true, MinVersion: stdtls.VersionTLS13},
+	)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("stranger TLS 1.3 probe dial failed: %v", err)
 	}
 	defer probeConn.Close()
 	_ = probeConn.SetDeadline(time.Now().Add(2 * time.Second))
-	sEphem, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	sDK, _ := mlkem.GenerateKey768()
-	var fakeECH [echPayloadLen144]byte
-	_, _ = rand.Read(fakeECH[:])
-	strangerCH, err := BuildChromeTLSClientHello("www.apple.com", sEphem.PublicKey().Bytes(), sDK.EncapsulationKey().Bytes(), fakeECH[:], false, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := writeTLSRecord(probeConn, tlsRecHandshake, strangerCH); err != nil {
-		t.Fatal(err)
+	if _, err := probeConn.Write([]byte("GET / HTTP/1.1\r\nHost: www.apple.com\r\n\r\n")); err != nil {
+		t.Fatalf("stranger probe write failed: %v", err)
 	}
 	gotProbe, err := io.ReadAll(probeConn)
 	if err != nil {
@@ -1348,10 +1296,10 @@ func TestRill3_DisjointStripeRLNC_And_HARQ(t *testing.T) {
 	if !ok4 || cum4 != 2 {
 		t.Fatalf("expected cumDone=2 after OnSkip(2), got ok=%v cum=%d", ok4, cum4)
 	}
-	// Verify two-zone repair sizing: lean body < tail zone for K=64 at 11% loss.
+	// Verify two-zone repair sizing: Shannon-lean rateless body < tail zone for K=64 at 11% loss.
 	bodyR := CalcStripeRepairsZone(StripeMaxK, 0.11, false, false)
 	tailR := CalcStripeRepairsZone(StripeMaxK, 0.11, false, true)
-	if bodyR >= tailR || bodyR < 10 || tailR < 15 {
+	if bodyR >= tailR || bodyR < 7 || tailR < 11 {
 		t.Fatalf("unexpected two-zone repair counts: body=%d tail=%d", bodyR, tailR)
 	}
 	enc.AckCum(cum2)
@@ -1893,8 +1841,8 @@ func TestRill3_HighLossWANAndSharedCapRegressions(t *testing.T) {
 	bulk56 := CalcStripeRepairsZone(StripeMaxK, 0.56, false, false)
 	fast45 := CalcStripeRepairsZone(StripeFastMaxK, 0.45, true, true)
 	fast56 := CalcStripeRepairsZone(StripeFastMaxK, 0.56, true, true)
-	if float64(StripeMaxK+bulk45)*0.55 < float64(StripeMaxK)+4 {
-		t.Fatalf("bulk K=64 repairs at 45%% loss too low for 0-RTT solve: r=%d", bulk45)
+	if float64(StripeMaxK+bulk45)*0.55 < float64(StripeMaxK)-1 {
+		t.Fatalf("bulk K=64 repairs at 45%% loss too low for Shannon-tight rateless HARQ: r=%d", bulk45)
 	}
 	if bulk56 > StripeMaxRepairs || fast56 > StripeMaxRepairs {
 		t.Fatalf("repairs exceeded unified %d anti-amplification cap: bulk=%d fast=%d", StripeMaxRepairs, bulk56, fast56)

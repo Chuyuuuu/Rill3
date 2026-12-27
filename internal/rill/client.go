@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	mtls "github.com/metacubex/tls"
 )
 
 // ParsePortSpec parses port lists like "2053", "2053,2054,2055", or "20000-20031".
@@ -65,8 +67,9 @@ type Client struct {
 	closed      bool
 	mu          sync.Mutex
 	session     *Session
-	dialing     *clientDial
-	laneDialSeq atomic.Uint32
+	dialing      *clientDial
+	laneDialSeq  atomic.Uint32
+	tlsSessCache mtls.ClientSessionCache
 
 	// Active SOCKS5 UDP ASSOCIATE local relays keyed by flowID.
 	udpMu    sync.RWMutex
@@ -275,23 +278,28 @@ func (c *Client) handshakeSession() (*Session, error) {
 		return c.DialRealitySession(c.RealityAddr)
 	}
 
-	// CoverMimicQUIC (true RFC 9001 Chrome QUIC v1 + ML-KEM-768 + ECH) or top rung of CoverAuto.
-	if c.Options.Cover == CoverMimicQUIC {
-		sess, err := c.handshakeMimicQUIC(6)
+	// Standard RFC 9000/9001/9221 quic-go + Go crypto/tls TLS 1.3 (X25519MLKEM768) stack.
+	if c.Options.Cover.IsStandardQUIC() {
+		hasTCPFallback := c.RealityAddr != "" && !strings.EqualFold(c.TCPMode, "off")
+		attempts := 6
+		attemptTimeout := 4 * time.Second
+		if hasTCPFallback {
+			// Bound total QUIC wait to ~4s when TLS TCP fallback is configured so SOCKS5/HTTP
+			// connect deadlines (20s) never expire before TCP fallback takes over!
+			attempts = 2
+			attemptTimeout = 2 * time.Second
+		} else if c.Options.Cover == CoverAuto {
+			attempts = 3
+		}
+		sess, err := c.handshakeStdQUIC(attempts, attemptTimeout)
 		if err == nil {
 			c.maybeStartRealityRail(sess)
 			return sess, nil
 		}
-		if c.RealityAddr != "" && !strings.EqualFold(c.TCPMode, "off") {
+		if hasTCPFallback {
 			return c.DialRealitySession(c.RealityAddr)
 		}
 		return nil, err
-	}
-	if c.Options.Cover == CoverAuto {
-		if sess, err := c.handshakeMimicQUIC(2); err == nil {
-			c.maybeStartRealityRail(sess)
-			return sess, nil
-		}
 	}
 
 	ephem, err := ecdh.X25519().GenerateKey(randReader)
@@ -661,17 +669,19 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 		}()
 		return
 	}
-	// "auto" mode: monitor UDP health and seamlessly attach a genuine kernel TLS 1.3 REALITY TCP
-	// rail if UDP lanes suffer severe policing or blackhole (zero interruption to active streams!).
+	// "auto" mode: continuously monitor UDP health and seamlessly attach (and reconnect if dropped)
+	// a standard Go crypto/tls TLS 1.3 TCP rail if UDP lanes suffer severe policing or blackhole.
 	go func() {
 		tick := time.NewTicker(1 * time.Second)
 		defer tick.Stop()
 		degradedTicks := 0
+		backoff := time.Second
+		var nextTryAt time.Time
 		for {
 			select {
 			case <-sess.Context().Done():
 				return
-			case <-tick.C:
+			case now := <-tick.C:
 				sess.stateMu.Lock()
 				hasTCP := false
 				udpActive := 0
@@ -691,16 +701,22 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 				}
 				sess.stateMu.Unlock()
 				if hasTCP {
-					return
+					degradedTicks = 0
+					backoff = time.Second
+					continue
 				}
 				if udpActive == 0 || severe {
 					degradedTicks++
 				} else {
 					degradedTicks = 0
 				}
-				if degradedTicks >= 3 {
+				if degradedTicks >= 3 && (nextTryAt.IsZero() || !now.Before(nextTryAt)) {
 					if _, err := c.AttachRealityRail(sess, c.RealityAddr); err == nil {
-						return
+						backoff = time.Second
+						nextTryAt = time.Time{}
+					} else {
+						nextTryAt = now.Add(backoff)
+						backoff = min(backoff*2, 16*time.Second)
 					}
 					degradedTicks = 0
 				}
