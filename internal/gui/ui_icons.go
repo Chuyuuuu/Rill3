@@ -18,6 +18,7 @@ type iconKind uint8
 
 const (
 	icoGlobe iconKind = iota
+	icoTraffic
 	icoLog
 	icoSettings
 	icoMoon
@@ -76,6 +77,19 @@ func drawVectorIcon(gtx layout.Context, kind iconKind, sizeDp unit.Dp, col color
 			p.MoveTo(pt(12, 3.5))
 			p.QuadTo(pt(7.2, 12), pt(12, 20.5))
 		}, sw*0.9)
+
+	case icoTraffic:
+		strokePath(func(p *clip.Path) {
+			// Clean Material Symbols-style 3-bar analytics icon on baseline
+			p.MoveTo(pt(4.0, 19.5))
+			p.LineTo(pt(20.0, 19.5))
+			p.MoveTo(pt(7.2, 19.5))
+			p.LineTo(pt(7.2, 13.0))
+			p.MoveTo(pt(12.0, 19.5))
+			p.LineTo(pt(12.0, 6.0))
+			p.MoveTo(pt(16.8, 19.5))
+			p.LineTo(pt(16.8, 10.2))
+		}, sw*1.1)
 
 	case icoLog:
 		strokePath(func(p *clip.Path) {

@@ -27,6 +27,138 @@ type animatedSwitch struct {
 	anim animFloat
 }
 
+type segmentedControlState struct {
+	xAnim animFloat
+	wAnim animFloat
+	tAnim []animFloat
+}
+
+func (s *segmentedControlState) reset() {
+	s.xAnim.init = false
+	s.wAnim.init = false
+	for i := range s.tAnim {
+		s.tAnim[i].init = false
+	}
+}
+
+type segmentedOption struct {
+	btn   *widget.Clickable
+	label string
+}
+
+// md3SegmentedControl renders a flat Material Design 3 segmented pill switcher
+// whose solid PrimaryContainer indicator glides smoothly in X and morphs width
+// across variable-width labels (e.g. "24小时" <-> "天" / "周" / "月").
+func md3SegmentedControl(
+	gtx layout.Context,
+	th *material.Theme,
+	pal md3Palette,
+	st *segmentedControlState,
+	selected int,
+	hPad unit.Dp,
+	height unit.Dp,
+	opts ...segmentedOption,
+) layout.Dimensions {
+	if len(opts) == 0 {
+		return layout.Dimensions{}
+	}
+	if selected < 0 || selected >= len(opts) {
+		selected = 0
+	}
+	if len(st.tAnim) < len(opts) {
+		next := make([]animFloat, len(opts))
+		copy(next, st.tAnim)
+		st.tAnim = next
+	}
+
+	return roundedCard(gtx, unit.Dp(20), pal.DrawerBg, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(3), Right: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			minH := gtx.Dp(height)
+			type measured struct {
+				x, w, h int
+				origH   int
+				call    op.CallOp
+			}
+			items := make([]measured, len(opts))
+			curX := 0
+			maxH := minH
+
+			// 1. Measure every option's label and record its text draw op with animated color.
+			for i, opt := range opts {
+				targetT := float32(0)
+				if i == selected {
+					targetT = 1
+				}
+				selT := st.tAnim[i].ValueWith(gtx, targetT, 200*time.Millisecond, easeMD3Standard)
+				fg := lerpColor(pal.OnSurfaceVariant, pal.OnPrimaryContainer, selT)
+
+				lblGtx := gtx
+				lblGtx.Constraints.Min = image.Point{}
+				macro := op.Record(gtx.Ops)
+				d := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: hPad, Right: hPad}.Layout(lblGtx, func(gtx layout.Context) layout.Dimensions {
+					return labelSingleLine(gtx, th, opt.label, unit.Sp(14), fg, fontMedium)
+				})
+				call := macro.Stop()
+
+				h := d.Size.Y
+				if h < minH {
+					h = minH
+				}
+				if h > maxH {
+					maxH = h
+				}
+				items[i] = measured{x: curX, w: d.Size.X, h: h, origH: d.Size.Y, call: call}
+				curX += d.Size.X
+			}
+
+			// 2. Smoothly glide X and morph width of the solid PrimaryContainer capsule.
+			sel := items[selected]
+			indX := st.xAnim.ValueWith(gtx, float32(sel.x), 240*time.Millisecond, easeMD3Emphasized)
+			indW := st.wAnim.ValueWith(gtx, float32(sel.w), 240*time.Millisecond, easeMD3Emphasized)
+			ix0 := int(math.Round(float64(indX)))
+			iw := int(math.Round(float64(indW)))
+			if iw < 1 {
+				iw = sel.w
+			}
+			indRect := image.Rect(ix0, 0, ix0+iw, maxH)
+			indRR := clip.UniformRRect(indRect, maxH/2)
+			paint.FillShape(gtx.Ops, pal.PrimaryContainer, indRR.Op(gtx.Ops))
+
+			// 3. Lay out clickable option targets & text on top of the gliding indicator.
+			for i, opt := range opts {
+				m := items[i]
+				off := op.Offset(image.Pt(m.x, 0)).Push(gtx.Ops)
+				itemGtx := gtx
+				itemGtx.Constraints = layout.Exact(image.Pt(m.w, maxH))
+				opt.btn.Layout(itemGtx, func(gtx layout.Context) layout.Dimensions {
+					sz := image.Pt(m.w, maxH)
+					rr := clip.UniformRRect(image.Rectangle{Max: sz}, maxH/2)
+					if opt.btn.Pressed() {
+						paint.FillShape(gtx.Ops, scaleAlpha(pal.Hover, 1.5), rr.Op(gtx.Ops))
+					} else if opt.btn.Hovered() {
+						paint.FillShape(gtx.Ops, pal.Hover, rr.Op(gtx.Ops))
+					}
+					stack := rr.Push(gtx.Ops)
+					pointer.CursorPointer.Add(gtx.Ops)
+					dy := (maxH - m.origH) / 2
+					if dy > 0 {
+						t := op.Offset(image.Pt(0, dy)).Push(gtx.Ops)
+						m.call.Add(gtx.Ops)
+						t.Pop()
+					} else {
+						m.call.Add(gtx.Ops)
+					}
+					stack.Pop()
+					return layout.Dimensions{Size: sz}
+				})
+				off.Pop()
+			}
+
+			return layout.Dimensions{Size: image.Pt(curX, maxH)}
+		})
+	})
+}
+
 type editorFieldState struct {
 	focusAnim animFloat
 	hoverAnim animFloat
@@ -94,6 +226,116 @@ func hairlineDivider(gtx layout.Context, col color.NRGBA) layout.Dimensions {
 	sz := image.Pt(gtx.Constraints.Max.X, h)
 	paint.FillShape(gtx.Ops, col, clip.Rect{Max: sz}.Op())
 	return layout.Dimensions{Size: sz}
+}
+
+type scrollBarFadeState struct {
+	init        bool
+	lastFirst   int
+	lastOffset  int
+	activeUntil time.Time
+	fadeAnim    animFloat
+}
+
+// md3List lays out a scrollable list with a sleek auto-hiding Material Design 3
+// scrollbar placed cleanly in the outer right margin (10dp outside card edges):
+// invisible at rest, smoothly fading in while scrolling or hovering the track,
+// and fading back out 900ms after scrolling stops.
+func md3List(gtx layout.Context, th *material.Theme, pal md3Palette, list *widget.List, st *scrollBarFadeState, length int, elem layout.ListElement) layout.Dimensions {
+	listDims := list.List.Layout(gtx, length, elem)
+	if length <= 0 || listDims.Size.Y <= 0 {
+		return listDims
+	}
+
+	// Track scroll movement and scrollbar hover/drag to drive smooth auto-hide.
+	hovered := list.Scrollbar.IndicatorHovered() || list.Scrollbar.Dragging()
+	var alpha float32
+	if st != nil {
+		if !st.init {
+			st.init = true
+			st.lastFirst = list.Position.First
+			st.lastOffset = list.Position.Offset
+			st.fadeAnim.SetImmediate(0)
+		} else if list.Position.First != st.lastFirst || list.Position.Offset != st.lastOffset {
+			st.lastFirst = list.Position.First
+			st.lastOffset = list.Position.Offset
+			st.activeUntil = gtx.Now.Add(900 * time.Millisecond)
+		}
+		target := float32(0)
+		if hovered {
+			target = 1
+			st.activeUntil = gtx.Now.Add(600 * time.Millisecond)
+		} else if !st.activeUntil.IsZero() && gtx.Now.Before(st.activeUntil) {
+			target = 1
+			gtx.Execute(op.InvalidateCmd{At: st.activeUntil})
+		}
+		dur := 220 * time.Millisecond
+		if target > 0.5 {
+			dur = 120 * time.Millisecond
+		}
+		alpha = st.fadeAnim.ValueWith(gtx, target, dur, easeMD3Standard)
+	} else if hovered {
+		alpha = 1
+	}
+
+	// Compute viewport range [start, end] matching Gio's material.List logic.
+	lp := list.Position
+	if lp.Length <= 0 {
+		return listDims
+	}
+	lengthEstPx := float32(lp.Length)
+	elemEstPx := lengthEstPx / float32(length)
+	vStart := clamp01((float32(lp.First)*elemEstPx + float32(lp.Offset)) / lengthEstPx)
+	vEnd := clamp01((float32(lp.First+lp.Count)*elemEstPx + float32(lp.OffsetLast)) / lengthEstPx)
+	vFrac := vEnd - vStart
+	visFrac := float32(listDims.Size.Y) / lengthEstPx
+	if vFrac < 1 {
+		diff := visFrac - vFrac
+		vStart = clamp01(vStart - (vStart/(1-vFrac))*diff)
+		vEnd = clamp01(vEnd + ((1-vEnd)/(1-vFrac))*diff)
+	}
+	if vEnd-vStart >= 0.999 {
+		return listDims
+	}
+
+	sb := material.Scrollbar(th, &list.Scrollbar)
+	sb.Track.MajorPadding = unit.Dp(4)
+	sb.Track.MinorPadding = unit.Dp(2)
+	sb.Track.Color = color.NRGBA{}
+	sb.Indicator.MajorMinLen = unit.Dp(32)
+	sb.Indicator.MinorWidth = unit.Dp(4)
+	sb.Indicator.CornerRadius = unit.Dp(2)
+	sb.Indicator.Color = scaleAlpha(pal.OnSurfaceVariant, 0.34*alpha)
+	sb.Indicator.HoverColor = scaleAlpha(pal.OnSurfaceVariant, 0.52*alpha)
+
+	// Place the slim 4dp track in the right margin (+10dp outside the cards) so
+	// it never overlaps rounded card surfaces even while scrolling.
+	gutter := gtx.Dp(10)
+	sbOff := op.Offset(image.Pt(gutter, 0)).Push(gtx.Ops)
+	sbGtx := gtx
+	sbGtx.Constraints.Min = listDims.Size
+	sbGtx.Constraints.Max = listDims.Size
+	layout.E.Layout(sbGtx, func(gtx layout.Context) layout.Dimensions {
+		return sb.Layout(gtx, list.Axis, vStart, vEnd)
+	})
+	sbOff.Pop()
+
+	if delta := list.ScrollDistance(); delta != 0 {
+		list.List.ScrollBy(delta * float32(length))
+		if st != nil {
+			st.activeUntil = gtx.Now.Add(900 * time.Millisecond)
+		}
+	}
+	return listDims
+}
+
+func clamp01(v float32) float32 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }
 
 func labelText(gtx layout.Context, th *material.Theme, txt string, size unit.Sp, col color.NRGBA, f font.Font) layout.Dimensions {

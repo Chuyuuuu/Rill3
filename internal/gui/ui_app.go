@@ -44,6 +44,7 @@ type uiTab uint8
 
 const (
 	tabProxy uiTab = iota
+	tabTraffic
 	tabLogs
 	tabSettings
 )
@@ -57,6 +58,7 @@ const (
 	modalExport
 	modalConfirmDelete
 	modalConfirmQuit
+	modalConfirmClearTraffic
 	modalPickPath
 )
 
@@ -95,6 +97,7 @@ type guiApp struct {
 
 	// Navigation buttons
 	navProxy    widget.Clickable
+	navTraffic  widget.Clickable
 	navLogs     widget.Clickable
 	navSettings widget.Clickable
 	themeBtn    widget.Clickable
@@ -111,6 +114,18 @@ type guiApp struct {
 	emptyImpBtn widget.Clickable
 	nodeClicks  map[string]*nodeRowWidgets
 
+	// Traffic view widgets
+	trafficScroll    widget.List
+	trafficRange     TrafficRange
+	trafficRangeBtns [4]widget.Clickable
+	trafficSegAnim   segmentedControlState
+	trafficClearBtn  widget.Clickable
+	trafficCopyBtn   widget.Clickable
+	trafficChartTag  struct{}
+	trafficHoverIdx  int
+	trafficAnim      animFloat
+	trafficNow       func() time.Time
+
 	// Logs view widgets
 	logScroll    widget.List
 	clearLogsBtn widget.Clickable
@@ -123,6 +138,7 @@ type guiApp struct {
 	saveListenBtn   widget.Clickable
 	modeSingleBtn   widget.Clickable
 	modeAllBtn      widget.Clickable
+	modeSegAnim     segmentedControlState
 	allowLANSw      animatedSwitch
 	socksOnlySw     animatedSwitch
 	mihomoCompSw    animatedSwitch
@@ -152,6 +168,7 @@ type guiApp struct {
 	impMode       uint8 // 0 = rill:// or JSON text, 1 = HTTP(S) subscription URL
 	impModeRawBtn widget.Clickable
 	impModeSubBtn widget.Clickable
+	impSegAnim    segmentedControlState
 	impNameEd     widget.Editor
 	impPayloadEd  widget.Editor
 	impSubURLEd   widget.Editor
@@ -194,8 +211,9 @@ type guiApp struct {
 	confirmTarget string
 	pathEd        widget.Editor
 
-	// Editor focus/hover animations shared across all form inputs
+	// Editor focus/hover & scrollbar auto-hide states
 	editorAnims map[*widget.Editor]*editorFieldState
+	scrollAnims map[*widget.List]*scrollBarFadeState
 
 	// Snackbar
 	snackMu          sync.Mutex
@@ -222,13 +240,14 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	}
 
 	g := &guiApp{
-		mgr:         mgr,
-		dark:        dark,
-		pal:         pal,
-		tab:         tabProxy,
-		cancelCtx:   cancel,
-		nodeClicks:  make(map[string]*nodeRowWidgets),
-		editorAnims: make(map[*widget.Editor]*editorFieldState),
+		mgr:             mgr,
+		dark:            dark,
+		pal:             pal,
+		tab:             tabProxy,
+		cancelCtx:       cancel,
+		nodeClicks:      make(map[string]*nodeRowWidgets),
+		editorAnims:     make(map[*widget.Editor]*editorFieldState),
+		trafficHoverIdx: -1,
 	}
 	if dark {
 		g.themeAnim.SetImmediate(1)
@@ -237,9 +256,11 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	}
 	g.navAnim.SetImmediate(0)
 	g.tabAnim.SetImmediate(1)
+	g.trafficAnim.SetImmediate(1)
 	g.refreshAutostartCache()
 
 	g.proxyScroll.Axis = layout.Vertical
+	g.trafficScroll.Axis = layout.Vertical
 	g.logScroll.Axis = layout.Vertical
 	g.logScroll.ScrollToEnd = true
 	g.settingsScroll.Axis = layout.Vertical
@@ -345,7 +366,12 @@ func (g *guiApp) ensureWindow() {
 		g.modal = modalNone
 		g.modalShown = modalNone
 		g.modalAnim.SetImmediate(0)
+		g.trafficHoverIdx = -1
+		g.trafficSegAnim.reset()
+		g.modeSegAnim.reset()
+		g.impSegAnim.reset()
 		g.editorAnims = make(map[*widget.Editor]*editorFieldState)
+		g.scrollAnims = make(map[*widget.List]*scrollBarFadeState)
 		g.winRun = false
 		g.cancelImportFetch()
 		if hasNativeTray() && !g.isQuitting() {
@@ -411,6 +437,7 @@ func (g *guiApp) cleanup() {
 		stopNativeTray()
 		g.mgr.StopMihomoSub()
 		g.mgr.Disconnect()
+		g.mgr.FlushTrafficStats()
 	})
 }
 
@@ -535,16 +562,33 @@ func (g *guiApp) switchTab(next uiTab) {
 	g.tab = next
 	g.tabAnim.SetImmediate(0)
 	g.resetEditorAnims(&g.listenEd)
+	if next == tabTraffic {
+		g.trafficHoverIdx = -1
+		g.trafficAnim.SetImmediate(0)
+	}
 }
 
 func (g *guiApp) editorState(ed *widget.Editor) *editorFieldState {
 	if g.editorAnims == nil {
 		g.editorAnims = make(map[*widget.Editor]*editorFieldState)
+		g.scrollAnims = make(map[*widget.List]*scrollBarFadeState)
 	}
 	st, ok := g.editorAnims[ed]
 	if !ok {
 		st = &editorFieldState{}
 		g.editorAnims[ed] = st
+	}
+	return st
+}
+
+func (g *guiApp) scrollState(l *widget.List) *scrollBarFadeState {
+	if g.scrollAnims == nil {
+		g.scrollAnims = make(map[*widget.List]*scrollBarFadeState)
+	}
+	st, ok := g.scrollAnims[l]
+	if !ok {
+		st = &scrollBarFadeState{}
+		g.scrollAnims[l] = st
 	}
 	return st
 }
@@ -658,6 +702,9 @@ func (g *guiApp) layout(gtx layout.Context) layout.Dimensions {
 func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 	if g.navProxy.Clicked(gtx) {
 		g.switchTab(tabProxy)
+	}
+	if g.navTraffic.Clicked(gtx) {
+		g.switchTab(tabTraffic)
 	}
 	if g.navLogs.Clicked(gtx) {
 		g.switchTab(tabLogs)
@@ -957,6 +1004,10 @@ func (g *guiApp) layoutDrawer(gtx layout.Context) layout.Dimensions {
 							}),
 							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return navDrawerItem(gtx, g.th, g.pal, &g.navTraffic, icoTraffic, "流量", g.tab == tabTraffic)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return navDrawerItem(gtx, g.th, g.pal, &g.navLogs, icoLog, "日志", g.tab == tabLogs)
 							}),
 							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
@@ -1014,6 +1065,8 @@ func (g *guiApp) layoutContent(gtx layout.Context, state stateResponse) layout.D
 
 func (g *guiApp) layoutActiveTab(gtx layout.Context, state stateResponse) layout.Dimensions {
 	switch g.tab {
+	case tabTraffic:
+		return g.layoutTrafficTab(gtx, state)
 	case tabLogs:
 		return g.layoutLogsTab(gtx)
 	case tabSettings:

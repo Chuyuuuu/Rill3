@@ -15,11 +15,10 @@ import (
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
-	"gioui.org/widget/material"
 )
 
 func (g *guiApp) layoutProxyTab(gtx layout.Context, state stateResponse) layout.Dimensions {
-	return material.List(g.th, &g.proxyScroll).Layout(gtx, 3, func(gtx layout.Context, index int) layout.Dimensions {
+	return md3List(gtx, g.th, g.pal, &g.proxyScroll, g.scrollState(&g.proxyScroll), 3, func(gtx layout.Context, index int) layout.Dimensions {
 		switch index {
 		case 0:
 			return g.layoutHeroCard(gtx, state)
@@ -409,7 +408,7 @@ func (g *guiApp) layoutLogsTab(gtx layout.Context) layout.Dimensions {
 					if len(entries) == 0 {
 						return labelSingleLine(gtx, g.th, "暂无日志", unit.Sp(13), g.pal.OnSurfaceVariant, fontRegular)
 					}
-					return material.List(g.th, &g.logScroll).Layout(gtx, len(entries), func(gtx layout.Context, i int) layout.Dimensions {
+					return md3List(gtx, g.th, g.pal, &g.logScroll, g.scrollState(&g.logScroll), len(entries), func(gtx layout.Context, i int) layout.Dimensions {
 						e := entries[i]
 						return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
@@ -430,7 +429,7 @@ func (g *guiApp) layoutLogsTab(gtx layout.Context) layout.Dimensions {
 }
 
 func (g *guiApp) layoutSettingsTab(gtx layout.Context, state stateResponse) layout.Dimensions {
-	return material.List(g.th, &g.settingsScroll).Layout(gtx, 6, func(gtx layout.Context, idx int) layout.Dimensions {
+	return md3List(gtx, g.th, g.pal, &g.settingsScroll, g.scrollState(&g.settingsScroll), 6, func(gtx layout.Context, idx int) layout.Dimensions {
 		switch idx {
 		case 0:
 			return layout.Inset{Bottom: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -548,25 +547,16 @@ func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) lay
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
 
 			layout.Rigid(g.settingRowWidget("运行模式", "单节点统一切换，或为全部节点分别监听端口", func(gtx layout.Context) layout.Dimensions {
-				return roundedCard(gtx, unit.Dp(20), g.pal.DrawerBg, func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(3), Right: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						sBg, sFg := g.pal.DrawerBg, g.pal.OnSurfaceVariant
-						aBg, aFg := g.pal.DrawerBg, g.pal.OnSurfaceVariant
-						if state.Settings.Mode != "all" {
-							sBg, sFg = g.pal.PrimaryContainer, g.pal.OnPrimaryContainer
-						} else {
-							aBg, aFg = g.pal.PrimaryContainer, g.pal.OnPrimaryContainer
-						}
-						return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return pillButton(gtx, g.th, g.pal, &g.modeSingleBtn, "单节点", sBg, sFg, unit.Dp(14), unit.Dp(32))
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return pillButton(gtx, g.th, g.pal, &g.modeAllBtn, "全部并发", aBg, aFg, unit.Dp(14), unit.Dp(32))
-							}),
-						)
-					})
-				})
+				sel := 0
+				if state.Settings.Mode == "all" {
+					sel = 1
+				}
+				return md3SegmentedControl(
+					gtx, g.th, g.pal, &g.modeSegAnim, sel,
+					unit.Dp(14), unit.Dp(32),
+					segmentedOption{btn: &g.modeSingleBtn, label: "单节点"},
+					segmentedOption{btn: &g.modeAllBtn, label: "全部并发"},
+				)
 			})),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
 
