@@ -1675,10 +1675,12 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 	}
 
 	// Also track provenMinLoss strictly across well-sampled lanes (>=40 decided pkts & smoothed LossRate)
-	// so a single lucky 10-packet new lane on a high-loss link NEVER falsely triggers
-	// clean-winner quarantine of 7 healthy high-throughput lanes!
+	// both globally (for cross-family traffic quarantine) and per address family (for ECMP rotation,
+	// so an entire congested IPv4 stack doesn't endlessly rotate against clean IPv6 siblings).
 	provenMinLoss := 1.0
 	provenCleanCount := 0
+	provenMinLoss4, provenMinLoss6 := 1.0, 1.0
+	provenClean4, provenClean6 := 0, 0
 	for _, l := range active {
 		c := l.CC
 		if !l.IsTCP && c.FastDecided >= 40 && (c.LossRate > 0 || c.DeliveredBytes >= 64*1024) {
@@ -1686,13 +1688,28 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 			if el < provenMinLoss {
 				provenMinLoss = el
 			}
+			if l.IsV6 {
+				if el < provenMinLoss6 {
+					provenMinLoss6 = el
+				}
+			} else if el < provenMinLoss4 {
+				provenMinLoss4 = el
+			}
 		}
 	}
 	if provenMinLoss < 0.12 {
 		for _, l := range active {
 			c := l.CC
-			if !l.IsTCP && c.FastDecided >= 40 && (c.LossRate > 0 || c.DeliveredBytes >= 64*1024) && c.EffectiveLoss() <= provenMinLoss+0.05 {
-				provenCleanCount++
+			if !l.IsTCP && c.FastDecided >= 40 && (c.LossRate > 0 || c.DeliveredBytes >= 64*1024) {
+				el := c.EffectiveLoss()
+				if el <= provenMinLoss+0.05 {
+					provenCleanCount++
+				}
+				if l.IsV6 && provenMinLoss6 < 0.12 && el <= provenMinLoss6+0.05 {
+					provenClean6++
+				} else if !l.IsV6 && provenMinLoss4 < 0.12 && el <= provenMinLoss4+0.05 {
+					provenClean4++
+				}
 			}
 		}
 	}
@@ -1818,16 +1835,20 @@ func Coordinate(lanes []LaneSnapshot, ceilingBps float64) RouteDecision {
 		isECMP := false
 		isAllLossy := false
 
+		famClean, famMinLoss := provenClean4, provenMinLoss4
+		if l.IsV6 {
+			famClean, famMinLoss = provenClean6, provenMinLoss6
+		}
 		if l.Idle {
 			// NEVER rotate idle lanes! (Preserves warm BBR state & eliminates idle rotation storms!)
 			continue
 		} else if l.DeadPTO || (l.OldestUnackAge > max(3000*time.Millisecond, c.SRTT*8) && l.LastAckAge > max(3000*time.Millisecond, c.SRTT*8) && c.Inflight > 16*1024) {
 			score = 10.0
-		} else if provenCleanCount >= minCleanNeeded && provenMinLoss < 0.12 && c.FastDecided >= 40 &&
-			c.State != CCDrain && c.LossRate >= 0.30 && el > provenMinLoss+0.30 && el >= 0.42 &&
+		} else if famClean >= minCleanNeeded && famMinLoss < 0.12 && c.FastDecided >= 40 &&
+			c.State != CCDrain && c.LossRate >= 0.30 && el > famMinLoss+0.30 && el >= 0.42 &&
 			(bestBw <= 0 || c.LastDelivBW < bestBw*0.60) {
-			// Severe ECMP loss outlier compared to proven clean sibling(s) (<12% loss), verified
-			// by smoothed round LossRate AND degraded throughput.
+			// Severe same-family ECMP loss outlier compared to proven clean same-family sibling(s) (<12% loss),
+			// verified by smoothed round LossRate AND degraded throughput.
 			score = 6.0 + el*2.0
 			isECMP = true
 		} else if activeTxLanes >= 2 && minLoss < 0.04 && c.RandomLoss < 0.03 && c.DeliveredBytes >= 256*1024 && l.Age >= 2500*time.Millisecond &&

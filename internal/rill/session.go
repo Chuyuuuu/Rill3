@@ -123,6 +123,13 @@ type stripeHarqReq struct {
 	stripeID uint32
 	missing  uint8
 	fast     bool
+	pacedRem int // remaining repair symbols when a large bulk HARQ top-up is paced across ticks
+}
+
+type stripeProactiveReq struct {
+	stripeID      uint32
+	excludeLaneID uint32
+	remaining     int
 }
 
 type stripeRepairJob struct {
@@ -535,6 +542,7 @@ type Session struct {
 	sharedCapLastLost     uint64
 	sharedCapLastTx       uint64    // WireTxBytes snapshot for exact per-tick TX rate (distinguishes app-limited traffic from saturated links)
 	sharedCapLastDeliv    uint64    // aggregate DeliveredBytes snapshot for exact window delivery measurement
+	retiredDeliveredBytes uint64    // cumulative DeliveredBytes of retired/evicted lanes so aggDelivered stays strictly monotonic
 	sharedCapLastAt       time.Time // timestamp of sharedCapLastDeliv snapshot
 	sharedCapAccTx0       uint64    // cumulative WireTxBytes at last sharedCap adjust (blocks app-limited false climbs!)
 	sharedCapAccDeliv0    uint64    // cumulative aggDelivered at last sharedCap adjust
@@ -553,6 +561,13 @@ type Session struct {
 		bps float64
 		at  time.Time
 	}
+	prevSatTx        float64   // previous saturated coordinator tick wire TX rate (for elasticity knee detection)
+	prevSatDeliv     float64   // previous saturated coordinator tick aggregate delivery rate
+	prevSatLoss      float64   // previous saturated coordinator tick aggregate loss
+	prevSatAt        time.Time // timestamp of previous saturated tick
+	overdriveCapBps  float64   // session-level congestion-elasticity ceiling (0 = unrestricted)
+	overdriveInitBps float64   // initial overdrive ceiling (releases cleanly once climbed >1.40x)
+	overdriveAdjAt   time.Time // last adjustment timestamp for overdriveCapBps
 
 	// LaneJoin anti-replay protection (prevents active replay probing and lane hijacking).
 	nextJoinSeq  atomic.Uint64
@@ -577,9 +592,10 @@ type Session struct {
 	ctrlQ       []txItem
 	retryQ      []txItem
 	fecRetxQ    []fecPendingRetx
-	codedRetxQ  []codedRetxReq
-	stripeHarqQ []stripeHarqReq
-	dgramQ      []txItem
+	codedRetxQ       []codedRetxReq
+	stripeHarqQ      []stripeHarqReq
+	stripeProactiveQ []stripeProactiveReq // txLoop-owned paced proactive bulk FEC queue (eliminates 20-58 pkt micro-bursts!)
+	dgramQ           []txItem
 	pingQ       []struct {
 		laneID uint32
 		pong   bool
@@ -1609,6 +1625,9 @@ func (s *Session) removeFailedJoiningLane(laneID uint32, token uint64, sock *net
 	s.stateMu.Lock()
 	for i, l := range s.lanes {
 		if l.id == laneID && l.phase == laneJoining {
+			if l.cc != nil {
+				s.retiredDeliveredBytes += l.cc.DeliveredBytes
+			}
 			l.phase = laneRetired
 			s.retiredLaneIDs[laneID] = struct{}{}
 			copy(s.lanes[i:], s.lanes[i+1:])
@@ -1673,6 +1692,9 @@ func (s *Session) retireLane(laneID uint32) {
 		for i, l := range s.lanes {
 			if l.id == laneID {
 				rescued = s.rescueLaneItemsLocked(l)
+				if l.cc != nil {
+					s.retiredDeliveredBytes += l.cc.DeliveredBytes
+				}
 				l.phase = laneRetired
 				s.retiredLaneIDs[laneID] = struct{}{}
 				copy(s.lanes[i:], s.lanes[i+1:])
@@ -2179,6 +2201,9 @@ func (s *Session) retireLaneLocal(laneID uint32, drainWait time.Duration) {
 		for i, l := range s.lanes {
 			if l.id == laneID {
 				rescued = s.rescueLaneItemsLocked(l)
+				if l.cc != nil {
+					s.retiredDeliveredBytes += l.cc.DeliveredBytes
+				}
 				l.phase = laneRetired
 				s.retiredLaneIDs[laneID] = struct{}{}
 				copy(s.lanes[i:], s.lanes[i+1:])
@@ -2248,6 +2273,9 @@ func (s *Session) onRailClosed(laneID uint32) {
 	for i, l := range s.lanes {
 		if l.id == laneID {
 			rescued = s.rescueLaneItemsLocked(l)
+			if l.cc != nil {
+				s.retiredDeliveredBytes += l.cc.DeliveredBytes
+			}
 			l.phase = laneRetired
 			tok = l.token
 			closeFn = l.railClose
@@ -2983,9 +3011,11 @@ func (s *Session) txLoop() {
 			}
 		}
 
-		// 1. Urgent pings/pongs, Receiver-Driven Stripe HARQ top-ups (strictly paced!), Stripe PTO safety net, and legacy Coded-ARQ.
+		// 1. Urgent pings/pongs, strictly paced Receiver-Driven Stripe HARQ & Proactive Bulk FEC, Stripe PTO, and legacy Coded-ARQ.
 		s.sendPendingPings(now)
 		harqDeferred, harqCongested := s.sendPendingStripeHarq(now, maxRTT, effBulkLoss, effFastLoss)
+		proactiveDeferred, proactiveCongested := s.sendPendingStripeProactive(now, effBulkLoss)
+		repairDeferred := harqDeferred || proactiveDeferred
 		if now.Sub(lastStripePTO) >= 40*time.Millisecond {
 			lastStripePTO = now
 			s.sendStripePTORepairs(now, maxRTT, effBulkLoss, effFastLoss)
@@ -2996,9 +3026,9 @@ func (s *Session) txLoop() {
 		// 2. Check for pending work, ACKs, or idle partial stripe tail flushes.
 		ackDue := s.anyAckDue(now)
 		hasWork := s.hasPendingData(harqDeferred)
-		if useBulkStripe && (!s.stripeEnc.CanAccept() || harqCongested) && !s.hasPureControl() && !s.hasRetryOrDgram() {
-			// Backpressure bulk streams when inflight stripe budget (512 stripes) is full OR urgent
-			// HARQ repairs are blocked by full lane windows (NOT when merely batch-capped at 32 pkts/tick!).
+		if useBulkStripe && (!s.stripeEnc.CanAccept() || harqCongested || proactiveCongested || len(s.stripeProactiveQ) >= 3) && !s.hasPureControl() && !s.hasRetryOrDgram() {
+			// Backpressure bulk streams when inflight stripe budget is full, urgent HARQ is blocked,
+			// or paced proactive FEC backlog needs to drain before opening more stripes.
 			hasWork = false
 		}
 
@@ -3017,7 +3047,7 @@ func (s *Session) txLoop() {
 					if l.cc.Inflight > 0 {
 						l.cc.MarkAppLimited()
 					}
-					if harqDeferred && !l.cc.Quarantined && l.ptoBlackholes == 0 && l.cc.CanSend() {
+					if repairDeferred && !l.cc.Quarantined && l.ptoBlackholes == 0 && l.cc.CanSend() {
 						if earliestHarq.IsZero() || l.cc.NextSend.Before(earliestHarq) {
 							earliestHarq = l.cc.NextSend
 						}
@@ -3026,7 +3056,7 @@ func (s *Session) txLoop() {
 			}
 			s.stateMu.Unlock()
 			wait := 15 * time.Millisecond
-			if harqDeferred {
+			if repairDeferred {
 				wait = 2 * time.Millisecond
 				if !earliestHarq.IsZero() {
 					d := time.Until(earliestHarq)
@@ -3076,7 +3106,12 @@ func (s *Session) txLoop() {
 		if bulkTailDue {
 			if sid, cnt, ok := s.stripeEnc.CloseOpen(now); ok {
 				nRep := CalcStripeRepairsZone(int(cnt), max(effBulkLoss, 0.01), false, true) + 1
-				s.sendStripeRepairsBatch(0, now, sid, nRep, false, false)
+				if nRep <= 4 {
+					s.sendStripeRepairsBatch(0, now, sid, nRep, false, false)
+				} else {
+					s.stripeProactiveQ = append(s.stripeProactiveQ, stripeProactiveReq{stripeID: sid, remaining: nRep})
+					s.sendPendingStripeProactive(now, effBulkLoss)
+				}
 			}
 			continue
 		}
@@ -3141,21 +3176,41 @@ func (s *Session) txLoop() {
 		s.stateMu.Lock()
 		caps := lane.caps
 		isTCPRail := lane.isTCP
+		laneLoss := max(lane.cc.LossRate, lane.cc.FastLoss)
 		s.stateMu.Unlock()
 
 		maxBatch := 1
 		lookahead := time.Duration(0)
 		if !isTCPRail {
 			if caps.HasGSO {
-				// 8x1430B = 11.4 KiB GSO super-packet: optimal sweet spot for high-throughput
-				// syscall amortization without tripping residential NAT/router burst drops.
-				maxBatch = 8
-				lookahead = 2000 * time.Microsecond
+				// Adaptive GSO burst sizing: 8-pkt (11.4 KiB) super-packets on clean links for peak
+				// syscall efficiency, stepping down to 4-pkt / 2-pkt when loss is observed so shallow
+				// ISP buffers/policers never drop the tail of back-to-back GSO trains.
+				if laneLoss >= 0.12 {
+					maxBatch = 2
+					lookahead = 800 * time.Microsecond
+				} else if laneLoss >= 0.04 {
+					maxBatch = 4
+					lookahead = 1200 * time.Microsecond
+				} else {
+					maxBatch = 8
+					lookahead = 2000 * time.Microsecond
+				}
 			} else if caps.HasTxTime {
 				maxBatch = 8
+				if laneLoss >= 0.12 {
+					maxBatch = 2
+				} else if laneLoss >= 0.04 {
+					maxBatch = 4
+				}
 				lookahead = 1500 * time.Microsecond
 			} else if caps.HasBatch {
 				maxBatch = 8
+				if laneLoss >= 0.12 {
+					maxBatch = 2
+				} else if laneLoss >= 0.04 {
+					maxBatch = 4
+				}
 				lookahead = 600 * time.Microsecond
 			}
 		}
@@ -3425,8 +3480,17 @@ func (s *Session) txLoop() {
 			if nRep > 0 {
 				if job.fast || job.tailBonus {
 					s.sendStripeRepairsSpread(lane.id, now, job.stripeID, nRep, job.fast)
-				} else {
+				} else if nRep <= 4 {
 					s.sendStripeRepairsBatch(lane.id, now, job.stripeID, nRep, false, false)
+				} else {
+					// Pace larger bulk proactive FEC sets (5..58 repairs) across lane pacing ticks
+					// instead of blasting an unpaced 20-84 KiB 10-Gbps spike into shallow ISP buffers!
+					s.stripeProactiveQ = append(s.stripeProactiveQ, stripeProactiveReq{
+						stripeID:      job.stripeID,
+						excludeLaneID: lane.id,
+						remaining:     nRep,
+					})
+					s.sendPendingStripeProactive(now, effBulkLoss)
 				}
 			}
 		}
@@ -3489,9 +3553,9 @@ func (s *Session) sendPendingStripeHarq(now time.Time, maxRTT time.Duration, eff
 		if policed {
 			canHarq = l.cc.CanSend() && !l.cc.NextSend.After(now)
 		} else {
-			canHarq = l.cc.CanSend() && !l.cc.NextSend.After(now.Add(10*time.Millisecond))
+			canHarq = l.cc.CanSend() && !l.cc.NextSend.After(now.Add(3*time.Millisecond))
 			if !canHarq {
-				canHarq = l.cc.Inflight < l.cc.InflightCap*11/10 && !l.cc.NextSend.After(now.Add(15*time.Millisecond))
+				canHarq = l.cc.Inflight < l.cc.InflightCap*11/10 && !l.cc.NextSend.After(now.Add(4*time.Millisecond))
 			}
 		}
 		if canHarq {
@@ -3501,10 +3565,12 @@ func (s *Session) sendPendingStripeHarq(now time.Time, maxRTT time.Duration, eff
 	s.stateMu.Unlock()
 
 	cooldown := max(110*time.Millisecond, maxRTT*4/5)
-	budget := max(2, min(48, int(totalPaceBps*0.020/1430.0)))
+	// Smooth 4ms pacing window (<=16 pkts/tick spread across ready lanes) prevents 48-pkt (69 KiB)
+	// unpaced HARQ spikes from blowing shallow ISP buffers while sustaining >400 Mbps HARQ throughput.
+	budget := max(2, min(16, int(totalPaceBps*0.004/1430.0)))
 	if policed {
 		// Under a strict shared cap, emit up to 1 strictly-paced packet per ready lane per tick.
-		budget = max(1, min(8, int(totalPaceBps*0.020/1430.0)+1))
+		budget = max(1, min(8, int(totalPaceBps*0.008/1430.0)+1))
 	}
 	var deferred []stripeHarqReq
 	for idx, req := range reqs {
@@ -3518,7 +3584,7 @@ func (s *Session) sendPendingStripeHarq(now time.Time, maxRTT time.Duration, eff
 			enc = s.fastStripeEnc
 			loss = effFastLoss
 		}
-		if !enc.IsHarqReady(req.stripeID, now, cooldown) {
+		if req.pacedRem == 0 && !enc.IsHarqReady(req.stripeID, now, cooldown) {
 			if enc.IsSkipped(req.stripeID) {
 				// Re-send StripeFlagSkip if the initial skip frame dropped so receiver advances cumDone!
 				var sflags uint8 = StripeFlagSkip
@@ -3539,7 +3605,9 @@ func (s *Session) sendPendingStripeHarq(now time.Time, maxRTT time.Duration, eff
 			continue
 		}
 		var wantRep int
-		if policed && !req.fast {
+		if req.pacedRem > 0 {
+			wantRep = req.pacedRem
+		} else if policed && !req.fast {
 			// Under a shared hard policer, emit exact missing symbols (no extra FEC bloat!).
 			miss := int(req.missing)
 			if miss == StripeMissUnknown {
@@ -3567,14 +3635,10 @@ func (s *Session) sendPendingStripeHarq(now time.Time, maxRTT time.Duration, eff
 			s.Stats.CodedARQTx.Add(uint64(sent))
 			budget -= sent
 		}
-		if policed && !req.fast && sent < wantRep {
-			// Under strictCap shared-cap pacing, re-queue remaining needed repairs WITHOUT
-			// locking the stripe into a 160ms cooldown so the very next ready lane fills 100% of cap!
-			rem := wantRep - sent
-			if rem > StripeMaxK {
-				rem = StripeMaxK
-			}
-			req.missing = uint8(max(1, rem))
+		if !req.fast && sent < wantRep {
+			// Pace remaining bulk HARQ repairs across subsequent ready ticks WITHOUT locking into
+			// the 160ms cooldown until the full top-up finishes emitting smoothly!
+			req.pacedRem = wantRep - sent
 			deferred = append(deferred, req)
 			deferred = append(deferred, reqs[idx+1:]...)
 			if sent == 0 {
@@ -3597,6 +3661,57 @@ func (s *Session) sendPendingStripeHarq(now time.Time, maxRTT time.Duration, eff
 		return true, !anyBulkReady
 	}
 	return false, false
+}
+
+// sendPendingStripeProactive drains queued bulk proactive RLNC repairs in micro-burst-safe paced
+// chunks across ready lanes, cancelling remaining repairs immediately if the stripe decodes early.
+func (s *Session) sendPendingStripeProactive(now time.Time, effBulkLoss float64) (deferred bool, congested bool) {
+	if len(s.stripeProactiveQ) == 0 {
+		return false, false
+	}
+	policed := s.sharedPoliced.Load() || s.sharedCapActiveAt.Load() || math.Float64frombits(s.sharedCapBpsAtomic.Load()) > 0
+	s.stateMu.Lock()
+	totalPaceBps := 0.0
+	for _, l := range s.lanes {
+		if l.phase == laneActive && l.cc != nil && !l.cc.Quarantined && l.ptoBlackholes == 0 {
+			totalPaceBps += l.cc.EffectivePacingRate()
+		}
+	}
+	s.stateMu.Unlock()
+	budget := max(2, min(16, int(totalPaceBps*0.004/1430.0)))
+	if policed {
+		budget = max(1, min(8, int(totalPaceBps*0.008/1430.0)+1))
+	}
+	var keep []stripeProactiveReq
+	for idx, req := range s.stripeProactiveQ {
+		if req.remaining <= 0 {
+			continue
+		}
+		if _, ok := s.stripeEnc.StripeCount(req.stripeID); !ok {
+			// Stripe already decoded/acked before proactive tail finished -> drop remaining repairs!
+			continue
+		}
+		if budget <= 0 {
+			keep = append(keep, s.stripeProactiveQ[idx:]...)
+			break
+		}
+		toSend := min(req.remaining, budget)
+		sent := s.sendStripeRepairsBatch(req.excludeLaneID, now, req.stripeID, toSend, false, true)
+		if sent > 0 {
+			req.remaining -= sent
+			budget -= sent
+		}
+		if req.remaining > 0 {
+			keep = append(keep, req)
+			keep = append(keep, s.stripeProactiveQ[idx+1:]...)
+			if sent == 0 {
+				congested = true
+			}
+			break
+		}
+	}
+	s.stripeProactiveQ = keep
+	return len(keep) > 0, congested
 }
 
 // sendStripePTORepairs provides an automatic sender-side safety net if all FrameStripeAck packets drop.
@@ -3671,9 +3786,9 @@ func (s *Session) sendStripeRepairsBatch(excludeLaneID uint32, now time.Time, st
 				continue
 			}
 		} else if isHarq && !fast {
-			// Bulk HARQ must still respect lane pacing (<=25ms lookahead) so it can NEVER
-			// firehose 100+ Mbps into an undiscovered policer before sharedCap locks!
-			if l.cc.Inflight >= l.cc.InflightCap*12/10 || l.cc.NextSend.After(now.Add(25*time.Millisecond)) {
+			// Bulk paced FEC/HARQ strictly respects lane pacing (<=3ms lookahead) so it NEVER
+			// blasts 20-84 KiB micro-bursts into shallow ISP buffers or undiscovered policers!
+			if l.cc.Inflight >= l.cc.InflightCap*11/10 || l.cc.NextSend.After(now.Add(3*time.Millisecond)) {
 				continue
 			}
 		}
@@ -3738,6 +3853,7 @@ func (s *Session) sendStripeRepairsBatch(excludeLaneID uint32, now time.Time, st
 	if maxRepair < 32 {
 		return 0
 	}
+	sessLoss := math.Float64frombits(s.sessionLossBits.Load())
 	chunkSize := 8
 	if strictCap {
 		// Under a shared policer / cap probe, pace 1 packet per ready lane (zero burst overshoot!).
@@ -3745,10 +3861,20 @@ func (s *Session) sendStripeRepairsBatch(excludeLaneID uint32, now time.Time, st
 		if n > tn {
 			n = tn
 		}
-	} else if tn > 1 {
-		per := (n + tn - 1) / tn
-		if per < chunkSize {
-			chunkSize = max(2, per)
+	} else {
+		if !fast && sessLoss >= 0.12 {
+			chunkSize = 2
+		} else if !fast && sessLoss >= 0.04 {
+			chunkSize = 4
+		}
+		if isHarq && !fast && n > tn*chunkSize {
+			// Never emit more than chunkSize packets onto any single lane in one paced tick.
+			n = tn * chunkSize
+		} else if tn > 1 {
+			per := (n + tn - 1) / tn
+			if per < chunkSize {
+				chunkSize = max(2, per)
+			}
 		}
 	}
 
@@ -5498,6 +5624,9 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 		writeIdx := 0
 		for _, l := range s.lanes {
 			if l.phase == laneJoining && now.Sub(l.createdAt) > 10*time.Second {
+				if l.cc != nil {
+					s.retiredDeliveredBytes += l.cc.DeliveredBytes
+				}
 				l.phase = laneRetired
 				expiredTokens = append(expiredTokens, l.token)
 				continue
@@ -5569,20 +5698,28 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 	// aggregate pacing overshoots a shared ISP hard cap (e.g. 100-300 Mbps home broadband!).
 	maxCeilingBps := s.opts.MaxMbps * 1e6 / 8
 	var sumPaceNow float64
-	var aggDelivered uint64
+	aggDelivered := s.retiredDeliveredBytes
+	for _, l := range s.lanes {
+		if l.cc != nil {
+			aggDelivered += l.cc.DeliveredBytes
+		}
+	}
 	activeNonIdle := 0
+	cleanActiveLanes := 0
 	var maxSRTT time.Duration
 	for _, sn := range snaps {
 		if !sn.Active || sn.CC == nil {
 			continue
 		}
-		aggDelivered += sn.CC.DeliveredBytes
 		if sn.CC.SRTT > maxSRTT {
 			maxSRTT = sn.CC.SRTT
 		}
 		if !sn.Idle {
 			activeNonIdle++
 			sumPaceNow += sn.CC.EffectivePacingRate()
+			if (sn.CC.FastDecided >= 30 || sn.CC.DeliveredBytes >= 48*1024) && sn.CC.EffectiveLoss() < 0.12 {
+				cleanActiveLanes++
+			}
 		}
 	}
 	if maxSRTT == 0 {
@@ -5671,15 +5808,20 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 		}
 	}
 
-	// Reset learned shared cap after 20s idle so bandwidth increases later start unrestricted.
-	if activeNonIdle == 0 && s.sharedCapBps > 0 && now.Sub(time.Unix(0, s.lastDataActivity.Load())) > 20*time.Second {
-		s.sharedCapBps = 0
-		s.sharedCapInitBps = 0
-		s.sharedCapBaseRand = 0
-		s.sharedCapTightens = 0
-		s.sharedCapStepCount = 0
-		s.sharedCapReprobes = 0
-		s.sharedCapProvenRandom = false
+	// Reset learned shared cap / overdrive cap after idle so bandwidth increases later start unrestricted.
+	if activeNonIdle == 0 && now.Sub(time.Unix(0, s.lastDataActivity.Load())) > 12*time.Second {
+		s.overdriveCapBps = 0
+		s.overdriveInitBps = 0
+		s.prevSatAt = time.Time{}
+		if s.sharedCapBps > 0 && now.Sub(time.Unix(0, s.lastDataActivity.Load())) > 20*time.Second {
+			s.sharedCapBps = 0
+			s.sharedCapInitBps = 0
+			s.sharedCapBaseRand = 0
+			s.sharedCapTightens = 0
+			s.sharedCapStepCount = 0
+			s.sharedCapReprobes = 0
+			s.sharedCapProvenRandom = false
+		}
 	}
 
 	effCeilingBps := maxCeilingBps
@@ -5736,7 +5878,7 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 	}
 	initAggBps := s.opts.InitialMbps * 1e6 / 8.0
 	if s.aggBwSamples >= 2 && aggBwMax >= float64(minLaneRateBytes*max(1, activeNonIdle)) && !s.sharedCapActive && s.sharedCapBps == 0 {
-		physWire := aggBwMax / (1.0 - pClean)
+		physWire := aggBwMax / (1.0 - min(pClean, 0.38))
 		var mult float64
 		skipAggCeil := false
 		if queuedLanes >= 2 || maxLaneQ >= 28*time.Millisecond {
@@ -5779,6 +5921,72 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 				effCeilingBps = aggCeil
 			}
 		}
+	}
+
+	// Session-level Congestion-Elasticity / Overdrive Governor (scale-invariant across any link speed):
+	// Once cap_probe has already ruled out a flat hard policer (sharedCapProvenRandom) — or on a
+	// smooth elasticity knee without triggering a hard-cap probe — distinguishes true independent
+	// random loss (where raising TX raises delivery proportionally, E ≈ 1-p) from self-inflicted
+	// congestion/RED overdrive (flat delivery E < 0.25 or >=44% loss at >1.8x wire-to-goodput).
+	if !s.sharedCapActive && s.sharedCapBps == 0 && s.aggBwPrevActive &&
+		winDecided >= 80 && winExactDeliv > 0 && sumPaceNow > 0 && winTxRate >= sumPaceNow*0.55 {
+		kneeTripped := false
+		if s.sharedCapStreak == 0 && !s.prevSatAt.IsZero() && now.Sub(s.prevSatAt) <= 1500*time.Millisecond && winTxRate >= s.prevSatTx*1.18 {
+			elasticity := (winExactDeliv - s.prevSatDeliv) / (winTxRate - s.prevSatTx)
+			if elasticity < 0.25 && winLoss >= s.prevSatLoss+0.08 && winLoss >= 0.28 {
+				kneeTripped = true
+			}
+		}
+		severeCollapse := s.sharedCapProvenRandom && winDecided >= 100 && winLoss >= 0.44 && winTxRate > winExactDeliv*1.80
+		minAdjGap := max(350*time.Millisecond, maxSRTT*2)
+		if (kneeTripped || severeCollapse) && (s.overdriveAdjAt.IsZero() || now.Sub(s.overdriveAdjAt) >= minAdjGap) {
+			refDeliv := max(winExactDeliv, s.prevSatDeliv)
+			floorBps := float64(minLaneRateBytes * max(1, activeNonIdle))
+			target := max(refDeliv*1.32, floorBps)
+			if kneeTripped && !severeCollapse && s.prevSatTx > 0 {
+				target = max(target, s.prevSatTx*0.95)
+			}
+			if s.overdriveCapBps > 0 && target > s.overdriveCapBps*0.92 {
+				target = max(max(refDeliv*1.25, floorBps), s.overdriveCapBps*0.90)
+			}
+			s.overdriveCapBps = min(maxCeilingBps, target)
+			if s.overdriveInitBps == 0 {
+				s.overdriveInitBps = s.overdriveCapBps
+			}
+			s.overdriveAdjAt = now
+			// Decay inflated self-inflicted RandomLoss/LossRate so comp=1/(1-p) and FEC settle
+			// back down onto the true bottleneck loss instead of feeding the overdrive spiral.
+			for _, sn := range snaps {
+				if sn.Active && sn.CC != nil && !sn.CC.Quarantined {
+					if sn.CC.State == CCStartup {
+						sn.CC.State = CCProbeBW
+					}
+					sn.CC.probingUp = false
+					sn.CC.consecProbeGrow = 0
+					sn.CC.RandomLoss *= 0.72
+					sn.CC.LossRate = min(sn.CC.LossRate, sn.CC.RandomLoss+0.06)
+					sn.CC.updateCruiseRate()
+					sn.CC.updateFecForRandomLoss()
+				}
+			}
+		} else if s.overdriveCapBps > 0 && now.Sub(s.overdriveAdjAt) >= max(450*time.Millisecond, maxSRTT*2) {
+			if winLoss <= 0.34 && winTxRate >= s.overdriveCapBps*0.72 {
+				s.overdriveCapBps = min(maxCeilingBps, s.overdriveCapBps*1.10)
+				s.overdriveAdjAt = now
+				if s.overdriveCapBps >= maxCeilingBps*0.98 ||
+					(s.overdriveInitBps > 0 && s.overdriveCapBps >= s.overdriveInitBps*1.40) {
+					s.overdriveCapBps = 0
+					s.overdriveInitBps = 0
+				}
+			}
+		}
+		s.prevSatTx = winTxRate
+		s.prevSatDeliv = winExactDeliv
+		s.prevSatLoss = winLoss
+		s.prevSatAt = now
+	}
+	if !s.sharedCapActive && s.sharedCapBps == 0 && s.overdriveCapBps > 0 && s.overdriveCapBps < effCeilingBps {
+		effCeilingBps = s.overdriveCapBps
 	}
 	activeTotal := 0
 	for _, sn := range snaps {
@@ -5866,8 +6074,9 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 				maxLockRatio      = 0.35
 			)
 			probeOutcome := "inconclusive"
-			if activeNonIdle > 0 && freshDecided >= minLockDecided && freshDeliv >= s.sharedCapStartDeliv*minLockDelivRatio &&
-				freshLoss <= maxLockLoss && freshLoss <= s.sharedCapStartLoss*maxLockRatio {
+			startDeliv0, startLoss0 := s.sharedCapStartDeliv, s.sharedCapStartLoss
+			if activeNonIdle > 0 && freshDecided >= minLockDecided && freshDeliv >= startDeliv0*minLockDelivRatio &&
+				freshLoss <= maxLockLoss && freshLoss <= startLoss0*maxLockRatio {
 				probeOutcome = "locked"
 				s.sharedCapReprobes = 0
 				// Stepping ALL lanes down together collapsed pure post-cut loss sharply -> SHARED HARD CAP!
@@ -5910,19 +6119,17 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 						c.updateFecForRandomLoss()
 					}
 				}
-			} else if activeNonIdle > 0 && freshDecided >= 35 && freshDeliv > 0 && s.sharedCapReprobes < 1 &&
-				((freshLoss >= 0.22 && probeCapUsed > freshDeliv*1.18) ||
-					(freshLoss > maxLockLoss && freshLoss < s.sharedCapStartLoss*0.60)) {
+			} else if activeNonIdle > 0 && freshDecided >= 35 && freshDeliv > 0 &&
+				freshLoss >= 0.22 && probeCapUsed > freshDeliv*1.18 && s.sharedCapReprobes < 1 {
 				probeOutcome = "reprobe"
 				s.sharedCapReprobes++
-				// Either burst-bucket trap (startDeliv inflated by ISP burst) OR partial policer relief
-				// (loss fell >40% when cutting rate, so link is rate-dependent, NOT random loss!) -> re-probe once.
+				// Burst-bucket trap: startDeliv was inflated by initial ISP burst allowance -> re-probe once at 0.76*freshDeliv.
 				beginCapProbe(freshDeliv, freshLoss)
 			} else if activeNonIdle > 0 && freshDecided >= 45 && freshLoss > maxLockLoss &&
-				freshLoss >= s.sharedCapStartLoss*0.60 {
+				(freshLoss >= startLoss0*0.55 || (freshDecided >= 75 && freshDeliv >= startDeliv0*0.50)) {
 				probeOutcome = "random"
 				s.sharedCapReprobes = 0
-				// Pure post-cut loss stayed rate-independent (>=60% of startLoss) after cutting pacing -> random/RED loss.
+				// Pure post-cut loss stayed high after cutting pacing -> non-hard-policer (random/RED loss).
 				s.sharedCapProvenRandom = true
 				for _, sn := range snaps {
 					if sn.Active && sn.CC != nil {
@@ -5937,7 +6144,7 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 			}
 			if s.opts.Stats {
 				log.Printf("rillv2 cap_probe outcome=%s start_mbps=%.1f start_loss=%.2f fresh_mbps=%.1f fresh_loss=%.2f n=%d scb=%.1f",
-					probeOutcome, s.sharedCapStartDeliv*8/1e6, s.sharedCapStartLoss, freshDeliv*8/1e6, freshLoss, freshDecided, s.sharedCapBps*8/1e6)
+					probeOutcome, startDeliv0*8/1e6, startLoss0, freshDeliv*8/1e6, freshLoss, freshDecided, s.sharedCapBps*8/1e6)
 			}
 		} else if activeTotal > 0 {
 			// Hold all active lanes cleanly at 0.76x measured delivered rate during the synchronized probe.
@@ -6169,7 +6376,7 @@ func (s *Session) runCoordinator(now time.Time, nextProactive *time.Time, should
 			}
 		}
 	} else if (!s.sharedCapProvenRandom || (winLoss >= 0.65 && sumPaceNow > winExactDeliv*3.0)) &&
-		!s.sharedPoliced.Load() && activeNonIdle >= 1 &&
+		!s.sharedPoliced.Load() && activeNonIdle >= 1 && cleanActiveLanes < 2 &&
 		winTxBytes >= 256*1024 && winTxRate >= sumPaceNow*0.40 &&
 		now.After(s.sharedCapNextProbeAt) &&
 		s.aggBwPrevActive && winDecided >= 60 &&

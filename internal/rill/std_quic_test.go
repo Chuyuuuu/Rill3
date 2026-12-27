@@ -645,3 +645,120 @@ func TestCrossLaneSkewGraceAndQuantileFEC(t *testing.T) {
 		t.Fatalf("CalcHarqTopUp(4, 20%%) = %d, want 6..8", got)
 	}
 }
+
+func TestDualStackPerFamilyECMPRotation(t *testing.T) {
+	now := time.Now()
+	makeLane := func(id uint32, v6 bool, loss float64, bw float64) LaneSnapshot {
+		cc := NewLaneCC(40, 1000, 0, now)
+		cc.State = CCProbeBW
+		cc.FastDecided = 200
+		cc.DeliveredBytes = 256 << 10
+		cc.LossRate = loss
+		cc.FastLoss = loss
+		cc.BtlBw = bw
+		cc.LastDelivBW = bw
+		cc.PacingRate = bw
+		cc.SRTT = 80 * time.Millisecond
+		if v6 {
+			cc.SRTT = 320 * time.Millisecond
+		}
+		return LaneSnapshot{
+			LaneID: id,
+			Age:    5 * time.Second,
+			Active: true,
+			IsV6:   v6,
+			CC:     cc,
+		}
+	}
+
+	// Case A: Entire IPv4 family is degraded (45% loss) while IPv6 is clean (4% loss).
+	// Cross-family quarantine MUST throttle IPv4 lanes, while ECMP rotation MUST NOT churn IPv4
+	// against IPv6 (re-dialing IPv4 on the same broken family causes startup loss bursts).
+	snaps := []LaneSnapshot{
+		makeLane(1, false, 0.45, 2<<20),
+		makeLane(2, false, 0.48, 2<<20),
+		makeLane(3, true, 0.04, 15<<20),
+		makeLane(4, true, 0.04, 15<<20),
+	}
+	dec := Coordinate(snaps, 0)
+	if dec.RotateLaneID != 0 {
+		t.Fatalf("expected no cross-family ECMP rotation when entire IPv4 family is lossy, got rotate lane=%d (ecmp=%v)", dec.RotateLaneID, dec.RotateECMP)
+	}
+	if !snaps[0].CC.Quarantined || !snaps[1].CC.Quarantined {
+		t.Fatalf("expected degraded IPv4 lanes to be quarantined while clean IPv6 exists: q0=%v q1=%v", snaps[0].CC.Quarantined, snaps[1].CC.Quarantined)
+	}
+	if snaps[2].CC.Quarantined || snaps[3].CC.Quarantined {
+		t.Fatalf("expected clean IPv6 lanes not to be quarantined")
+	}
+
+	// Case B: One IPv4 lane is a bad ECMP outlier (48% loss) while a same-family IPv4 sibling is clean (3% loss).
+	// Same-family ECMP rotation MUST rotate the broken IPv4 lane!
+	snapsSame := []LaneSnapshot{
+		makeLane(1, false, 0.48, 2<<20),
+		makeLane(2, false, 0.03, 15<<20),
+		makeLane(3, true, 0.04, 15<<20),
+		makeLane(4, true, 0.04, 15<<20),
+	}
+	decSame := Coordinate(snapsSame, 0)
+	if decSame.RotateLaneID != 1 || !decSame.RotateECMP {
+		t.Fatalf("expected same-family ECMP rotation of broken IPv4 lane 1, got id=%d ecmp=%v", decSame.RotateLaneID, decSame.RotateECMP)
+	}
+}
+
+func TestSessionOverdriveElasticityGovernor(t *testing.T) {
+	now := time.Now()
+	newSess := func() (*Session, *laneState) {
+		s := NewSession(context.Background(), true, nil, SessionOptions{
+			Lanes:       1,
+			InitialMbps: 40,
+			MaxMbps:     1000,
+		})
+		t.Cleanup(s.Close)
+		cc := NewLaneCC(40, 1000, 0, now)
+		cc.State = CCProbeBW
+		cc.SRTT = 80 * time.Millisecond
+		cc.MinRTT = 80 * time.Millisecond
+		cc.BtlBw = 25e6
+		cc.PacingRate = 60e6
+		cc.LastSentAt = now
+		l := newLaneState(1, 1, nil, netip.AddrPort{}, false, SocketCaps{}, cc, laneActive, now)
+		s.lanes = append(s.lanes, l)
+		s.aggBwPrevActive = true
+		s.sharedCapProvenRandom = true
+		s.sharedCapLastAt = now.Add(-200 * time.Millisecond)
+		s.lastDataActivity.Store(now.UnixNano())
+		return s, l
+	}
+
+	// Case 1: Independent 30% random loss (TX 300 Mbps -> Deliv 210 Mbps, 30% loss, ratio 1.43x).
+	// Overdrive governor MUST NOT engage.
+	sRand, lRand := newSess()
+	lRand.cc.PacingRate = 38e6 // ~304 Mbps
+	sRand.Stats.WireTxBytes.Store(7_600_000)
+	lRand.cc.DeliveredBytes = 5_250_000
+	sRand.Stats.PktsAcked.Store(350)
+	sRand.Stats.PktsLost.Store(150) // 30%
+	var np time.Time
+	sRand.runCoordinator(now, &np, false)
+	if sRand.overdriveCapBps != 0 {
+		t.Fatalf("expected overdrive governor NOT to fire on 30%% independent random loss, got cap=%.1f Mbps", sRand.overdriveCapBps*8/1e6)
+	}
+
+	// Case 2: Severe congestion overdrive (TX 480 Mbps -> Deliv 192 Mbps, 55% loss, ratio 2.50x).
+	// Overdrive governor MUST engage near ~1.32x delivered (~253 Mbps) and decay inflated RandomLoss.
+	sOv, lOv := newSess()
+	lOv.cc.PacingRate = 65e6
+	lOv.cc.RandomLoss = 0.45
+	lOv.cc.LossRate = 0.55
+	sOv.Stats.WireTxBytes.Store(12_000_000) // 60 MB/s = 480 Mbps over 0.2s
+	lOv.cc.DeliveredBytes = 4_800_000       // 24 MB/s = 192 Mbps
+	sOv.Stats.PktsAcked.Store(225)
+	sOv.Stats.PktsLost.Store(275) // 55%
+	sOv.runCoordinator(now, &np, false)
+	if sOv.overdriveCapBps <= 0 || sOv.overdriveCapBps > 40e6 {
+		t.Fatalf("expected overdrive governor to engage near ~1.32x delivered (~31.7 MB/s), got %.1f Mbps", sOv.overdriveCapBps*8/1e6)
+	}
+	if lOv.cc.RandomLoss >= 0.40 {
+		t.Fatalf("expected inflated RandomLoss to decay on overdrive trigger, got %.2f", lOv.cc.RandomLoss)
+	}
+}
