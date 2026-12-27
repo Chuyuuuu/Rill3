@@ -112,11 +112,12 @@ func newMD3MaterialTheme(pal md3Palette) *material.Theme {
 	col, hasSC := loadAppFontCollection()
 	opts := []text.ShaperOption{text.WithCollection(col)}
 	if hasSC {
-		// Skip scanning the entire OS font directory (e.g. hundreds of files in
-		// C:\Windows\Fonts) on startup since our CJK + Latin collection is complete.
+		// Skip scanning OS font directories (e.g. C:\Windows\Fonts) on startup
+		// since our embedded Google Fonts Latin + Monospace + CJK bundle is complete.
 		opts = append(opts, text.NoSystemFonts())
 	}
 	th.Shaper = text.NewShaper(opts...)
+	th.Face = "Google Sans, Noto Sans SC"
 	applyMD3ToTheme(th, pal)
 	return th
 }
@@ -129,7 +130,12 @@ func applyMD3ToTheme(th *material.Theme, pal md3Palette) {
 }
 
 var (
-	fontRegular = font.Font{Typeface: "RillSC, Go", Weight: font.Normal}
-	fontMedium  = font.Font{Typeface: "RillSC, Go", Weight: font.Medium}
-	fontMono    = font.Font{Typeface: "Go Mono, RillSC", Weight: font.Normal}
+	// Google Fonts Material Design 3 typography roles:
+	//   - UI Sans: Google Sans (Latin/Numbers/Symbols) + Noto Sans SC (CJK)
+	//   - Mono / Telemetry: Google Sans Code + Noto Sans SC (CJK)
+	fontRegular  = font.Font{Typeface: "Google Sans, Noto Sans SC", Weight: font.Normal}
+	fontMedium   = font.Font{Typeface: "Google Sans, Noto Sans SC", Weight: font.Medium}
+	fontSemiBold = font.Font{Typeface: "Google Sans, Noto Sans SC", Weight: font.SemiBold}
+	fontMono     = font.Font{Typeface: "Google Sans Code, Noto Sans SC", Weight: font.Normal}
+	fontMonoMed  = font.Font{Typeface: "Google Sans Code, Noto Sans SC", Weight: font.Medium}
 )

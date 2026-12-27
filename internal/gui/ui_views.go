@@ -111,13 +111,13 @@ func (g *guiApp) layoutHeroCard(gtx layout.Context, state stateResponse) layout.
 									}
 									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return labelSingleLine(gtx, g.th, heading, unit.Sp(20), g.pal.OnSurface, fontMedium)
+											return labelSingleLine(gtx, g.th, heading, unit.Sp(20), g.pal.OnSurface, fontSemiBold)
 										}),
 										layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 											return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													return labelSingleLine(gtx, g.th, nodeName, unit.Sp(13), g.pal.OnSurfaceVariant, fontRegular)
+													return labelSingleLine(gtx, g.th, nodeName, unit.Sp(13), g.pal.OnSurfaceVariant, fontMedium)
 												}),
 												layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -188,7 +188,7 @@ func (g *guiApp) layoutHeroCard(gtx layout.Context, state stateResponse) layout.
 								}),
 								layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return labelSingleLine(gtx, g.th, fmt.Sprintf("%.1f Mbps", state.DownMbps), unit.Sp(13), g.pal.OnSurface, fontMedium)
+									return labelSingleLine(gtx, g.th, fmt.Sprintf("%.1f Mbps", state.DownMbps), unit.Sp(13), g.pal.OnSurface, fontMonoMed)
 								}),
 								layout.Rigid(layout.Spacer{Width: unit.Dp(22)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -196,7 +196,7 @@ func (g *guiApp) layoutHeroCard(gtx layout.Context, state stateResponse) layout.
 								}),
 								layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return labelSingleLine(gtx, g.th, fmt.Sprintf("%.1f Mbps", state.UpMbps), unit.Sp(13), g.pal.OnSurface, fontMedium)
+									return labelSingleLine(gtx, g.th, fmt.Sprintf("%.1f Mbps", state.UpMbps), unit.Sp(13), g.pal.OnSurface, fontMonoMed)
 								}),
 							}
 							if state.Connected && rtt > 0 {
@@ -207,7 +207,7 @@ func (g *guiApp) layoutHeroCard(gtx layout.Context, state stateResponse) layout.
 									}),
 									layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return labelSingleLine(gtx, g.th, fmt.Sprintf("%d ms", int(math.Round(rtt))), unit.Sp(13), g.pal.OnSurface, fontMedium)
+										return labelSingleLine(gtx, g.th, fmt.Sprintf("%d ms", int(math.Round(rtt))), unit.Sp(13), g.pal.OnSurface, fontMonoMed)
 									}),
 								)
 							}
@@ -353,8 +353,10 @@ func (g *guiApp) layoutNodeRow(gtx layout.Context, state stateResponse, n nodeVi
 						}
 						txt := "超时"
 						col := g.pal.Error
+						probeFont := fontMedium
 						if n.Probe.OK {
 							txt = fmt.Sprintf("%d ms", n.Probe.LatencyMs)
+							probeFont = fontMonoMed
 							switch {
 							case n.Probe.LatencyMs < 700:
 								col = g.pal.Success
@@ -365,7 +367,7 @@ func (g *guiApp) layoutNodeRow(gtx layout.Context, state stateResponse, n nodeVi
 							}
 						}
 						return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return labelSingleLine(gtx, g.th, txt, unit.Sp(13), col, fontMedium)
+							return labelSingleLine(gtx, g.th, txt, unit.Sp(13), col, probeFont)
 						})
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -393,7 +395,7 @@ func (g *guiApp) layoutLogsTab(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Bottom: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return labelSingleLine(gtx, g.th, "日志", unit.Sp(24), g.pal.OnSurface, fontRegular)
+						return labelSingleLine(gtx, g.th, "日志", unit.Sp(24), g.pal.OnSurface, fontMedium)
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return pillButton(gtx, g.th, g.pal, &g.clearLogsBtn, "清空", g.pal.Bg, g.pal.Primary, unit.Dp(14), unit.Dp(36))
@@ -432,7 +434,7 @@ func (g *guiApp) layoutSettingsTab(gtx layout.Context, state stateResponse) layo
 		switch idx {
 		case 0:
 			return layout.Inset{Bottom: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return labelSingleLine(gtx, g.th, "设置", unit.Sp(24), g.pal.OnSurface, fontRegular)
+				return labelSingleLine(gtx, g.th, "设置", unit.Sp(24), g.pal.OnSurface, fontMedium)
 			})
 		case 1:
 			return g.layoutSettingsCard(gtx, state)
