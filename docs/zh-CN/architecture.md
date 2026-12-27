@@ -2,28 +2,28 @@
 
 [English](../en/architecture.md) · **简体中文**
 
-## 1. 协议拟态与后量子认证
+## 1. 标准 QUIC v1 与后量子 TLS 1.3 传输栈
 
-- **真 RFC 9001 Chrome QUIC v1 Initial（`-cover mimic`）**：1-RTT 会话握手发射标准 2×1250B QUIC v1 Initial 报文，可使用公开 Initial salt 解密出合法 TLS 1.3 ClientHello（含 GREASE、SNI、ALPN `h3`、`0x11ec` `X25519MLKEM768`、`0xfe0d` ECH、`0x0039` QUIC Transport Parameters）。
-- **混合后量子密钥派生**：主密钥融合 Static-Static X25519、Ephemeral X25519 与 **ML-KEM-768 (FIPS 203)**，配合 Ed25519 双向签名认证，零离线口令爆破面，支持 `MultiIdentity` 多用户完全隔离。
-- **兄弟通道与零额外开销数据面**：多路并发通道建链与动态轮换均由 Chrome 0-RTT PSK Initial 发起；数据面运行于 0 额外封装开销的 RFC 9001 1-RTT Short Header（单通道恒定 8B DCID）。
-- **多协议兜底与抗探测回落**：内置 `-cover webrtc`（DTLS 1.2 + SRTP/RTP）与 `-cover auto`（`mimic -> webrtc -> raw -> REALITY TCP`）自动降级；未认证探测透明转发至 `-fallback` 真实 HTTP/3 站点，严格执行 RFC 9000 3× 防放大与 ≥8B 后端 SCID 验证，并支持 `-probe-site` 启动自动镜像目标站点握手画像。
+- **原生 RFC 9000/9001/9221 QUIC v1（`-cover quic`，默认；兼容 `mimic` 别名）**：主通道与全部兄弟 UDP 通道均由未魔改上游 `quic-go` 与 `crypto/tls` 完成标准 QUIC v1 + TLS 1.3（`X25519MLKEM768`，ALPN `h3`）握手，线上包头与密钥调度严格遵循 RFC 9001。
+- **TLS Exporter 绑定的 Ed25519 双向认证**：在加密 QUIC Stream 0 内交换绑定 RFC 8446 TLS 1.3 `ExportKeyingMaterial` 上下文的 Ed25519 签名鉴权帧，支持 `MultiIdentity` 多用户完全隔离；未认证连接仅按标准 QUIC/HTTP3 错误码关闭，不暴露协议指纹。
+- **零拷贝 RFC 9001 1-RTT 高速数据面（`-quic-cc rill` vs `-quic-cc cubic`）**：Stream 0 完成鉴权后，默认 `-quic-cc rill` 依据 RFC 9001 §5.1/5.3/5.4 直接从本次 TLS 1.3 协商的 1-RTT 流量密钥派生加解密与包头保护状态，将 1-RTT `DATAGRAM`（`0x30`）数据面切换至零分配原地 Short Header 管线并直通 Linux `UDP_GSO` / `UDP_GRO`（仅 26B 线开销）；`-quic-cc cubic` 则保留 `quic-go` 原生 RFC 9221 数据报泵与 Cubic 拥塞控制。
+- **阻断生存与兼容回退**：`-cover auto` 在 UDP 阻断时无缝切换至标准 TLS 1.3 TCP（`-reality`）；`-cover webrtc` / `-cover raw` 保留用于兼容诊断。
 
 ## 2. 异构多轨并发传输
 
-- **真实内核 TLS 1.3 REALITY TCP（`-reality-listen` / `-reality`）**：零 root 权限运行于原生 OS TCP 协议栈，完成 Chrome TLS 1.3 REALITY 握手；未认证连接透明拼接至 `-reality-fallback` 真实 HTTPS 站点。可在 UDP 全阻断时独立运行，或通过 `-tcp-rail auto|always` 与 UDP 通道跨协议并发聚合。
+- **标准内核 TLS 1.3 TCP 轨道（`-reality-listen` / `-reality`）**：零 root 权限运行于原生 OS TCP 协议栈，完成标准 TLS 1.3（`X25519MLKEM768`）与 Exporter 绑定 Ed25519 鉴权；未认证连接透明拼接至 `-reality-fallback` 真实 HTTPS 站点。可在 UDP 全阻断时独立运行，或通过 `-tcp-rail auto|always` 与 QUIC UDP 通道跨协议并发聚合。
 - **Fake-TCP 引擎**：内置高保真 Fake-TCP 轨道，支持 SYN-ISN 时间窗 HMAC 鉴权、RFC 5961 盲 RST 抵御与 TLS 1.3 ApplicationData GSO/GRO 合并重组。
 
-## 3. 条带 RLNC 与 SIMD 数据面
+## 3. 低开销条带 RLNC 与 SIMD 数据面
 
-- **双轨滑动窗口 RLNC**：拆分低延迟交互快轨（8 包窗口）与高吞吐主轨（32 包窗口），采用互不相交条带分代编码与 Coded-ARQ 新线性组合重传。
+- **双轨互不相交条带 RLNC + HARQ**：拆分低延迟交互快轨与高吞吐主轨（64 包 L2 缓存驻留分代条带）。主轨采用贴近 Shannon 下界的紧致首轮冗余，配合连续二项式接收端驱动 HARQ 与自适应跨通道偏斜保护（`rttSpread` + 实测无损源条带到达跨度 `rxSpan`），在消除多 RTT 队头阻塞的同时将线流量消耗紧压在纯 ARQ 附近。
 - **原生 SIMD GF(2⁸) 内核**：为 `amd64`（AVX2/SSSE3 `VPSHUFB`/`PSHUFB`）与 `arm64`（NEON `VTBL`）手写 4-way 向量汇编核，并保留通用纯 Go 回退实现。
-- **低尾延迟发包管线**：支持多包 GSO（`UDP_SEGMENT`，8 包去相关批次）、`sendmmsg`、`SO_TXTIME` 硬件/内核级发包平滑、RTT 衰减 SRPT 交互流抢占与 0-RTT 双通道首包竞速。
+- **低尾延迟发包管线**：支持多包 GSO（`UDP_SEGMENT`，8 包去相关批次）、内核 `UDP_GRO` 超大包原地拆包、`sendmmsg`、RTT 衰减 SRPT 交互流抢占与 0-RTT 双通道首包竞速。
 
 ## 4. 自适应拥塞控制 v3
 
 - **前向单向排队延迟（OWD）**：`FrameAck` 携带接收端单调微秒时钟，精确剥离反向链路拥塞干扰。
-- **丢包与共享瓶颈识别**：结合突发丢包方差（`Mood`）、最高 65% 纯自适应随机丢包补偿、成对 OWD 协方差共享瓶颈识别、已验证 MTU 保护以及 30 秒聚合带宽滤波器。
+- **丢包、`MinLoss` 与多路聚合守恒**：结合突发丢包方差（`Mood`）、与 BBR `MinRTT` 对称的 15 秒滑动窗口 `MinLoss` 滤波器（精准剥离链路底噪随机丢包与多路过载丢包）、`≥320 ms` 平滑聚合带宽守恒、成对 OWD 协方差共享瓶颈识别以及原生 DF 位 DPLPMTUD。
 - **被动 Drop-Window 长度黑洞规避**：基于精确 SACK 的 48×32B 分桶统计与 KL 散度检验及双向同步，自动触发 Pad-Up / Split-Down 绕过 ISP 包长黑洞。
 - **在线 `QoSProfiler`**：在线学习有状态 per-5-tuple 限速阈值，在触及阈值前按 `0.80×` 执行 Make-Before-Break 热备通道轮换。
 

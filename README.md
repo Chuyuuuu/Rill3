@@ -18,11 +18,10 @@
 
 ## Features
 
-- **RFC 9001 QUIC v1 Mimicry & Post-Quantum Auth** — Handshakes mimic standard Chrome QUIC v1 Initial packets (`X25519MLKEM768`, GREASE, ECH, ALPN `h3`) with hybrid X25519 + **ML-KEM-768 (FIPS 203)** key exchange and mutual Ed25519 authentication; supports `-cover webrtc` (DTLS 1.2 + SRTP) and `-cover auto` fallback.
-- **Anti-Probing HTTP/3 Fallback** — Unauthenticated probes transparently fall back to a real HTTP/3 origin (`-fallback`) with strict RFC 9000 3× anti-amplification limits and automatic startup site profiling (`-probe-site`).
-- **Heterogeneous Multi-Rail Transport** — Concurrent IPv4/IPv6 UDP multipath with optional kernel TLS 1.3 **REALITY TCP** rail (`-reality`, `-tcp-rail auto|always`) for UDP-blocked survival or cross-protocol aggregation, plus a built-in Fake-TCP engine.
-- **SIMD RLNC FEC & Low-Latency Data Plane** — Dual-track disjoint-stripe sliding-window RLNC with Coded-ARQ, native 4-way AVX2/SSSE3 and ARM64 NEON GF(2⁸) kernels, batched GSO (`UDP_SEGMENT`) / `sendmmsg` / `SO_TXTIME`, SRPT interactive preemption, and 0-RTT dual-lane racing.
-- **Adaptive Congestion Control v3** — Forward one-way queuing delay (OWD) estimation immune to reverse-path congestion, adaptive loss compensation, shared-bottleneck detection, passive SACK drop-window evasion, and online `QoSProfiler` Make-Before-Break lane rotation.
+- **Standard RFC 9000/9001/9221 QUIC v1 & Post-Quantum TLS 1.3** — Built directly on upstream `quic-go` and `crypto/tls` with native TLS 1.3 `X25519MLKEM768` (FIPS 203) hybrid post-quantum key exchange, ALPN `h3`, TLS Exporter-bound mutual Ed25519 authentication, and a zero-copy RFC 9001 1-RTT Short Header fast path (`-cover quic`, `-quic-cc rill|cubic`).
+- **Heterogeneous Multi-Rail Transport** — Concurrent IPv4/IPv6 UDP multipath with an optional standard kernel **TLS 1.3 TCP** rail (`-reality`, `-tcp-rail auto|always`) with transparent HTTPS fallback for UDP-blocked survival or cross-protocol aggregation, plus a built-in Fake-TCP engine.
+- **Shannon-Lean SIMD RLNC FEC & Low-Latency Data Plane** — Dual-track disjoint-stripe RLNC + receiver-driven HARQ with adaptive cross-lane skew grace, native 4-way AVX2/SSSE3 and ARM64 NEON GF(2⁸) kernels, batched GSO (`UDP_SEGMENT`) / GRO (`UDP_GRO`) / `sendmmsg`, SRPT interactive preemption, and 0-RTT dual-lane racing.
+- **Adaptive Congestion Control v3** — Forward one-way queuing delay (OWD) estimation immune to reverse-path congestion, windowed `MinLoss` overdrive protection, multi-path aggregate conservation, shared-bottleneck detection, passive SACK drop-window evasion, and online `QoSProfiler` Make-Before-Break lane rotation.
 - **CLI, Mixed Proxy & Desktop App** — Ships with `rill` (server + SOCKS5 TCP/UDP), `rill-client` (mixed SOCKS5 + HTTP/HTTPS, multi-node JSON, `rill://` URIs), and `rill-gui` (native GPU Gio desktop client, macOS/Windows tray, system proxy toggle, interactive TTY menu, and Universal `Rill.app`).
 
 ## Documentation

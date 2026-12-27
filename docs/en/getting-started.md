@@ -45,20 +45,20 @@ Each side needs its own `.key`/`.crt` plus the peer's `.crt` in the identity dir
 
 ## Server Setup
 
-Start the Rill/3 server on UDP 443 with RFC 9001 Chrome QUIC mimicry, HTTP/3 fallback, startup site profiling, and a kernel TLS 1.3 REALITY TCP rail on TCP 443:
+Start the Rill/3 server on UDP 443 with standard RFC 9000/9001/9221 QUIC v1 + TLS 1.3 (`X25519MLKEM768`) and a standard kernel TLS 1.3 TCP rail on TCP 443:
 
 ```sh
 bin/rill server -dual -identity /etc/rill -listen 0.0.0.0:443 \
-  -cover mimic -sni www.apple.com \
-  -fallback www.apple.com:443 -probe-site \
+  -cover quic -quic-cc rill -sni www.apple.com \
   -reality-listen 0.0.0.0:443 -reality-fallback www.apple.com:443 \
-  -initial 80 -mbps 400
+  -initial 80 -mbps 1000
 ```
 
 Common server flags:
 
 - `-dual`: Listen on `[::]` alongside the IPv4 wildcard port.
-- `-cover mimic|webrtc|raw|auto`: Outer wire protocol cover (default `mimic`).
+- `-cover quic|auto|webrtc|raw`: Outer protocol stack (default `quic`; `mimic` is accepted as an alias for `quic`).
+- `-quic-cc rill|cubic`: Congestion control mode on standard QUIC v1 (`rill` enables Rill's adaptive CC + RLNC + zero-copy RFC 9001 1-RTT fast path; `cubic` uses `quic-go`'s default Cubic).
 - `-stealth off|standard|high`: Traffic shaping level (default `standard`).
 - `-port-range`: Optional UDP port list or range (e.g. `443,8443` or `20000-20031`).
 - `-mbps`: Safety ceiling for aggregate UDP send rate in Mbps (default `400`; congestion control runs pure adaptive by default without needing `-target-mbps`).
@@ -72,7 +72,7 @@ Common server flags:
 bin/rill client -identity ~/.config/rill \
   -server SERVER_IPV4:443 -alternate "[SERVER_IPV6]:443" \
   -reality SERVER_IPV4:443 -tcp-rail auto \
-  -cover mimic -sni www.apple.com -lanes 4 -elastic \
+  -cover quic -sni www.apple.com -lanes 4 -elastic \
   -listen 127.0.0.1:18780
 ```
 
@@ -83,10 +83,10 @@ Export a standalone `rill://` URI or single-file JSON config from an identity di
 ```sh
 bin/rill-client export-url -identity ~/.config/rill \
   -server SERVER_IPV4:443 -alternate "[SERVER_IPV6]:443" \
-  -reality SERVER_IPV4:443 -cover mimic -sni www.apple.com
+  -reality SERVER_IPV4:443 -cover quic -sni www.apple.com
 
 bin/rill-client export-config -identity ~/.config/rill \
-  -server SERVER_IPV4:443 -cover mimic > ~/.config/rill/rill3-nodes.json
+  -server SERVER_IPV4:443 -cover quic > ~/.config/rill/rill3-nodes.json
 ```
 
 Run directly from a URI or multi-node JSON bundle:

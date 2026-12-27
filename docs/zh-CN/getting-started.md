@@ -45,20 +45,20 @@ bin/rill keygen -role server -identity /etc/rill
 
 ## 服务端启动
 
-在 UDP 443 启动真 RFC 9001 Chrome QUIC 拟态与 HTTP/3 回落，并在 TCP 443 启动内核 TLS 1.3 REALITY 轨道：
+在 UDP 443 启动标准 RFC 9000/9001/9221 QUIC v1 + TLS 1.3（`X25519MLKEM768`），并在 TCP 443 启动标准内核 TLS 1.3 TCP 轨道：
 
 ```sh
 bin/rill server -dual -identity /etc/rill -listen 0.0.0.0:443 \
-  -cover mimic -sni www.apple.com \
-  -fallback www.apple.com:443 -probe-site \
+  -cover quic -quic-cc rill -sni www.apple.com \
   -reality-listen 0.0.0.0:443 -reality-fallback www.apple.com:443 \
-  -initial 80 -mbps 400
+  -initial 80 -mbps 1000
 ```
 
 常用服务端参数：
 
 - `-dual`：同时在 IPv6 `[::]` 监听同端口。
-- `-cover mimic|webrtc|raw|auto`：外层协议拟态模式（默认 `mimic`）。
+- `-cover quic|auto|webrtc|raw`：外层传输协议栈（默认 `quic`；兼容旧配置别名 `mimic`）。
+- `-quic-cc rill|cubic`：标准 QUIC v1 拥塞控制模式（`rill` 启用自适应 CC + 条带 RLNC + 零拷贝 RFC 9001 1-RTT 高速路径；`cubic` 使用 `quic-go` 默认 Cubic）。
 - `-stealth off|standard|high`：流量整形强度（默认 `standard`）。
 - `-port-range`：可选多端口或端口段（例如 `443,8443` 或 `20000-20031`）。
 - `-mbps`：聚合发包速率保护上限（Mbps，默认 `400`；拥塞控制默认纯自适应，无需配置 `-target-mbps`）。
@@ -72,7 +72,7 @@ bin/rill server -dual -identity /etc/rill -listen 0.0.0.0:443 \
 bin/rill client -identity ~/.config/rill \
   -server SERVER_IPV4:443 -alternate "[SERVER_IPV6]:443" \
   -reality SERVER_IPV4:443 -tcp-rail auto \
-  -cover mimic -sni www.apple.com -lanes 4 -elastic \
+  -cover quic -sni www.apple.com -lanes 4 -elastic \
   -listen 127.0.0.1:18780
 ```
 
@@ -83,10 +83,10 @@ bin/rill client -identity ~/.config/rill \
 ```sh
 bin/rill-client export-url -identity ~/.config/rill \
   -server SERVER_IPV4:443 -alternate "[SERVER_IPV6]:443" \
-  -reality SERVER_IPV4:443 -cover mimic -sni www.apple.com
+  -reality SERVER_IPV4:443 -cover quic -sni www.apple.com
 
 bin/rill-client export-config -identity ~/.config/rill \
-  -server SERVER_IPV4:443 -cover mimic > ~/.config/rill/rill3-nodes.json
+  -server SERVER_IPV4:443 -cover quic > ~/.config/rill/rill3-nodes.json
 ```
 
 通过 URI 或多节点 JSON 启动：

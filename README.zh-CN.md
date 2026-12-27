@@ -18,11 +18,10 @@
 
 ## 核心特性
 
-- **真 RFC 9001 QUIC v1 拟态与后量子认证** — 握手为标准 Chrome QUIC v1 Initial（含 `X25519MLKEM768`、GREASE、ECH、ALPN `h3`），融合 X25519 与 **ML-KEM-768 (FIPS 203)** 密钥协商及 Ed25519 双向认证；支持 `-cover webrtc`（DTLS 1.2 + SRTP）与 `-cover auto` 自动降级。
-- **严格 3× 防放大 HTTP/3 回落** — 未认证探测流量透明转发至真实 HTTP/3 站点（`-fallback`），严格执行 RFC 9000 3× 防放大上限，支持 `-probe-site` 启动自动镜像目标站点握手特征。
-- **异构多轨并发传输** — 支持 IPv4/IPv6 双栈多路 UDP 聚合，并可挂载零 root 内核 TLS 1.3 **REALITY TCP** 轨道（`-reality`、`-tcp-rail auto|always`）实现 UDP 阻断生存与跨协议聚合，同时内置 Fake-TCP 引擎。
-- **SIMD 条带 RLNC 与低尾延迟数据面** — 双轨滑动窗口喷泉 RLNC + Coded-ARQ，原生 4-way AVX2/SSSE3 与 ARM64 NEON GF(2⁸) 汇编内核，支持 `UDP_SEGMENT` GSO / `sendmmsg` / `SO_TXTIME` 批量发射、SRPT 交互抢占与 0-RTT 双通道首包竞速。
-- **自适应拥塞控制 v3** — 基于前向单向排队延迟（OWD）彻底免疫反向拥塞，结合突发丢包自适应补偿、共享瓶颈识别、被动 SACK 长度丢包窗口规避与 `QoSProfiler` 热备轮换。
+- **标准 RFC 9000/9001/9221 QUIC v1 与后量子 TLS 1.3** — 基于原生上游 `quic-go` 与 `crypto/tls` 栈，握手采用标准 TLS 1.3 `X25519MLKEM768`（FIPS 203）混合后量子密钥交换、ALPN `h3`、绑定 TLS Exporter 的 Ed25519 双向认证，以及零拷贝 RFC 9001 1-RTT Short Header 高速数据面（`-cover quic`，`-quic-cc rill|cubic`）。
+- **异构多轨并发传输** — 支持 IPv4/IPv6 双栈多路 UDP 聚合，并可挂载零 root 内核标准 **TLS 1.3 TCP** 轨道（`-reality`、`-tcp-rail auto|always`，未认证探测透明回落至真实 HTTPS 站点）实现 UDP 阻断生存与跨协议聚合，同时内置 Fake-TCP 引擎。
+- **低流量开销 SIMD 条带 RLNC 与低尾延迟数据面** — 双轨互不相交条带 RLNC + 接收端驱动 HARQ 与自适应跨通道偏斜保护，原生 4-way AVX2/SSSE3 与 ARM64 NEON GF(2⁸) 汇编内核，支持 `UDP_SEGMENT` GSO / `UDP_GRO` / `sendmmsg` 批量收发、SRPT 交互抢占与 0-RTT 双通道首包竞速。
+- **自适应拥塞控制 v3** — 基于前向单向排队延迟（OWD）彻底免疫反向拥塞，结合滑动窗 `MinLoss` 防猛灌守恒机制、共享瓶颈识别、被动 SACK 长度丢包窗口规避与 `QoSProfiler` 热备轮换。
 - **全形态客户端与桌面应用** — 提供 `rill`（服务端 + SOCKS5 TCP/UDP）、`rill-client`（混合 SOCKS5 + HTTP/HTTPS、多节点 JSON、`rill://` 链接）以及 `rill-gui`（原生 GPU Gio 桌面端、macOS/Windows 托盘、系统代理接管、终端交互菜单与 Universal `Rill.app`）。
 
 ## 文档

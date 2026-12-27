@@ -2,28 +2,28 @@
 
 [简体中文](../zh-CN/architecture.md) · **English**
 
-## 1. Wire Mimicry & Post-Quantum Authentication
+## 1. Standard QUIC v1 + Post-Quantum TLS 1.3 Transport
 
-- **RFC 9001 Chrome QUIC v1 Initial (`-cover mimic`)**: The 1-RTT session handshake emits standard 2×1250B QUIC v1 Initial packets decryptable with the public RFC 9001 Initial salt into a structurally valid TLS 1.3 ClientHello (GREASE, SNI, ALPN `h3`, `0x11ec` `X25519MLKEM768`, `0xfe0d` ECH, `0x0039` QUIC Transport Parameters).
-- **Hybrid Post-Quantum Key Schedule**: Session master keys combine Static-Static X25519, Ephemeral X25519, and **ML-KEM-768 (FIPS 203)** with mutual Ed25519 signatures, eliminating offline password-guessing surfaces and supporting `MultiIdentity` per-user isolation.
-- **Sibling Lanes & Data Plane**: Additional UDP lanes and proactive rotations attach via Chrome 0-RTT PSK Initials; steady-state data runs over zero-overhead RFC 9001 1-RTT Short Headers with a constant 8-byte DCID per lane.
-- **Fallback Covers & Probing Defense**: Supports `-cover webrtc` (DTLS 1.2 + SRTP/RTP) and `-cover auto` (`mimic -> webrtc -> raw -> REALITY TCP`). Unauthenticated probes are transparently forwarded to `-fallback` under strict RFC 9000 3× anti-amplification limits and `≥8B` backend SCID validation; `-probe-site` automatically mirrors the fallback origin's handshake profile at startup.
+- **Genuine RFC 9000/9001/9221 QUIC v1 (`-cover quic`, default; `mimic` accepted as alias)**: Every primary and sibling UDP lane completes a genuine standard QUIC v1 + TLS 1.3 (`X25519MLKEM768`, ALPN `h3`) handshake via unmodified upstream `quic-go` and `crypto/tls`, using RFC 9001 Initial/Handshake/1-RTT packet protection on the wire.
+- **TLS Exporter-Bound Mutual Ed25519 Auth**: Inside encrypted QUIC Stream 0, peers exchange a compact authentication frame signed with Ed25519 over the RFC 8446 TLS 1.3 `ExportKeyingMaterial` context (binding credentials cryptographically to the post-quantum TLS 1.3 session and supporting `MultiIdentity` per-user isolation). Unauthenticated QUIC connections receive standard QUIC/HTTP3 error closures without exposing Rill.
+- **Zero-Copy RFC 9001 1-RTT Fast Path (`-quic-cc rill` vs. `-quic-cc cubic`)**: After TLS 1.3 authentication completes on Stream 0, `-quic-cc rill` (default) derives RFC 9001 Section 5.1/5.3/5.4 1-RTT traffic keys directly from the negotiated TLS 1.3 application secrets and switches the 1-RTT `DATAGRAM` (`0x30`) data plane onto an allocation-free in-place Short Header engine with native Linux `UDP_GSO` / `UDP_GRO` (26B wire overhead), while `-quic-cc cubic` stays on `quic-go`'s built-in RFC 9221 datagram pump + Cubic congestion control.
+- **Survival & Fallback**: `-cover auto` falls back seamlessly from QUIC v1 to standard TLS 1.3 TCP (`-reality`) when UDP is blocked; legacy `-cover webrtc` / `-cover raw` remain available for diagnostics.
 
 ## 2. Heterogeneous Multi-Rail Transport
 
-- **Kernel TLS 1.3 REALITY TCP (`-reality-listen` / `-reality`)**: Runs over the native OS TCP stack without root privileges using a Chrome TLS 1.3 REALITY handshake; unauthenticated clients splice transparently to `-reality-fallback`. Operates standalone when UDP is blocked or concurrently alongside UDP lanes (`-tcp-rail auto|always`).
+- **Kernel TLS 1.3 TCP Rail (`-reality-listen` / `-reality`)**: Runs over the native OS TCP stack without root privileges using standard TLS 1.3 (`X25519MLKEM768`) + Exporter-bound Ed25519 auth; unauthenticated clients splice transparently to `-reality-fallback`. Operates standalone when UDP is blocked or concurrently alongside QUIC UDP lanes (`-tcp-rail auto|always`).
 - **Fake-TCP Engine**: Built-in synthetic TCP rail featuring SYN-ISN time-window HMAC authentication, RFC 5961 blind-RST defense, and TLS 1.3 ApplicationData GSO/GRO coalescing and reassembly.
 
-## 3. Disjoint-Stripe RLNC & SIMD Data Plane
+## 3. Shannon-Lean Disjoint-Stripe RLNC & SIMD Data Plane
 
-- **Dual-Track Sliding-Window RLNC**: Separates latency-sensitive interactive traffic (8-packet fast track) from bulk throughput (32-packet main track) with disjoint-stripe generation coding and Coded-ARQ fresh linear-combination repairs.
+- **Dual-Track Disjoint-Stripe RLNC + HARQ**: Separates latency-sensitive interactive traffic (fast track) from bulk throughput (64-packet L2-resident disjoint stripes). Bulk body stripes use Shannon-tight rateless first-shot sizing paired with continuous binomial receiver-driven HARQ and adaptive cross-lane skew grace (`rttSpread` + learned loss-free `rxSpan`), keeping wire consumption within a few percent of pure ARQ while eliminating multi-RTT head-of-line stalls.
 - **Native SIMD GF(2⁸) Kernels**: Hand-written 4-way vectorized assembly using AVX2/SSSE3 (`VPSHUFB`/`PSHUFB`) on `amd64` and NEON (`VTBL`) on `arm64`, with a portable generic fallback.
-- **Low-Latency Packet I/O**: Supports multi-packet GSO (`UDP_SEGMENT`, 8-packet burst decorrelation), `sendmmsg`, `SO_TXTIME` pacing, RTT-decayed SRPT interactive stream preemption, and 0-RTT dual-lane speculative first-flight racing.
+- **Low-Latency Packet I/O**: Supports multi-packet GSO (`UDP_SEGMENT`, 8-packet burst decorrelation), kernel `UDP_GRO` super-datagram splitting, `sendmmsg`, RTT-decayed SRPT interactive stream preemption, and 0-RTT dual-lane speculative first-flight racing.
 
 ## 4. Adaptive Congestion Control v3
 
 - **Forward One-Way Queuing Delay (OWD)**: `FrameAck` carries monotonic microsecond receiver timestamps to isolate forward queuing delay independently of reverse-path congestion.
-- **Loss & Bottleneck Modeling**: Combines burst-loss variance (`Mood`), adaptive random-loss compensation (up to 65%), pairwise OWD covariance for shared-bottleneck detection, verified-MTU protection against PMTU blackholes, and a 30-second aggregate bandwidth filter.
+- **Loss, `MinLoss` & Multi-Path Conservation**: Combines burst-loss variance (`Mood`), a 15-second windowed `MinLoss` filter (symmetrical to BBR `MinRTT`) that separates baseline random loss from self-induced overdrive, `≥320 ms` smoothed aggregate bandwidth conservation, pairwise OWD covariance for shared-bottleneck detection, and native DF-bit DPLPMTUD.
 - **Passive Drop-Window Avoidance**: Tracks exact per-length SACK outcomes across 48×32B buckets with KL-divergence testing and bidirectional sync, automatically applying Pad-Up or Split-Down to bypass ISP packet-length blackholes.
 - **Online `QoSProfiler`**: Learns stateful per-5-tuple throttling thresholds online and triggers Make-Before-Break hot-standby lane rotation at `0.80×` of the learned threshold.
 
