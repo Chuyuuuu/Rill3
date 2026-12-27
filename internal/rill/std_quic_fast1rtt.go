@@ -422,8 +422,15 @@ func (fc *fastQUICCrypto) SealClose(dst []byte) ([]byte, error) {
 // it in-place with a single header-protection mask operation.
 // If raw belongs to the bootstrap quic-go connection, returns isFast=false without mutating raw.
 func (fc *fastQUICCrypto) OpenDatagram(raw []byte) (rillPktNum uint64, rillPlain []byte, isFast bool, isClose bool, ok bool) {
+	return fc.OpenDatagramWithScratch(raw, &fc.rxNonce, &fc.rxMask)
+}
+
+// OpenDatagramWithScratch is identical to OpenDatagram but uses caller-owned scratch arrays so
+// multiple SO_REUSEPORT worker sockets can safely share a single server fastByDCID dispatch table
+// with zero allocations and zero data races during client NAT port migration.
+func (fc *fastQUICCrypto) OpenDatagramWithScratch(raw []byte, nonce *[12]byte, mask *[16]byte) (rillPktNum uint64, rillPlain []byte, isFast bool, isClose bool, ok bool) {
 	largest := fc.rxLargestPN.Load()
-	pn, qPlain, fast, err := fc.rx.OpenFastShortHeaderInPlace(raw, stdFast1RTTCIDLen, largest, fc.startPN, &fc.rxNonce, &fc.rxMask)
+	pn, qPlain, fast, err := fc.rx.OpenFastShortHeaderInPlace(raw, stdFast1RTTCIDLen, largest, fc.startPN, nonce, mask)
 	if !fast {
 		return 0, nil, false, false, false
 	}

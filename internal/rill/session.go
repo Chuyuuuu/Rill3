@@ -946,6 +946,11 @@ func (s *Session) AddRail(laneID uint32, token uint64, isV6 bool, mtu int, sendF
 func (s *Session) AddPlainRail(laneID uint32, token uint64, isV6 bool, mtu int, sendFn func([]byte) error, canSendFn func() bool, closeFn func()) *laneState {
 	now := time.Now()
 	cc := s.makeLaneCC(now)
+	// Keep initial TCP rail inflight lean so a slow/cubic TCP socket never builds multi-second
+	// kernel Send-Q backlog before real delivery bandwidth is measured.
+	if cc.InflightCap > 64*1024 {
+		cc.InflightCap = 64 * 1024
+	}
 	s.stateMu.Lock()
 	if laneID == 0 {
 		laneID = s.nextLaneID
@@ -2632,6 +2637,24 @@ func (s *Session) processAckFrame(f Frame, now time.Time) {
 			lane.oldestUnacked++
 			continue
 		}
+		if lane.isTCP {
+			// TCP delivers packets strictly in order without network packet loss:
+			// NEVER run UDP timeLost or feed TCP queueing delay into OnPacketLost/FEC!
+			// Only if a packet was dropped locally before entering TCP (largestAcked > pn on FIFO stream),
+			// rescue its reliable items cleanly without inventing network loss.
+			if lane.largestAcked <= pn {
+				break
+			}
+			slot.meta.Lost = true
+			lane.cc.Inflight = max(0, lane.cc.Inflight-int64(slot.meta.Bytes))
+			if len(slot.items) > 0 {
+				lostItems = append(lostItems, slot.items...)
+			}
+			slot.items = nil
+			lane.deleteOverflow(pn)
+			lane.oldestUnacked++
+			continue
+		}
 		pktLost := lane.largestAcked >= pn+packetLossThreshold
 		timeLost := now.Sub(slot.meta.SentAt) >= lossDelay && lane.largestAcked > pn
 		if !pktLost && !timeLost {
@@ -2688,7 +2711,7 @@ func (s *Session) processAckFrame(f Frame, now time.Time) {
 		lane.oldestUnacked++
 	}
 
-	if decidedFrame := ackedInFrame + lostInFrame; decidedFrame > 0 {
+	if decidedFrame := ackedInFrame + lostInFrame; decidedFrame > 0 && !lane.isTCP {
 		lane.cc.ApplyBatchFastLoss(prevFastLoss, ackedInFrame, lostInFrame)
 		s.sessionDecided.Add(uint64(decidedFrame))
 		curLoss := math.Float64frombits(s.sessionLossBits.Load())
@@ -2854,10 +2877,17 @@ func (s *Session) txLoop() {
 		weightedRandDen := 0.0
 		provenLanes := 0
 		cleanLanes := 0
+		activeUDPLanes := 0
 		for _, l := range s.lanes {
 			if l.phase != laneActive || l.cc == nil {
 				continue
 			}
+			if l.isTCP {
+				// TCP hides packet loss behind kernel retransmissions and needs zero RLNC FEC;
+				// exclude TCP rails from UDP loss estimation so they never dilute UDP FEC!
+				continue
+			}
+			activeUDPLanes++
 			if l.cc.FastDecided >= 40 || l.cc.DeliveredBytes >= 64*1024 {
 				provenLanes++
 				if l.cc.EffectiveLoss() < 0.01 {
@@ -2915,7 +2945,7 @@ func (s *Session) txLoop() {
 		// Prevents 1 lucky lane on 8 packets from disabling 64 KiB fast-track Stripe RLNC!
 		allLanesClean := provenLanes > 0 && cleanLanes*2 >= provenLanes
 
-		if !s.opts.DisableFec && !s.sharedPoliced.Load() {
+		if !s.opts.DisableFec && !s.sharedPoliced.Load() && activeUDPLanes > 0 {
 			sessLoss := math.Float64frombits(s.sessionLossBits.Load())
 			var p50Rand, p75Rand float64
 			if rlN > 0 {
@@ -3794,7 +3824,7 @@ func (s *Session) sendStripeRepairsBatch(excludeLaneID uint32, now time.Time, st
 	var cands [maxActiveLanes]*laneState
 	cn := 0
 	for _, l := range s.lanes {
-		if l.phase != laneActive || int(l.mtu.Load()) < needMTU {
+		if l.phase != laneActive || l.isTCP || int(l.mtu.Load()) < needMTU {
 			continue
 		}
 		if s.server && l.railSend == nil && !l.remoteAddr.IsValid() {
@@ -4010,7 +4040,7 @@ func (s *Session) sendStripeRepairsSpread(excludeLaneID uint32, now time.Time, s
 	cn := 0
 	s.stateMu.Lock()
 	for _, l := range s.lanes {
-		if l.phase != laneActive || (!fast && l.id == excludeLaneID) || int(l.mtu.Load()) < needMTU {
+		if l.phase != laneActive || l.isTCP || (!fast && l.id == excludeLaneID) || int(l.mtu.Load()) < needMTU {
 			continue
 		}
 		if s.server && l.railSend == nil && !l.remoteAddr.IsValid() {
@@ -4318,6 +4348,7 @@ func (s *Session) pickLane(now time.Time, lowLatency bool, excludeID uint32) *la
 	staleCutoff := max(800*time.Millisecond, refRTT*3)
 	minLoss := 1.0
 	hasProvenClean := false
+	anyHealthyUDP := false
 	for _, l := range s.lanes {
 		if l.phase != laneActive || l.id == excludeID {
 			continue
@@ -4326,7 +4357,10 @@ func (s *Session) pickLane(now time.Time, lowLatency bool, excludeID uint32) *la
 			continue
 		}
 		stale := l.ptoBlackholes > 0 || (l.cc.Inflight > 0 && now.Sub(time.Unix(0, l.lastRxNano.Load())) > staleCutoff)
-		if !stale && l.cc.SRTT > 0 && (l.cc.FastDecided >= 8 || l.cc.DeliveredBytes >= 16*1024) {
+		if !l.isTCP && !stale {
+			anyHealthyUDP = true
+		}
+		if !stale && !l.isTCP && l.cc.SRTT > 0 && (l.cc.FastDecided >= 8 || l.cc.DeliveredBytes >= 16*1024) {
 			el := l.cc.EffectiveLoss()
 			if el < minLoss {
 				minLoss = el
@@ -4365,8 +4399,11 @@ func (s *Session) pickLane(now time.Time, lowLatency bool, excludeID uint32) *la
 			// Earliest pacing availability with loss bias.
 			score = l.cc.NextSend.Sub(now).Seconds() + el*0.15
 		}
-		if l.cc.Quarantined || (hasProvenClean && l.cc.SRTT > 0 && (l.cc.FastDecided >= 16 || l.cc.DeliveredBytes >= 32*1024) && el > minLoss+0.25 && el >= 0.35) {
+		if l.cc.Quarantined || (hasProvenClean && !l.isTCP && l.cc.SRTT > 0 && (l.cc.FastDecided >= 16 || l.cc.DeliveredBytes >= 32*1024) && el > minLoss+0.25 && el >= 0.35) {
 			score += 2.0
+		}
+		if l.isTCP && anyHealthyUDP && (l.cc.Inflight >= 32<<10 || l.cc.EffectiveQueueDelay() >= 45*time.Millisecond || (l.railCanSend != nil && !l.railCanSend())) {
+			score += 2.5
 		}
 		if stale {
 			score += 5.0
@@ -4391,10 +4428,14 @@ func (s *Session) pickSendLane(now time.Time, bypassCap, lowLatency bool) (*lane
 	refRTT := s.maxActiveSRTTLocked()
 	staleCutoff := max(800*time.Millisecond, refRTT*3)
 
-	// Find best proven loss rate and lowest measured SRTT across active non-stale lanes.
+	// Find best proven loss rate and lowest measured SRTT across active non-stale UDP lanes.
+	// Exclude TCP rails from minLoss/bestRTT so a slow HOL-blocked TCP rail whose loss is hidden
+	// by kernel TCP retransmissions never masquerades as a "0%-loss clean lane" over healthy UDP!
 	minLoss := 1.0
 	hasProvenClean := false
 	bestRTT := time.Duration(math.MaxInt64)
+	bestUDPBw := 0.0
+	anyHealthyUDP := false
 	hasWiderForDgram := false
 	if minDgramNeed > 0 {
 		for _, other := range s.lanes {
@@ -4413,7 +4454,13 @@ func (s *Session) pickSendLane(now time.Time, bypassCap, lowLatency bool) (*lane
 			continue
 		}
 		stale := l.ptoBlackholes > 0 || (l.cc.Inflight > 0 && now.Sub(time.Unix(0, l.lastRxNano.Load())) > staleCutoff)
-		if !stale && l.cc.SRTT > 0 {
+		if !l.isTCP && !stale {
+			anyHealthyUDP = true
+			if l.cc.BtlBw > bestUDPBw {
+				bestUDPBw = l.cc.BtlBw
+			}
+		}
+		if !stale && !l.isTCP && l.cc.SRTT > 0 {
 			if !l.cc.Quarantined && l.cc.SRTT < bestRTT {
 				bestRTT = l.cc.SRTT
 			}
@@ -4451,7 +4498,17 @@ func (s *Session) pickSendLane(now time.Time, bypassCap, lowLatency bool) (*lane
 		}
 		el := l.cc.EffectiveLoss()
 		isProven := l.cc.SRTT > 0 && (l.cc.FastDecided >= 16 || l.cc.DeliveredBytes >= 32*1024)
-		degraded := !stale && (l.cc.Quarantined || (hasProvenClean && isProven && el > minLoss+0.25 && el >= 0.35))
+		degraded := !stale && (l.cc.Quarantined || (hasProvenClean && isProven && !l.isTCP && el > minLoss+0.25 && el >= 0.35))
+		// When healthy UDP lanes are available, demote a queued/slow TCP rail into Tier-2 so
+		// head-of-line-blocked TCP Send-Q backlog never stalls multi-lane UDP stream reassembly!
+		if !stale && l.isTCP && anyHealthyUDP {
+			tcpQueued := l.cc.EffectiveQueueDelay() >= 45*time.Millisecond || l.cc.Inflight >= 48<<10
+			tcpSlowerRTT := bestRTT < time.Second && l.cc.SRTT > bestRTT*3/2+40*time.Millisecond
+			tcpSlowerBw := bestUDPBw > 0 && l.cc.DeliveredBytes >= 32*1024 && l.cc.BtlBw < bestUDPBw*0.25
+			if tcpQueued || tcpSlowerRTT || tcpSlowerBw {
+				degraded = true
+			}
+		}
 
 		// Only small control frames bypass BDP cap; retransmissions & stream data obey pacing!
 		if l.railCanSend != nil && !l.railCanSend() {
@@ -5445,9 +5502,33 @@ func (s *Session) maintainLoop() {
 
 func (s *Session) checkPTO(now time.Time) {
 	var resend []txItem
+	var deadTCPClose []func()
 	s.stateMu.Lock()
 	for _, l := range s.lanes {
 		if l.phase == laneRetired || l.oldestUnacked >= l.nextPktNum {
+			continue
+		}
+		if l.isTCP {
+			// TCP already guarantees reliable in-order delivery at the kernel layer:
+			// NEVER run sub-second UDP PTO cloning or OnPacketLost on TCP rails (prevents
+			// TCP-over-TCP retransmit amplification storms when TCP Send-Q drains slowly!).
+			// Only close silently hung/half-open TCP sockets after >=15s of zero RX with unacked flight.
+			for l.oldestUnacked < l.nextPktNum {
+				slot := l.getSent(l.oldestUnacked)
+				if slot == nil || slot.meta.Acked || slot.meta.Lost {
+					l.oldestUnacked++
+					continue
+				}
+				lastRxNs := l.lastRxNano.Load()
+				silentFor := now.Sub(l.createdAt)
+				if lastRxNs > 0 {
+					silentFor = now.Sub(time.Unix(0, lastRxNs))
+				}
+				if now.Sub(slot.meta.SentAt) >= 15*time.Second && silentFor >= 15*time.Second && l.railClose != nil {
+					deadTCPClose = append(deadTCPClose, l.railClose)
+				}
+				break
+			}
 			continue
 		}
 		rtt := l.cc.SRTT
@@ -5514,6 +5595,9 @@ func (s *Session) checkPTO(now time.Time) {
 	}
 	s.stateMu.Unlock()
 
+	for _, closeFn := range deadTCPClose {
+		go closeFn()
+	}
 	if len(resend) > 0 {
 		s.Stats.Retransmits.Add(uint64(len(resend)))
 		s.txQMu.Lock()

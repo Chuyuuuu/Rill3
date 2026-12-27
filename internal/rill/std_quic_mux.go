@@ -14,6 +14,57 @@ type fastQUICEntry struct {
 	handler fastQUICHandler
 }
 
+// fastQUICTable holds a lock-free copy-on-write DCID lookup table that can be shared across
+// multiple SO_REUSEPORT server sockets of the same IP family so client CGNAT port rebinding
+// never blackholes a fast1RTT lane if the new 4-tuple hashes to a different worker socket.
+type fastQUICTable struct {
+	mu     sync.Mutex
+	byDCID atomic.Pointer[map[[stdFast1RTTCIDLen]byte]*fastQUICEntry]
+}
+
+func newFastQUICTable() *fastQUICTable {
+	t := &fastQUICTable{}
+	empty := make(map[[stdFast1RTTCIDLen]byte]*fastQUICEntry)
+	t.byDCID.Store(&empty)
+	return t
+}
+
+func (t *fastQUICTable) Register(dcid [stdFast1RTTCIDLen]byte, fc *fastQUICCrypto, h fastQUICHandler) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	old := *t.byDCID.Load()
+	next := make(map[[stdFast1RTTCIDLen]byte]*fastQUICEntry, len(old)+1)
+	for k, v := range old {
+		next[k] = v
+	}
+	next[dcid] = &fastQUICEntry{crypto: fc, handler: h}
+	t.byDCID.Store(&next)
+}
+
+func (t *fastQUICTable) Unregister(dcid [stdFast1RTTCIDLen]byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	old := *t.byDCID.Load()
+	if _, ok := old[dcid]; !ok {
+		return
+	}
+	next := make(map[[stdFast1RTTCIDLen]byte]*fastQUICEntry, len(old))
+	for k, v := range old {
+		if k != dcid {
+			next[k] = v
+		}
+	}
+	t.byDCID.Store(&next)
+}
+
+func (t *fastQUICTable) Lookup(dcid [stdFast1RTTCIDLen]byte) *fastQUICEntry {
+	tbl := t.byDCID.Load()
+	if tbl == nil || len(*tbl) == 0 {
+		return nil
+	}
+	return (*tbl)[dcid]
+}
+
 // stdQUICMuxConn wraps *net.UDPConn for quic-go's OOBCapablePacketConn (and batchConn on
 // Unix/Linux). It passes all Initial, Handshake, TLS 1.3, Stream 0 auth, probe, and
 // -quic-cc cubic packets straight to quic-go, while intercepting authenticated 1-RTT
@@ -28,9 +79,13 @@ type stdQUICMuxConn struct {
 
 	// Lock-free copy-on-write lookup tables (mutated only on lane join/close).
 	tableMu     sync.Mutex
-	fastByDCID  atomic.Pointer[map[[stdFast1RTTCIDLen]byte]*fastQUICEntry]
+	fastTable   *fastQUICTable
 	suppressMap atomic.Pointer[map[[stdFast1RTTCIDLen]byte]struct{}]
 	suppressAll atomic.Bool
+
+	// Per-socket single-reader-goroutine scratch arrays so shared fastTable dispatch is 0-alloc & race-free.
+	rxNonce [12]byte
+	rxMask  [16]byte
 
 	// Client-side handshake CID observation (set during quic-go handshake before auth stream).
 	cidMu          sync.Mutex
@@ -82,12 +137,18 @@ func (m *stdQUICMuxConn) forgetPeerLocalIP(ap netip.AddrPort) {
 }
 
 func newStdQUICMuxConn(u *net.UDPConn, isServer, isV6 bool) *stdQUICMuxConn {
-	m := &stdQUICMuxConn{
-		UDPConn:  u,
-		isServer: isServer,
+	return newStdQUICMuxConnWithTable(u, isServer, isV6, nil)
+}
+
+func newStdQUICMuxConnWithTable(u *net.UDPConn, isServer, isV6 bool, shared *fastQUICTable) *stdQUICMuxConn {
+	if shared == nil {
+		shared = newFastQUICTable()
 	}
-	emptyFast := make(map[[stdFast1RTTCIDLen]byte]*fastQUICEntry)
-	m.fastByDCID.Store(&emptyFast)
+	m := &stdQUICMuxConn{
+		UDPConn:   u,
+		isServer:  isServer,
+		fastTable: shared,
+	}
 	emptySup := make(map[[stdFast1RTTCIDLen]byte]struct{})
 	m.suppressMap.Store(&emptySup)
 	m.initPlatformRX(isV6)
@@ -95,31 +156,11 @@ func newStdQUICMuxConn(u *net.UDPConn, isServer, isV6 bool) *stdQUICMuxConn {
 }
 
 func (m *stdQUICMuxConn) RegisterFast(dcid [stdFast1RTTCIDLen]byte, fc *fastQUICCrypto, h fastQUICHandler) {
-	m.tableMu.Lock()
-	defer m.tableMu.Unlock()
-	old := *m.fastByDCID.Load()
-	next := make(map[[stdFast1RTTCIDLen]byte]*fastQUICEntry, len(old)+1)
-	for k, v := range old {
-		next[k] = v
-	}
-	next[dcid] = &fastQUICEntry{crypto: fc, handler: h}
-	m.fastByDCID.Store(&next)
+	m.fastTable.Register(dcid, fc, h)
 }
 
 func (m *stdQUICMuxConn) UnregisterFast(dcid [stdFast1RTTCIDLen]byte) {
-	m.tableMu.Lock()
-	defer m.tableMu.Unlock()
-	old := *m.fastByDCID.Load()
-	if _, ok := old[dcid]; !ok {
-		return
-	}
-	next := make(map[[stdFast1RTTCIDLen]byte]*fastQUICEntry, len(old))
-	for k, v := range old {
-		if k != dcid {
-			next[k] = v
-		}
-	}
-	m.fastByDCID.Store(&next)
+	m.fastTable.Unregister(dcid)
 }
 
 func (m *stdQUICMuxConn) SuppressOutgoingDCID(dcid [stdFast1RTTCIDLen]byte) {
@@ -198,17 +239,13 @@ func (m *stdQUICMuxConn) tryDispatchFast(raw []byte, from netip.AddrPort, localI
 		}
 		return false
 	}
-	tbl := m.fastByDCID.Load()
-	if tbl == nil || len(*tbl) == 0 {
-		return false
-	}
 	var dcid [stdFast1RTTCIDLen]byte
 	copy(dcid[:], raw[1:1+stdFast1RTTCIDLen])
-	entry := (*tbl)[dcid]
+	entry := m.fastTable.Lookup(dcid)
 	if entry == nil {
 		return false
 	}
-	rillPN, rillPlain, isFast, isClose, ok := entry.crypto.OpenDatagram(raw)
+	rillPN, rillPlain, isFast, isClose, ok := entry.crypto.OpenDatagramWithScratch(raw, &m.rxNonce, &m.rxMask)
 	if !isFast {
 		return false
 	}

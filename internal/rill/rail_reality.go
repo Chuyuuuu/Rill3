@@ -22,7 +22,8 @@ import (
 const (
 	stdTLSFlushDelay   = 1500 * time.Microsecond
 	stdTLSWriteBufSize = 16384
-	stdTLSTxQueueCap   = 256
+	stdTLSTxQueueCap   = 64 // bounded queue: data pauses at <16 (~22 KiB), leaving 48 slots for urgent control/ACKs
+	stdTLSTxDataLimit  = 16
 )
 
 func buildStdTCPServerTLSConfig(id *Identity, sni string) (*stdtls.Config, error) {
@@ -93,7 +94,7 @@ func (p *tlsRailPump) canSend() bool {
 		return false
 	default:
 	}
-	return len(p.txCh) < cap(p.txCh)-8
+	return len(p.txCh) < stdTLSTxDataLimit
 }
 
 func (p *tlsRailPump) send(pkt []byte) error {
@@ -140,6 +141,7 @@ func (p *tlsRailPump) txLoop() {
 			}
 			return e2
 		}
+		wasFull := len(p.txCh) >= stdTLSTxDataLimit-1
 		if err := writeOne(first); err != nil {
 			p.close()
 			p.drainTxPool()
@@ -163,6 +165,9 @@ func (p *tlsRailPump) txLoop() {
 			p.close()
 			p.drainTxPool()
 			return
+		}
+		if wasFull && p.sess != nil {
+			p.sess.wakeTX()
 		}
 	}
 }

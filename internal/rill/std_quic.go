@@ -668,13 +668,21 @@ func (s *Server) serveStdQUIC(sockets ...*net.UDPConn) error {
 	var entries []listenerEntry
 	var listeners []*quic.Listener
 	var transports []*quic.Transport
+	// Share fastByDCID per IP family across all SO_REUSEPORT worker sockets so client NAT
+	// source-port rebinding never blackholes a fast1RTT lane when hashed to a sibling worker.
+	fastTableV4 := newFastQUICTable()
+	fastTableV6 := newFastQUICTable()
 	for _, u := range sockets {
 		tuneStdQUICSocket(u)
 		isV6 := false
 		if ua, ok := u.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && ua.IP.To4() == nil {
 			isV6 = true
 		}
-		mux := newStdQUICMuxConn(u, true, isV6)
+		ft := fastTableV4
+		if isV6 {
+			ft = fastTableV6
+		}
+		mux := newStdQUICMuxConnWithTable(u, true, isV6, ft)
 		tr := &quic.Transport{Conn: mux, ConnectionIDLength: stdQUICServerConnIDLen}
 		ln, lerr := tr.Listen(tlsConf, quicConf)
 		if lerr != nil {

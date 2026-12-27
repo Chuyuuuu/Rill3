@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -2158,5 +2159,236 @@ func TestRill3_HighLossWANAndSharedCapRegressions(t *testing.T) {
 	redSess.stateMu.Unlock()
 	if redScb != 0 || !redRand {
 		t.Fatalf("expected elastic soft-RED link with growing delivery to release sharedCap, got scb=%.1f Mbps provenRand=%v", redScb*8/1e6, redRand)
+	}
+}
+
+// 15. Regression tests for Phoenix slowdown root causes:
+//   - Idle UDP lanes with trailing standalone FrameAcks must NEVER false-trigger tcp_rail=auto REALITY attach.
+//   - REALITY TCP rails must NEVER trigger UDP checkPTO retransmit storms, OnPacketLost, or RLNC FEC on pure TCP,
+//     and queued/slow TCP rails must be demoted behind healthy UDP lanes in pickSendLane.
+//   - Warm WAN lanes (>1 MiB, >=4% RandomLoss) hitting bursty loss must hit kneeHit (preserving FEC), not CCPolicerLock,
+//     and ARQ-stalled CCPolicerLock lanes under persistent random loss must still escape within 2 rounds.
+//   - Multi-worker SO_REUSEPORT servers sharing fastQUICTable must decrypt migrated fast1RTT packets on any sibling socket.
+func TestRill3_PhoenixSlowdownRegressions(t *testing.T) {
+	now := time.Now()
+	cliID, srvID := testIdentities(t, "phoenix-regress")
+	_ = srvID
+
+	// A. Slow REALITY TCP rail: checkPTO must NOT clone items into retryQ or call OnPacketLost,
+	//    and pickSendLane must prefer healthy UDP over a queued/slow TCP rail.
+	sess := NewPlainSession(context.Background(), false, 777, SessionOptions{Lanes: 2, InitialMbps: 80, MaxMbps: 400})
+	defer sess.Close()
+	var tcpClosed atomic.Bool
+	tcpLane := sess.AddPlainRail(1, 7001, false, WideProbeDatagram, func([]byte) error { return nil }, func() bool { return true }, func() {
+		tcpClosed.Store(true)
+	})
+	sess.stateMu.Lock()
+	tcpLane.cc.SRTT = 200 * time.Millisecond
+	tcpLane.cc.MinRTT = 190 * time.Millisecond
+	tcpLane.cc.BtlBw = 30 * 1024 // ~0.24 Mbps slow cubic TCP
+	tcpLane.cc.DeliveredBytes = 64 * 1024
+	tcpLane.lastRxNano.Store(now.UnixNano())
+	// Put an ack-eliciting packet with reliable StreamData into flight on the TCP rail.
+	tcpLane.cc.OnPacketSent(now, 1, 1400)
+	tcpLane.nextPktNum = 2
+	tcpLane.storeSent(sentSlot{
+		meta:     SentPktMeta{PktNum: 1, SentAt: now, Bytes: 1400},
+		items:    []txItem{{kind: FrameStreamData, streamID: 1, offset: 0, data: []byte("hello")}},
+		hadItems: true,
+	})
+	sess.stateMu.Unlock()
+
+	// Advance 3 seconds (> 10x UDP PTO!): TCP rail must NOT emit UDP PTO retransmits or false loss!
+	sess.checkPTO(now.Add(3 * time.Second))
+	if retx := sess.Stats.Retransmits.Load(); retx != 0 {
+		t.Fatalf("TCP rail falsely triggered UDP checkPTO retransmits: retx=%d", retx)
+	}
+	if lost := sess.Stats.PktsLost.Load(); lost != 0 {
+		t.Fatalf("TCP rail falsely marked packets lost on PTO: lost=%d", lost)
+	}
+	if tcpClosed.Load() {
+		t.Fatalf("TCP rail closed prematurely at 3s (<15s hang guard)")
+	}
+	// Delayed ACK arriving 3s later must acknowledge cleanly without triggering timeLost/OnPacketLost.
+	sess.processAckFrame(Frame{Type: FrameAck, LaneID: 1, LargestAcked: 1, CumAcked: 1}, now.Add(3*time.Second))
+	if lost := sess.Stats.PktsLost.Load(); lost != 0 || tcpLane.cc.LossRate > 0 {
+		t.Fatalf("TCP rail delayed ACK falsely recorded loss: lost=%d lossRate=%.3f", lost, tcpLane.cc.LossRate)
+	}
+
+	// Add a healthy 10%-loss 80 Mbps UDP lane alongside the 0.24 Mbps TCP rail -> pickSendLane MUST choose UDP!
+	udpLane := sess.AddStdQUICLane(2, 7002, netip.MustParseAddrPort("127.0.0.1:443"), false, 1438,
+		func([]byte) error { return nil }, nil, func() bool { return true }, func() {})
+	sess.stateMu.Lock()
+	udpLane.cc.SRTT = 200 * time.Millisecond
+	udpLane.cc.MinRTT = 195 * time.Millisecond
+	udpLane.cc.BtlBw = 10 * 1e6 // 80 Mbps
+	udpLane.cc.PacingRate = 10 * 1e6
+	udpLane.cc.DeliveredBytes = 256 * 1024
+	udpLane.cc.FastDecided = 80
+	udpLane.cc.LossRate = 0.10
+	udpLane.lastRxNano.Store(now.Add(3 * time.Second).UnixNano())
+	// Give TCP a slightly earlier NextSend to prove Tier-2 demotion overrides naive earliest-NextSend!
+	tcpLane.cc.NextSend = now.Add(2 * time.Second)
+	udpLane.cc.NextSend = now.Add(3 * time.Second)
+	sess.stateMu.Unlock()
+	picked, _ := sess.pickSendLane(now.Add(3*time.Second), false, false)
+	if picked == nil || picked.id != udpLane.id {
+		t.Fatalf("expected healthy 80 Mbps UDP lane to beat slow 0.24 Mbps TCP rail, picked=%v", picked)
+	}
+
+	// B. Warm lane (>1 MiB, 10% RandomLoss) hitting a 38% bursty loss round must NOT enter CCPolicerLock!
+	warmCC := NewLaneCC(40, 400, 0, now)
+	warmCC.State = CCProbeBW
+	warmCC.Round = 12
+	warmCC.DeliveredBytes = 4 << 20
+	warmCC.MinRTT = 200 * time.Millisecond
+	warmCC.SRTT, warmCC.LatestRTT = 205*time.Millisecond, 205*time.Millisecond
+	warmCC.RandomLoss = 0.10
+	warmCC.LossRate = 0.10
+	warmCC.BtlBw = 10 * 1e6
+	warmCC.PacingRate = 12 * 1e6
+	warmCC.prevSentRate = 10 * 1e6
+	warmCC.prevDelivRate = 9 * 1e6
+	warmCC.prevLoss = 0.10
+	warmCC.roundStart = now
+	warmCC.roundSentBytes = 2_600_000 // ~12 MB/s over 215ms
+	warmCC.roundAckBytes = 1_612_000  // ~7.5 MB/s (flat/lower delivery, 38% bursty loss)
+	warmCC.roundAckPkts = 62
+	warmCC.roundLostPkts = 38
+	warmCC.OnRoundTick(now.Add(215*time.Millisecond), false)
+	if warmCC.State == CCPolicerLock {
+		t.Fatalf("warm 10%%-loss WAN lane falsely entered CCPolicerLock on bursty loss round")
+	}
+	if warmCC.FecRatio <= 0 {
+		t.Fatalf("warm 10%%-loss WAN lane wiped FEC to 0 on bursty loss round")
+	}
+
+	// C. Trapped CCPolicerLock lane whose sentRate sagged to 35% of pacing due to raw ARQ stalls
+	//    must still escape within 2 rounds when 10% random loss persists!
+	arqc := NewLaneCC(40, 400, 0, now)
+	arqc.MinRTT = 200 * time.Millisecond
+	arqc.SRTT, arqc.LatestRTT = 205*time.Millisecond, 205*time.Millisecond
+	arqc.enterPolicerLock(now, 4*1e6, 200*time.Millisecond)
+	curT := now.Add(400 * time.Millisecond) // past policerGraceUntil
+	for range 2 {
+		arqc.roundStart = curT
+		// 35% of pacing rate (~1.4 MB/s) -> below 60% driving threshold, simulating ARQ stall!
+		arqc.roundSentBytes = 300_000
+		arqc.roundAckBytes = 270_000
+		arqc.roundAckPkts = 27
+		arqc.roundLostPkts = 3 // 10% persistent random loss
+		curT = curT.Add(215 * time.Millisecond)
+		arqc.OnRoundTick(curT, false)
+	}
+	if arqc.State == CCPolicerLock || !arqc.ProvenRandomLoss {
+		t.Fatalf("ARQ-stalled CCPolicerLock lane failed to escape under 10%% random loss: state=%s proven=%v", arqc.State, arqc.ProvenRandomLoss)
+	}
+
+	// D. Shared fastQUICTable across SO_REUSEPORT workers: register on mux0, dispatch migrated packet on mux1!
+	u0, err := listenUDPPlatform("udp4", "127.0.0.1:0", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u0.Close()
+	u1, err := listenUDPPlatform("udp4", "127.0.0.1:0", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u1.Close()
+	sharedTbl := newFastQUICTable()
+	mux0 := newStdQUICMuxConnWithTable(u0, true, false, sharedTbl)
+	mux1 := newStdQUICMuxConnWithTable(u1, true, false, sharedTbl)
+	cliSec := bytes.Repeat([]byte{0x11}, 32)
+	srvSec := bytes.Repeat([]byte{0x22}, 32)
+	cliDCID := [stdFast1RTTCIDLen]byte{1, 2, 3, 4}
+	srvDCID := [stdFast1RTTCIDLen]byte{5, 6, 7, 8}
+	cliFC, err := newFastQUICCrypto(0x1301, cliSec, srvSec, srvDCID, cliDCID, stdFast1RTTStartPN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvFC, err := newFastQUICCrypto(0x1301, srvSec, cliSec, cliDCID, srvDCID, stdFast1RTTStartPN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotFrom netip.AddrPort
+	var gotPlain []byte
+	mux0.RegisterFast(srvDCID, srvFC, func(_ uint64, plain []byte, _ bool, from netip.AddrPort, _ netip.Addr) {
+		gotFrom = from
+		gotPlain = append([]byte(nil), plain...)
+	})
+	var wire [256]byte
+	sealed, err := cliFC.SealDatagram(wire[:], 1, []byte("nat-rebind-ok"), 1200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrated := netip.MustParseAddrPort("198.51.100.77:55555")
+	if !mux1.tryDispatchFast(sealed, migrated, netip.Addr{}) {
+		t.Fatal("sibling SO_REUSEPORT worker mux1 failed to dispatch migrated fast1RTT packet")
+	}
+	if gotFrom != migrated || string(gotPlain) != "nat-rebind-ok" {
+		t.Fatalf("unexpected migrated dispatch: from=%v plain=%q", gotFrom, gotPlain)
+	}
+
+	// E. Idle UDP session with tcp_rail="auto" must NEVER false-attach REALITY TCP after >2.5s idle!
+	srvUDP, err := listenUDPPlatform("udp4", "127.0.0.1:0", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvUDP.Close()
+	realLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realLn.Close()
+	var tcpAccepts atomic.Int32
+	go func() {
+		for {
+			c, aerr := realLn.Accept()
+			if aerr != nil {
+				return
+			}
+			tcpAccepts.Add(1)
+			_ = c.Close()
+		}
+	}()
+	srv := &Server{
+		Identity: srvID,
+		Options:  SessionOptions{Lanes: 2, InitialMbps: 40, MaxMbps: 200, Cover: CoverStdQUIC},
+	}
+	go func() { _ = srv.Serve(srvUDP) }()
+	defer srv.Close()
+
+	cli := &Client{
+		Identity:    cliID,
+		Server:      srvUDP.LocalAddr().String(),
+		RealityAddr: realLn.Addr().String(),
+		TCPMode:     "auto",
+		Options:     SessionOptions{Lanes: 2, InitialMbps: 40, MaxMbps: 200, Cover: CoverStdQUIC, MimicServerName: "www.apple.com"},
+	}
+	if err := cli.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wcancel()
+	if err := cli.WaitConnected(wctx); err != nil {
+		t.Fatalf("WaitConnected failed: %v", err)
+	}
+	// Simulate trailing non-ack-eliciting FrameAck incrementing nextPktNum past largestAcked+1 while idle!
+	cli.mu.Lock()
+	cs := cli.session
+	cli.mu.Unlock()
+	cs.stateMu.Lock()
+	for _, l := range cs.lanes {
+		if !l.isTCP && l.phase == laneActive {
+			l.nextPktNum = l.largestAcked + 5
+			l.cc.Inflight = 0
+		}
+	}
+	cs.stateMu.Unlock()
+	// Wait 3.6s (exceeds old 2.5s stalledBlackhole + 2x 500ms monitor ticks!).
+	time.Sleep(3600 * time.Millisecond)
+	if n := tcpAccepts.Load(); n != 0 {
+		t.Fatalf("idle healthy UDP session falsely triggered %d REALITY TCP auto-attach(es)", n)
 	}
 }

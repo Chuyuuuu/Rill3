@@ -840,10 +840,14 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 	// raising send rate increases delivery proportionally so CCPolicerLock never false-trips!
 	policerCandidate := !c.ProvenRandomLoss && delivRate > 0 && c.roundSentBytes >= 96*1024
 	flatDeliv := c.prevDelivRate > 0 && delivRate <= c.prevDelivRate*1.05
-	severePolicer := policerCandidate && !appLimited && driving && effQ < qLow && flatDeliv &&
+	// Require either a clean baseline (<4% RandomLoss) OR a cold-start policer cliff (<1 MiB, Round<=3)
+	// across BOTH severePolicer branches so warm lanes on a 5-15% bursty international WAN trigger
+	// kneeHit (which clamps pacing while preserving Stripe RLNC) instead of CCPolicerLock (0% FEC).
+	cleanOrColdPolicer := c.RandomLoss < 0.04 || (c.Round <= 3 && c.DeliveredBytes < 1<<20)
+	severePolicer := policerCandidate && !appLimited && driving && effQ < qLow && flatDeliv && cleanOrColdPolicer &&
 		((loss >= 0.50 && sentRate > delivRate*2.0 &&
-			(c.RandomLoss < 0.04 || (c.Round <= 3 && c.DeliveredBytes < 1<<20 && c.prevSentRate > 0 && sentRate > c.prevSentRate*1.15 && elasticity < 0.15 && loss > c.prevLoss+0.12))) ||
-			(loss >= 0.35 && sentRate > delivRate*1.45 && (c.prevSentRate > 0 && sentRate >= c.prevSentRate*1.08 && elasticity < 0.25)))
+			(c.RandomLoss < 0.04 || (c.prevSentRate > 0 && sentRate > c.prevSentRate*1.15 && elasticity < 0.15 && loss > c.prevLoss+0.12))) ||
+			(loss >= 0.35 && sentRate > delivRate*1.45 && c.prevSentRate > 0 && sentRate >= c.prevSentRate*1.08 && elasticity < 0.25))
 
 	var policerHit bool
 	if severePolicer {
@@ -1083,7 +1087,9 @@ func (c *LaneCC) OnRoundTick(now time.Time, appLimited bool) {
 		// any minLaneRateBytes floor deadlock cleanly!).
 		if loss < 0.05 {
 			c.policerLossRounds = 0
-		} else if now.After(c.policerGraceUntil) && !appLimited && (driving || c.EffectivePacingRate() <= float64(minLaneRateBytes)*1.25) && effQ < qLow && loss >= 0.06 {
+		} else if now.After(c.policerGraceUntil) && (!appLimited || decided >= 24) &&
+			(driving || sentRate >= c.EffectivePacingRate()*0.25 || c.EffectivePacingRate() <= float64(minLaneRateBytes)*1.25) &&
+			effQ < qLow && loss >= 0.06 {
 			c.policerLossRounds++
 			propDrop := c.prevSentRate > 0 && sentRate <= c.prevSentRate*0.86 &&
 				c.prevDelivRate > 0 && delivRate < c.prevDelivRate*0.88

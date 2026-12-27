@@ -688,10 +688,13 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 	}
 	// "auto" mode: continuously monitor UDP health and seamlessly attach (and reconnect if dropped)
 	// a standard Go crypto/tls TLS 1.3 TCP rail if UDP lanes suffer severe policing or 1-RTT blackhole.
+	// Once healthy UDP lanes recover, gracefully retire the temporary TCP rail so slow/cubic TCP
+	// never anchors or head-of-line-blocks a healthy multi-lane UDP tunnel.
 	go func() {
 		tick := time.NewTicker(500 * time.Millisecond)
 		defer tick.Stop()
 		degradedTicks := 0
+		recoveredTicks := 0
 		backoff := time.Second
 		var nextTryAt time.Time
 		for {
@@ -700,8 +703,9 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 				return
 			case now := <-tick.C:
 				sess.stateMu.Lock()
-				hasTCP := false
+				var tcpLaneID uint32
 				udpActive := 0
+				udpHealthy := 0
 				severe := true
 				var deadUDP []*laneState
 				for _, l := range sess.lanes {
@@ -709,28 +713,56 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 						continue
 					}
 					if l.isTCP {
-						hasTCP = true
-						break
+						tcpLaneID = l.id
+						continue
 					}
 					udpActive++
 					lastRxNs := l.lastRxNano.Load()
-					hasUnacked := l.nextPktNum > l.largestAcked+1
-					noReplyBlackhole := l.txBytes.Load() > 0 && l.rxBytes.Load() == 0 && now.Sub(l.createdAt) >= time.Second
-					stalledBlackhole := hasUnacked && lastRxNs > 0 && now.Sub(time.Unix(0, lastRxNs)) >= 2500*time.Millisecond
+					// Only count genuinely unacknowledged ack-eliciting packets in flight
+					// (standalone FrameAck/FramePong/MTU probes increment nextPktNum without
+					// expecting an ACK and must NEVER false-trigger stalledBlackhole while idle!).
+					var oldestUnackAge time.Duration
+					if l.cc != nil && l.cc.Inflight > 0 {
+						for pn := l.oldestUnacked; pn < l.nextPktNum; pn++ {
+							slot := l.getSent(pn)
+							if slot == nil || slot.meta.Acked || slot.meta.Lost {
+								continue
+							}
+							if !slot.meta.SentAt.IsZero() {
+								oldestUnackAge = now.Sub(slot.meta.SentAt)
+							}
+							break
+						}
+					}
+					noReplyBlackhole := l.cc != nil && l.cc.Inflight > 0 && l.rxBytes.Load() == 0 && oldestUnackAge >= time.Second
+					stalledBlackhole := oldestUnackAge >= 2500*time.Millisecond && (lastRxNs == 0 || now.Sub(time.Unix(0, lastRxNs)) >= 2500*time.Millisecond)
 					if noReplyBlackhole || stalledBlackhole || l.ptoBlackholes > 0 {
 						deadUDP = append(deadUDP, l)
 						continue
 					}
 					if l.cc.LossRate < 0.25 && l.cc.State != CCPolicerLock {
 						severe = false
+						if l.rxBytes.Load() > 0 {
+							udpHealthy++
+						}
 					}
 				}
 				sess.stateMu.Unlock()
-				if hasTCP {
+				if tcpLaneID != 0 {
 					degradedTicks = 0
 					backoff = time.Second
+					if udpHealthy >= 1 && !severe {
+						recoveredTicks++
+						if recoveredTicks >= 10 {
+							sess.retireLane(tcpLaneID)
+							recoveredTicks = 0
+						}
+					} else {
+						recoveredTicks = 0
+					}
 					continue
 				}
+				recoveredTicks = 0
 				if udpActive == 0 || severe {
 					degradedTicks++
 				} else {
