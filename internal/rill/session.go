@@ -145,6 +145,7 @@ type laneState struct {
 	token      uint64
 	socket     *net.UDPConn
 	remoteAddr netip.AddrPort
+	localIP    netip.Addr // server-side reply source IP (IP_PKTINFO / IPV6_PKTINFO)
 	caps       SocketCaps
 	isV6           bool
 	isTCP          bool                 // true for heterogeneous standard TLS 1.3 TCP rails
@@ -1794,6 +1795,27 @@ func (s *Session) HandleClientDatagram(l *laneState, pkt []byte) {
 // HandleDataDatagram authenticates, decrypts, updates SACK, and dispatches coalesced frames (CoverRaw).
 func (s *Session) HandleDataDatagram(l *laneState, pkt []byte, hdr *[WireHeaderLen]byte, from netip.AddrPort) {
 	s.HandleDataDatagramCovered(l, CoverRaw, pkt, hdr, from)
+}
+
+// SetLaneLocalIP pins the server-side reply source IP (from IP_PKTINFO / IPV6_PKTINFO)
+// for a lane so multi-homed / SLAAC servers always reply from the IP the client dialed.
+func (s *Session) SetLaneLocalIP(l *laneState, localIP netip.Addr) {
+	if l == nil || !localIP.IsValid() {
+		return
+	}
+	s.stateMu.Lock()
+	l.localIP = localIP.Unmap()
+	s.stateMu.Unlock()
+}
+
+func (s *Session) laneLocalIP(l *laneState) netip.Addr {
+	if l == nil {
+		return netip.Addr{}
+	}
+	s.stateMu.Lock()
+	ip := l.localIP
+	s.stateMu.Unlock()
+	return ip
 }
 
 // HandleFastQUICDatagram processes an RFC 9001 1-RTT Short Header DATAGRAM decrypted
@@ -5192,6 +5214,7 @@ func (s *Session) sealAndRecordPacketAppLim(lane *laneState, now time.Time, plai
 	lane.nextPktNum++
 	token := lane.token
 	remote := lane.remoteAddr
+	localIP := lane.localIP
 	caps := lane.caps
 	plainTx := lane.plainTransport
 	fc := lane.fastQUIC
@@ -5321,7 +5344,7 @@ func (s *Session) sealAndRecordPacketAppLim(lane *laneState, now time.Time, plai
 		s.stateMu.Unlock()
 	}
 
-	tp := TxPacket{Data: pkt, To: remote}
+	tp := TxPacket{Data: pkt, To: remote, LocalIP: localIP}
 	if caps.HasTxTime && !txAt.IsZero() {
 		tp.TxTime = txAt
 	}

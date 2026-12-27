@@ -6,27 +6,32 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"unsafe"
 
 	"golang.org/x/net/ipv4"
 	"golang.org/x/sys/unix"
 )
 
 type muxConnRXState struct {
-	groBuf        []byte
-	groOOB        []byte
-	cleanOOB      []byte
-	cleanLen      int
-	pendingLen    int
-	pendingOff    int
-	pendingSeg    int
-	pendingAP     netip.AddrPort
-	lastAP        netip.AddrPort
-	lastAddr      *net.UDPAddr
-	fallbackBatch *ipv4.PacketConn
+	groBuf         []byte
+	groOOB         []byte
+	cleanOOB       []byte
+	cleanLen       int
+	pendingLen     int
+	pendingOff     int
+	pendingSeg     int
+	pendingAP      netip.AddrPort
+	pendingLocalIP netip.Addr
+	lastAP         netip.AddrPort
+	lastAddr       *net.UDPAddr
+	fallbackBatch  *ipv4.PacketConn
 }
 
 func (m *stdQUICMuxConn) initPlatformRX(isV6 bool) {
 	m.caps = configurePlatformSocket(m.UDPConn, isV6)
+	if m.isServer {
+		enableServerPktInfo(m.UDPConn, isV6)
+	}
 	m.hasGRO = m.caps.HasGRO
 	if m.hasGRO {
 		m.rxState.groBuf = make([]byte, 64*1024)
@@ -72,15 +77,13 @@ func (m *stdQUICMuxConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 		if n == 0 {
 			continue
 		}
-		segSize := 0
-		if m.hasGRO {
-			segSize = m.filterGROControl(st.groOOB[:oobn])
-		} else {
-			st.cleanLen = copy(st.cleanOOB, st.groOOB[:oobn])
-		}
+		segSize, localIP := m.parseControlMessages(st.groOOB[:oobn])
 		if segSize <= 0 || segSize >= n {
-			if m.tryDispatchFast(st.groBuf[:n], ap) {
+			if m.tryDispatchFast(st.groBuf[:n], ap, localIP) {
 				continue
+			}
+			if m.isServer && localIP.IsValid() {
+				m.rememberPeerLocalIP(ap, localIP)
 			}
 			ms[0].N = copy(ms[0].Buffers[0], st.groBuf[:n])
 			ms[0].Addr = m.cachedUDPAddr(ap)
@@ -99,6 +102,7 @@ func (m *stdQUICMuxConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 		st.pendingOff = 0
 		st.pendingSeg = segSize
 		st.pendingAP = ap
+		st.pendingLocalIP = localIP
 		if cnt := m.drainPendingToQuicGo(ms); cnt > 0 {
 			return cnt, nil
 		}
@@ -116,8 +120,11 @@ func (m *stdQUICMuxConn) drainPendingToQuicGo(ms []ipv4.Message) int {
 		}
 		seg := st.groBuf[st.pendingOff:end]
 		st.pendingOff = end
-		if m.tryDispatchFast(seg, st.pendingAP) {
+		if m.tryDispatchFast(seg, st.pendingAP, st.pendingLocalIP) {
 			continue
+		}
+		if m.isServer && st.pendingLocalIP.IsValid() {
+			m.rememberPeerLocalIP(st.pendingAP, st.pendingLocalIP)
 		}
 		if addr == nil {
 			addr = m.cachedUDPAddr(st.pendingAP)
@@ -139,13 +146,14 @@ func (m *stdQUICMuxConn) drainPendingToQuicGo(ms []ipv4.Message) int {
 	return count
 }
 
-func (m *stdQUICMuxConn) filterGROControl(oob []byte) int {
+func (m *stdQUICMuxConn) parseControlMessages(oob []byte) (int, netip.Addr) {
 	st := &m.rxState
 	st.cleanLen = 0
 	if len(oob) == 0 {
-		return 0
+		return 0, netip.Addr{}
 	}
 	segSize := 0
+	var localIP netip.Addr
 	rem := oob
 	for len(rem) > 0 {
 		hdr, body, next, err := unix.ParseOneSocketControlMessage(rem)
@@ -153,17 +161,28 @@ func (m *stdQUICMuxConn) filterGROControl(oob []byte) int {
 			break
 		}
 		rawLen := len(rem) - len(next)
-		if hdr.Level == unix.IPPROTO_UDP && hdr.Type == unix.UDP_GRO {
+		if m.hasGRO && hdr.Level == unix.IPPROTO_UDP && hdr.Type == unix.UDP_GRO {
 			if len(body) >= 2 {
 				segSize = int(binary.NativeEndian.Uint16(body[:2]))
 			}
-		} else if st.cleanLen+rawLen <= len(st.cleanOOB) {
-			copy(st.cleanOOB[st.cleanLen:], rem[:rawLen])
-			st.cleanLen += rawLen
+		} else {
+			if m.isServer && !localIP.IsValid() {
+				if hdr.Level == unix.IPPROTO_IP && hdr.Type == unix.IP_PKTINFO && len(body) >= unix.SizeofInet4Pktinfo {
+					pi := (*unix.Inet4Pktinfo)(unsafe.Pointer(&body[0]))
+					localIP = netip.AddrFrom4(pi.Spec_dst)
+				} else if hdr.Level == unix.IPPROTO_IPV6 && hdr.Type == unix.IPV6_PKTINFO && len(body) >= unix.SizeofInet6Pktinfo {
+					pi := (*unix.Inet6Pktinfo)(unsafe.Pointer(&body[0]))
+					localIP = netip.AddrFrom16(pi.Addr).Unmap()
+				}
+			}
+			if st.cleanLen+rawLen <= len(st.cleanOOB) {
+				copy(st.cleanOOB[st.cleanLen:], rem[:rawLen])
+				st.cleanLen += rawLen
+			}
 		}
 		rem = next
 	}
-	return segSize
+	return segSize, localIP
 }
 
 // clearClientExtraSockOpts disables IP_RECVTOS / IP_PKTINFO cmsgs that quic-go's newConn

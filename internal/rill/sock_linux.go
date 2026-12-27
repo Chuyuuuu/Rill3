@@ -118,6 +118,62 @@ func configurePlatformSocket(u *net.UDPConn, isV6 bool) SocketCaps {
 	return caps
 }
 
+func enableServerPktInfo(u *net.UDPConn, isV6 bool) {
+	if u == nil {
+		return
+	}
+	raw, err := u.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		if isV6 {
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1)
+		} else {
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_PKTINFO, 1)
+		}
+	})
+}
+
+func encodePktInfoCmsg(dst []byte, ip netip.Addr) int {
+	if !ip.IsValid() {
+		return 0
+	}
+	ip = ip.Unmap()
+	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() {
+		return 0
+	}
+	if ip.Is4() {
+		need := unix.CmsgSpace(unix.SizeofInet4Pktinfo)
+		if len(dst) < need {
+			return 0
+		}
+		clear(dst[:need])
+		hdr := (*unix.Cmsghdr)(unsafe.Pointer(&dst[0]))
+		hdr.Level = unix.IPPROTO_IP
+		hdr.Type = unix.IP_PKTINFO
+		hdr.SetLen(unix.CmsgLen(unix.SizeofInet4Pktinfo))
+		pi := (*unix.Inet4Pktinfo)(unsafe.Pointer(&dst[unix.CmsgLen(0)]))
+		pi.Spec_dst = ip.As4()
+		return need
+	}
+	if ip.Is6() {
+		need := unix.CmsgSpace(unix.SizeofInet6Pktinfo)
+		if len(dst) < need {
+			return 0
+		}
+		clear(dst[:need])
+		hdr := (*unix.Cmsghdr)(unsafe.Pointer(&dst[0]))
+		hdr.Level = unix.IPPROTO_IPV6
+		hdr.Type = unix.IPV6_PKTINFO
+		hdr.SetLen(unix.CmsgLen(unix.SizeofInet6Pktinfo))
+		pi := (*unix.Inet6Pktinfo)(unsafe.Pointer(&dst[unix.CmsgLen(0)]))
+		pi.Addr = ip.As16()
+		return need
+	}
+	return 0
+}
+
 type sockTxtimeLinux struct {
 	Clockid int32
 	Flags   uint32
@@ -288,10 +344,11 @@ func writePlatformBatch(u *net.UDPConn, server bool, caps SocketCaps, pkts []TxP
 	for sent < len(pkts) {
 		chunk := pkts[sent:min(sent+BatchMax, len(pkts))]
 		var (
-			msgs  [BatchMax]mmsghdrLinux
-			iovs  [BatchMax]unix.Iovec
-			addrs [BatchMax]unix.RawSockaddrInet6
-			cmsgs [BatchMax][32]byte
+			msgs       [BatchMax]mmsghdrLinux
+			iovs       [BatchMax]unix.Iovec
+			addrs      [BatchMax]unix.RawSockaddrInet6
+			cmsgs      [BatchMax][96]byte
+			hasPktInfo bool
 		)
 		for i, p := range chunk {
 			iovs[i].Base = &p.Data[0]
@@ -311,11 +368,21 @@ func writePlatformBatch(u *net.UDPConn, server bool, caps SocketCaps, pkts []TxP
 				be.PutUint16((*[2]byte)(unsafe.Pointer(&addrs[i].Port))[:], p.To.Port())
 				msgs[i].Hdr.Name = (*byte)(unsafe.Pointer(&addrs[i]))
 			}
-			if caps.HasTxTime && !p.TxTime.IsZero() {
-				if cmsgLen := encodeTxTimeCmsg(cmsgs[i][:], p.TxTime); cmsgLen > 0 {
-					msgs[i].Hdr.Control = &cmsgs[i][0]
-					msgs[i].Hdr.SetControllen(cmsgLen)
+			cmsgOff := 0
+			if server && p.LocalIP.IsValid() {
+				if piLen := encodePktInfoCmsg(cmsgs[i][cmsgOff:], p.LocalIP); piLen > 0 {
+					cmsgOff += piLen
+					hasPktInfo = true
 				}
+			}
+			if caps.HasTxTime && !p.TxTime.IsZero() {
+				if txLen := encodeTxTimeCmsg(cmsgs[i][cmsgOff:], p.TxTime); txLen > 0 {
+					cmsgOff += txLen
+				}
+			}
+			if cmsgOff > 0 {
+				msgs[i].Hdr.Control = &cmsgs[i][0]
+				msgs[i].Hdr.SetControllen(cmsgOff)
 			}
 		}
 		var n int
@@ -334,7 +401,7 @@ func writePlatformBatch(u *net.UDPConn, server bool, caps SocketCaps, pkts []TxP
 		if err != nil {
 			return sent, true, err
 		}
-		if errno == unix.ENOSYS || errno == unix.EOPNOTSUPP {
+		if errno == unix.ENOSYS || errno == unix.EOPNOTSUPP || (hasPktInfo && (errno == unix.EINVAL || errno == unix.EADDRNOTAVAIL)) {
 			return sent, false, nil
 		}
 		if errno != 0 {
@@ -354,9 +421,10 @@ func canUseGSO(server bool, pkts []TxPacket) bool {
 		return false
 	}
 	dest := pkts[0].To
+	localIP := pkts[0].LocalIP
 	total := 0
 	for i, p := range pkts {
-		if server && p.To != dest {
+		if server && (p.To != dest || p.LocalIP != localIP) {
 			return false
 		}
 		if i < len(pkts)-1 && len(p.Data) != segLen {
@@ -383,14 +451,19 @@ func writeGSO(u *net.UDPConn, server bool, pkts []TxPacket) (int, error) {
 	for _, p := range pkts {
 		buf = append(buf, p.Data...)
 	}
-	var oobArr [32]byte
-	oob := oobArr[:unix.CmsgSpace(2)]
-	clear(oob)
-	hdr := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
+	var oobArr [96]byte
+	segSpace := unix.CmsgSpace(2)
+	clear(oobArr[:segSpace])
+	hdr := (*unix.Cmsghdr)(unsafe.Pointer(&oobArr[0]))
 	hdr.Level = unix.IPPROTO_UDP
 	hdr.Type = unix.UDP_SEGMENT
 	hdr.SetLen(unix.CmsgLen(2))
-	binary.NativeEndian.PutUint16(oob[unix.CmsgLen(0):], segSize)
+	binary.NativeEndian.PutUint16(oobArr[unix.CmsgLen(0):], segSize)
+	oobLen := segSpace
+	if server && pkts[0].LocalIP.IsValid() {
+		oobLen += encodePktInfoCmsg(oobArr[oobLen:], pkts[0].LocalIP)
+	}
+	oob := oobArr[:oobLen]
 
 	var err error
 	if server {

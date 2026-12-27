@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 )
 
-type fastQUICHandler func(rillPktNum uint64, rillPlain []byte, isClose bool, from netip.AddrPort)
+type fastQUICHandler func(rillPktNum uint64, rillPlain []byte, isClose bool, from netip.AddrPort, localIP netip.Addr)
 
 type fastQUICEntry struct {
 	crypto  *fastQUICCrypto
@@ -38,8 +38,47 @@ type stdQUICMuxConn struct {
 	obsServerDCID  [stdFast1RTTCIDLen]byte
 	hasObsCIDs     bool
 
+	// Server-side per-peer destination IP observation (IP_PKTINFO / IPV6_PKTINFO) so
+	// multi-homed / SLAAC servers reply from the exact IP address the client dialed.
+	peerLocalMu sync.Mutex
+	peerLocal   map[netip.AddrPort]netip.Addr
+
 	// Platform-specific RX state (e.g., Linux UDP_GRO 64 KiB buffer).
 	rxState muxConnRXState
+}
+
+func (m *stdQUICMuxConn) rememberPeerLocalIP(ap netip.AddrPort, localIP netip.Addr) {
+	if !m.isServer || !ap.IsValid() || !localIP.IsValid() {
+		return
+	}
+	localIP = localIP.Unmap()
+	m.peerLocalMu.Lock()
+	if m.peerLocal == nil {
+		m.peerLocal = make(map[netip.AddrPort]netip.Addr, 32)
+	} else if len(m.peerLocal) >= 4096 {
+		clear(m.peerLocal)
+	}
+	m.peerLocal[ap] = localIP
+	m.peerLocalMu.Unlock()
+}
+
+func (m *stdQUICMuxConn) PeerLocalIP(ap netip.AddrPort) netip.Addr {
+	if !m.isServer || !ap.IsValid() {
+		return netip.Addr{}
+	}
+	m.peerLocalMu.Lock()
+	ip := m.peerLocal[ap]
+	m.peerLocalMu.Unlock()
+	return ip
+}
+
+func (m *stdQUICMuxConn) forgetPeerLocalIP(ap netip.AddrPort) {
+	if !m.isServer || !ap.IsValid() {
+		return
+	}
+	m.peerLocalMu.Lock()
+	delete(m.peerLocal, ap)
+	m.peerLocalMu.Unlock()
 }
 
 func newStdQUICMuxConn(u *net.UDPConn, isServer, isV6 bool) *stdQUICMuxConn {
@@ -149,7 +188,7 @@ func (m *stdQUICMuxConn) observeInboundCIDs(raw []byte) {
 // tryDispatchFast inspects a received UDP datagram. If it is a fast1RTT Short Header
 // packet (pn >= startPN) matching a registered 4-byte DCID, it decrypts in-place and
 // dispatches directly to the Rill Session, returning true (so quic-go never sees it).
-func (m *stdQUICMuxConn) tryDispatchFast(raw []byte, from netip.AddrPort) bool {
+func (m *stdQUICMuxConn) tryDispatchFast(raw []byte, from netip.AddrPort, localIP netip.Addr) bool {
 	if len(raw) < 1+stdFast1RTTCIDLen+4+16 {
 		return false
 	}
@@ -174,7 +213,7 @@ func (m *stdQUICMuxConn) tryDispatchFast(raw []byte, from netip.AddrPort) bool {
 		return false
 	}
 	if ok && (len(rillPlain) > 0 || isClose) {
-		entry.handler(rillPN, rillPlain, isClose, from)
+		entry.handler(rillPN, rillPlain, isClose, from, localIP)
 	}
 	return true
 }
@@ -229,7 +268,7 @@ func (m *stdQUICMuxConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		if err != nil {
 			return 0, nil, err
 		}
-		if n > 0 && m.tryDispatchFast(b[:n], ap) {
+		if n > 0 && m.tryDispatchFast(b[:n], ap, netip.Addr{}) {
 			continue
 		}
 		return n, net.UDPAddrFromAddrPort(ap), nil
@@ -242,7 +281,7 @@ func (m *stdQUICMuxConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr,
 		if err != nil {
 			return 0, 0, 0, nil, err
 		}
-		if n > 0 && m.tryDispatchFast(b[:n], ap) {
+		if n > 0 && m.tryDispatchFast(b[:n], ap, netip.Addr{}) {
 			continue
 		}
 		return n, oobn, flags, net.UDPAddrFromAddrPort(ap), nil

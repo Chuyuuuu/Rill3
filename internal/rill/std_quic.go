@@ -848,14 +848,22 @@ func (s *Server) handleStdQUICConn(conn *quic.Conn, mux *stdQUICMuxConn, keyLog 
 						closeBootstrap()
 						var cbuf [64]byte
 						if cpkt, cerr := fc.SealClose(cbuf[:]); cerr == nil && remoteAP.IsValid() {
-							_, _ = mux.UDPConn.WriteToUDPAddrPort(cpkt, remoteAP)
+							var one [1]TxPacket
+							one[0] = TxPacket{Data: cpkt, To: remoteAP, LocalIP: sess.laneLocalIP(lane)}
+							_, _ = WriteUDPBatch(mux.UDPConn, true, mux.caps, one[:])
 						}
 						mux.UnregisterFast(serverDCID)
 						mux.UnsuppressOutgoingDCID(clientDCID)
+						mux.forgetPeerLocalIP(remoteAP)
 					})
 				}
 
 				lane = sess.AddFastQUICLane(laneID, laneToken, mux.UDPConn, remoteAP, isV6, mux.caps, fc, laneJoining, fastClose)
+				initLocalIP := mux.PeerLocalIP(remoteAP)
+				if initLocalIP.IsValid() {
+					sess.SetLaneLocalIP(lane, initLocalIP)
+				}
+				lastLocalIP := initLocalIP
 				if qcc != nil && qcc.rtt != nil {
 					if sr := qcc.rtt.SmoothedRTT(); sr >= time.Millisecond && sr <= 2*time.Second {
 						now := time.Now()
@@ -868,9 +876,13 @@ func (s *Server) handleStdQUICConn(conn *quic.Conn, mux *stdQUICMuxConn, keyLog 
 						sess.stateMu.Unlock()
 					}
 				}
-				mux.RegisterFast(serverDCID, fc, func(rillPN uint64, rillPlain []byte, isClose bool, from netip.AddrPort) {
+				mux.RegisterFast(serverDCID, fc, func(rillPN uint64, rillPlain []byte, isClose bool, from netip.AddrPort, localIP netip.Addr) {
 					if !bootClosed.Load() {
 						closeBootstrap()
+					}
+					if localIP.IsValid() && localIP != lastLocalIP {
+						lastLocalIP = localIP
+						sess.SetLaneLocalIP(lane, localIP)
 					}
 					if isClose {
 						sess.onRailClosed(lane.id)

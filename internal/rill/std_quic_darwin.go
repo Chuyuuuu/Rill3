@@ -46,7 +46,7 @@ func (m *stdQUICMuxConn) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
 		if n == 0 {
 			continue
 		}
-		if m.tryDispatchFast(st.buf[:n], ap) {
+		if m.tryDispatchFast(st.buf[:n], ap, netip.Addr{}) {
 			continue
 		}
 		ms[0].N = copy(ms[0].Buffers[0], st.buf[:n])

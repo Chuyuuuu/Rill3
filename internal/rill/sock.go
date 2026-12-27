@@ -26,9 +26,10 @@ type SocketCaps struct {
 
 // TxPacket describes a single sealed datagram ready for batch or GSO transmission.
 type TxPacket struct {
-	Data   []byte
-	To     netip.AddrPort // zero for connected client sockets
-	TxTime time.Time      // optional kernel pacing timestamp (SO_TXTIME)
+	Data    []byte
+	To      netip.AddrPort // zero for connected client sockets
+	LocalIP netip.Addr     // optional server reply source IP (Linux IP_PKTINFO / IPV6_PKTINFO)
+	TxTime  time.Time      // optional kernel pacing timestamp (SO_TXTIME)
 }
 
 // PacketHandler processes an incoming UDP datagram. Buffer is reused immediately after return.
@@ -103,7 +104,8 @@ func WriteUDPBatch(u *net.UDPConn, server bool, caps SocketCaps, pkts []TxPacket
 		return 0, nil
 	}
 	useAddr := server || u.RemoteAddr() == nil
-	if len(pkts) > 1 || (caps.HasTxTime && !pkts[0].TxTime.IsZero()) {
+	hasLocalIP := useAddr && pkts[0].LocalIP.IsValid()
+	if len(pkts) > 1 || hasLocalIP || (caps.HasTxTime && !pkts[0].TxTime.IsZero()) {
 		if n, ok, err := writePlatformBatch(u, useAddr, caps, pkts); ok {
 			return n, err
 		}

@@ -762,3 +762,34 @@ func TestSessionOverdriveElasticityGovernor(t *testing.T) {
 		t.Fatalf("expected inflated RandomLoss to decay on overdrive trigger, got %.2f", lOv.cc.RandomLoss)
 	}
 }
+
+func TestStdQUICMuxPeerLocalIPAndLanePinning(t *testing.T) {
+	mux := &stdQUICMuxConn{isServer: true}
+	peer := netip.MustParseAddrPort("[240e:37b:4d5b:bc00::1]:42311")
+	staticV6 := netip.MustParseAddr("2a01:7a7:2:3343::d53e:b45a")
+
+	mux.rememberPeerLocalIP(peer, staticV6)
+	if got := mux.PeerLocalIP(peer); got != staticV6 {
+		t.Fatalf("PeerLocalIP = %v, want %v", got, staticV6)
+	}
+
+	s := NewSession(context.Background(), true, nil, SessionOptions{Lanes: 1, InitialMbps: 40, MaxMbps: 1000})
+	defer s.Close()
+	l := newLaneState(1, 1, nil, peer, true, SocketCaps{}, NewLaneCC(40, 1000, 0, time.Now()), laneActive, time.Now())
+	s.SetLaneLocalIP(l, staticV6)
+	if got := s.laneLocalIP(l); got != staticV6 {
+		t.Fatalf("laneLocalIP = %v, want %v", got, staticV6)
+	}
+
+	// Mapped IPv4-in-IPv6 must unmap cleanly to IPv4.
+	mappedV4 := netip.MustParseAddr("::ffff:192.0.2.10")
+	s.SetLaneLocalIP(l, mappedV4)
+	if got := s.laneLocalIP(l); !got.Is4() || got.String() != "192.0.2.10" {
+		t.Fatalf("unmapped laneLocalIP = %v, want 192.0.2.10", got)
+	}
+
+	mux.forgetPeerLocalIP(peer)
+	if got := mux.PeerLocalIP(peer); got.IsValid() {
+		t.Fatalf("expected PeerLocalIP cleared after forget, got %v", got)
+	}
+}
