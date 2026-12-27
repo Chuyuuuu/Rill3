@@ -86,6 +86,7 @@ type clientDial struct {
 type clientUDPRelay struct {
 	flowID     uint32
 	sock       *net.UDPConn
+	onDatagram func(sourceAddr string, payload []byte)
 	mu         sync.Mutex
 	clientAddr netip.AddrPort
 }
@@ -850,6 +851,10 @@ func (c *Client) dispatchServerDatagram(flowID uint32, sourceAddr string, payloa
 	relay := c.udpFlows[flowID]
 	c.udpMu.RUnlock()
 	if relay == nil {
+		return
+	}
+	if relay.onDatagram != nil {
+		relay.onDatagram(sourceAddr, payload)
 		return
 	}
 	relay.mu.Lock()

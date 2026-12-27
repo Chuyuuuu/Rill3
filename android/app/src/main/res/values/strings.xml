@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Rill</string>
+    <string name="vpn_channel_name">Rill VPN 服务</string>
+    <string name="vpn_channel_desc">显示 Rill/3 加密隧道连接状态与实时速率</string>
+</resources>
