@@ -3,29 +3,46 @@
 package gui
 
 import (
-	"os"
-	"os/exec"
-	"path/filepath"
+	"bytes"
+	"compress/gzip"
+	_ "embed"
+	"io"
 	"runtime"
 	"runtime/debug"
-	"strings"
 	"sync"
 
 	"gioui.org/font"
-	"gioui.org/font/opentype"
 	fontapi "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
-	"golang.org/x/image/font/gofont/gomedium"
-	"golang.org/x/image/font/gofont/gomono"
-	"golang.org/x/image/font/gofont/goregular"
 )
 
-type parsedFontFace struct {
-	ft *fontapi.Font
+//go:embed assets/fonts/GoogleSans-VF.ttf.gz
+var googleSansVFGZ []byte
+
+//go:embed assets/fonts/GoogleSansCode-VF.ttf.gz
+var googleSansCodeVFGZ []byte
+
+//go:embed assets/fonts/NotoSansSC-VF.ttf.gz
+var notoSansSCVFGZ []byte
+
+var wghtAxisTag = ot.MustNewTag("wght")
+
+// variableFontFace wraps a parsed variable OpenType font instantiated at a
+// specific wght axis value. Each weight registers a shallow copy of fontapi.Font
+// (sharing all immutable glyph/table slices with zero RAM duplication) so Gio's
+// shaper faceToIndex/metaCache maps keyed by *fontapi.Font treat every weight
+// as an independent face.
+type variableFontFace struct {
+	ft   *fontapi.Font
+	wght float32
 }
 
-func (p parsedFontFace) Face() *fontapi.Face {
-	return fontapi.NewFace(p.ft)
+func (v variableFontFace) Face() *fontapi.Face {
+	f := fontapi.NewFace(v.ft)
+	if v.wght > 0 {
+		f.SetVariations([]fontapi.Variation{{Tag: wghtAxisTag, Value: v.wght}})
+	}
+	return f
 }
 
 var (
@@ -35,28 +52,86 @@ var (
 	fontColHasSC  bool
 )
 
-// loadAppFontCollection combines a lean subset of Go fonts (Regular/Medium/Mono,
-// ~1.1 MiB vs 5.5 MiB for full gofont.Collection) with a single OS Simplified
-// Chinese sans-serif face (~14 MiB vs ~29 MiB for two weights). The cache is
-// released completely when the window closes to tray / menu bar.
+func parseEmbeddedGzipFont(gzData []byte) (*fontapi.Font, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(gzData))
+	if err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil {
+		return nil, err
+	}
+	ld, err := ot.NewLoader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	return fontapi.NewFont(ld)
+}
+
+func appendVariableWeights(dst []font.FontFace, typeface font.Typeface, ft *fontapi.Font) []font.FontFace {
+	if ft == nil {
+		return dst
+	}
+	weights := []struct {
+		gioW font.Weight
+		axis float32
+	}{
+		{font.Normal, 400},
+		{font.Medium, 500},
+		{font.SemiBold, 600},
+	}
+	for _, w := range weights {
+		// Shallow copy of the immutable read-only Font struct gives Gio a unique
+		// *fontapi.Font key per weight while sharing 100% of underlying glyph tables.
+		ftCopy := *ft
+		dst = append(dst, font.FontFace{
+			Font: font.Font{
+				Typeface: typeface,
+				Style:    font.Regular,
+				Weight:   w.gioW,
+			},
+			Face: variableFontFace{
+				ft:   &ftCopy,
+				wght: w.axis,
+			},
+		})
+	}
+	return dst
+}
+
+// loadAppFontCollection loads the bundled Google Fonts variable collection:
+//   - Google Sans (UI sans-serif: Latin, Greek, Cyrillic, symbols)
+//   - Google Sans Code (monospace: endpoints, telemetry, logs, JSON, URIs)
+//   - Noto Sans SC (Simplified + Traditional Chinese, Kana, CJK punctuation)
+//
+// All three fonts share harmonized vertical metrics (966 / -286 / 0 @ 1000 upem)
+// and provide genuine 400/500/600 weights from a single parsed table per family
+// (~16 MiB total while open, fully released when the window closes to tray).
 func loadAppFontCollection() ([]font.FontFace, bool) {
 	fontColMu.Lock()
 	defer fontColMu.Unlock()
 	if fontColLoaded {
 		return fontColData, fontColHasSC
 	}
-	sc := loadSystemSCFaces()
-	fontColHasSC = len(sc) > 0
-	col := make([]font.FontFace, 0, len(sc)+3)
-	col = append(col, sc...)
-	for _, ttf := range [][]byte{goregular.TTF, gomedium.TTF, gomono.TTF} {
-		if f, err := opentype.Parse(ttf); err == nil {
-			col = append(col, font.FontFace{Font: f.Font(), Face: f})
-		}
+
+	col := make([]font.FontFace, 0, 9)
+	if ft, err := parseEmbeddedGzipFont(googleSansVFGZ); err == nil {
+		col = appendVariableWeights(col, "Google Sans", ft)
 	}
+	if ft, err := parseEmbeddedGzipFont(googleSansCodeVFGZ); err == nil {
+		col = appendVariableWeights(col, "Google Sans Code", ft)
+	}
+	hasSC := false
+	if ft, err := parseEmbeddedGzipFont(notoSansSCVFGZ); err == nil {
+		col = appendVariableWeights(col, "Noto Sans SC", ft)
+		hasSC = true
+	}
+
 	fontColData = col
+	fontColHasSC = hasSC
 	fontColLoaded = true
-	// Immediately reclaim transient OpenType table parse buffers back to OS.
+	// Immediately reclaim transient gzip + OpenType parse buffers back to OS.
 	runtime.GC()
 	debug.FreeOSMemory()
 	return fontColData, fontColHasSC
@@ -70,134 +145,4 @@ func releaseAppFontCollection() {
 	fontColLoaded = false
 	fontColHasSC = false
 	fontColMu.Unlock()
-}
-
-func loadSystemSCFaces() []font.FontFace {
-	var regularFace font.Face
-
-	// Stream TTC/TTF headers directly from disk via *os.File and inspect only the
-	// lightweight name/OS2 tables via fontapi.Describe, then parse glyph outlines
-	// ONLY for the single selected Simplified Chinese Regular face (~14 MiB instead
-	// of ~350 MiB parsing all 24 faces of PingFang.ttc).
-	tryFile := func(path string, preferSubstr string, forceWeight font.Weight) {
-		if path == "" || regularFace != nil {
-			return
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return
-		}
-		defer f.Close()
-
-		lds, err := ot.NewLoaders(f)
-		if err != nil || len(lds) == 0 {
-			return
-		}
-
-		type cand struct {
-			ld *ot.Loader
-			md font.Font
-		}
-		cands := make([]cand, 0, len(lds))
-		var descBuf []byte
-		for _, ld := range lds {
-			var desc fontapi.Description
-			desc, descBuf = fontapi.Describe(ld, descBuf)
-			cands = append(cands, cand{
-				ld: ld,
-				md: opentype.DescriptionToFont(desc),
-			})
-		}
-
-		var regLd *ot.Loader
-		// First pass: prefer Regular weight matching Simplified Chinese typeface name
-		// (e.g. "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC").
-		pickFrom := func(requireMatch bool, allowAnyWeight bool) {
-			for _, c := range cands {
-				if regLd != nil {
-					return
-				}
-				if c.md.Style != font.Regular {
-					continue
-				}
-				tf := strings.ToLower(string(c.md.Typeface))
-				if requireMatch && preferSubstr != "" && !strings.Contains(tf, strings.ToLower(preferSubstr)) {
-					continue
-				}
-				w := c.md.Weight
-				if forceWeight != 0 {
-					w = forceWeight
-				}
-				if allowAnyWeight || w <= font.Normal {
-					regLd = c.ld
-				}
-			}
-		}
-		if preferSubstr != "" {
-			pickFrom(true, false)
-			pickFrom(true, true)
-		}
-		pickFrom(false, false)
-		pickFrom(false, true)
-
-		if regLd != nil {
-			if ft, err := fontapi.NewFont(regLd); err == nil {
-				regularFace = parsedFontFace{ft: ft}
-			}
-		}
-	}
-
-	switch runtime.GOOS {
-	case "darwin":
-		// macOS 15+ stores PingFang.ttc under MobileAsset Font bundles; older macOS under /System/Library/Fonts
-		if matches, _ := filepath.Glob("/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*/AssetData/PingFang.ttc"); len(matches) > 0 {
-			for _, p := range matches {
-				tryFile(p, "pingfang sc", 0)
-			}
-		}
-		tryFile("/System/Library/Fonts/PingFang.ttc", "pingfang sc", 0)
-		tryFile("/System/Library/Fonts/STHeiti Light.ttc", "", font.Normal)
-		tryFile("/System/Library/Fonts/Hiragino Sans GB.ttc", "", 0)
-
-	case "windows":
-		winDir := os.Getenv("WINDIR")
-		if winDir == "" {
-			winDir = `C:\Windows`
-		}
-		fdir := filepath.Join(winDir, "Fonts")
-		tryFile(filepath.Join(fdir, "msyh.ttc"), "microsoft yahei", font.Normal)
-		tryFile(filepath.Join(fdir, "msyh.ttf"), "", font.Normal)
-		tryFile(filepath.Join(fdir, "simhei.ttf"), "", font.Normal)
-
-	case "linux":
-		if _, err := exec.LookPath("fc-match"); err == nil {
-			if out, err := exec.Command("fc-match", "-f", "%{file}", ":lang=zh-cn:weight=regular").Output(); err == nil {
-				tryFile(strings.TrimSpace(string(out)), "sc", font.Normal)
-			}
-		}
-		linuxCandidates := []struct {
-			path string
-			sub  string
-			w    font.Weight
-		}{
-			{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "sc", font.Normal},
-			{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "sc", font.Normal},
-			{"/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf", "", font.Normal},
-			{"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "", font.Normal},
-			{"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "", font.Normal},
-		}
-		for _, c := range linuxCandidates {
-			tryFile(c.path, c.sub, c.w)
-		}
-	}
-
-	if regularFace == nil {
-		return nil
-	}
-	// Share the single SC face for both Normal and Medium weights so we never
-	// hold two 14+ MiB CJK glyph tables in RAM simultaneously.
-	return []font.FontFace{
-		{Font: font.Font{Typeface: "RillSC", Weight: font.Normal}, Face: regularFace},
-		{Font: font.Font{Typeface: "RillSC", Weight: font.Medium}, Face: regularFace},
-	}
 }

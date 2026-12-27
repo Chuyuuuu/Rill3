@@ -927,7 +927,7 @@ func (g *guiApp) layoutDrawer(gtx layout.Context) layout.Dimensions {
 						}),
 						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return labelSingleLine(gtx, g.th, "Rill", unit.Sp(19), g.pal.OnSurface, fontMedium)
+							return labelSingleLine(gtx, g.th, "Rill", unit.Sp(20), g.pal.OnSurface, fontSemiBold)
 						}),
 					)
 				})

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"gioui.org/f32"
+	"gioui.org/font"
 	"gioui.org/gpu/headless"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
@@ -24,8 +25,11 @@ import (
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/paint"
+	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
+
+	"golang.org/x/image/math/fixed"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
 )
@@ -144,7 +148,12 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 		t.Logf("rendered %s", outPath)
 	}
 
+	mgr.logs.Write([]byte("2026/12/27 15:24:01 [hk] connected on 127.0.0.1:18780 (server=203.0.113.10:443 cover=mimic lanes=4)\n"))
+	mgr.logs.Write([]byte("2026/12/27 15:24:03 imported 4 node(s) from subscription https://sub.example.com/<redacted> (3205 bytes)\n"))
+	mgr.logs.Write([]byte("2026/12/27 15:24:05 已切换到 hk，Mihomo 伴侣模式就绪\n"))
+
 	render("gio_light_proxy.png", false, tabProxy, "", nil)
+	render("gio_light_logs.png", false, tabLogs, "", nil)
 	render("gio_dark_settings.png", true, tabSettings, "", nil)
 	render("gio_light_settings_toast.png", false, tabSettings, "设置已应用", nil)
 	render("gio_dark_settings_long_toast.png", true, tabSettings, "写入 LaunchAgent 失败: open /Users/demo/Library/LaunchAgents/com.chuyuuuu.rill.plist: permission denied", nil)
@@ -212,6 +221,91 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 		r.Source().Execute(key.FocusCmd{Tag: &g.listenEd})
 		g.editorState(&g.listenEd).focusAnim.SetImmediate(1)
 	})
+}
+
+func TestGoogleFontsCollectionAndWeights(t *testing.T) {
+	releaseAppFontCollection()
+	col, hasSC := loadAppFontCollection()
+	if !hasSC {
+		t.Fatalf("expected embedded Google Fonts Noto Sans SC to report hasSC=true")
+	}
+	if len(col) != 9 {
+		t.Fatalf("expected 9 Google Fonts faces (3 families x 3 weights), got %d", len(col))
+	}
+
+	th := newMD3MaterialTheme(md3Light)
+	if th.Face != "Google Sans, Noto Sans SC" {
+		t.Fatalf("expected theme default face Google Sans, Noto Sans SC; got %q", th.Face)
+	}
+
+	shapeGlyphs := func(f font.Font, sample string) ([]text.Glyph, int) {
+		params := text.Parameters{
+			Font:     f,
+			PxPerEm:  fixed.I(28),
+			MaxWidth: 1000,
+			MaxLines: 1,
+		}
+		th.Shaper.LayoutString(params, sample)
+		var gs []text.Glyph
+		var lineH int
+		for g, ok := th.Shaper.NextGlyph(); ok; g, ok = th.Shaper.NextGlyph() {
+			gs = append(gs, g)
+			if h := (g.Ascent + g.Descent).Ceil(); h > lineH {
+				lineH = h
+			}
+		}
+		return gs, lineH
+	}
+
+	// Verify distinct face IDs for Regular vs Medium vs SemiBold in BOTH Latin and Chinese.
+	for _, tc := range []struct {
+		name   string
+		sample string
+		fA, fB font.Font
+	}{
+		{"GoogleSans Latin 400 vs 500", "Rill", fontRegular, fontMedium},
+		{"GoogleSans Latin 500 vs 600", "Rill", fontMedium, fontSemiBold},
+		{"NotoSansSC CJK 400 vs 500", "已连接", fontRegular, fontMedium},
+		{"NotoSansSC CJK 500 vs 600", "已连接", fontMedium, fontSemiBold},
+		{"GoogleSansCode Mono 400 vs 500", "42.6 Mbps", fontMono, fontMonoMed},
+	} {
+		ga, _ := shapeGlyphs(tc.fA, tc.sample)
+		gb, _ := shapeGlyphs(tc.fB, tc.sample)
+		if len(ga) == 0 || len(gb) == 0 {
+			t.Fatalf("%s: empty glyphs (%d, %d)", tc.name, len(ga), len(gb))
+		}
+		if ga[0].ID == gb[0].ID {
+			t.Fatalf("%s: expected distinct Gio glyph/face IDs across weights, both got %d", tc.name, ga[0].ID)
+		}
+	}
+
+	// Verify harmonized vertical metrics across English, Chinese, mixed, and Monospace runs.
+	_, hEN := shapeGlyphs(fontMedium, "Provider")
+	_, hZH := shapeGlyphs(fontMedium, "导入节点")
+	_, hMix := shapeGlyphs(fontMedium, "Mihomo 伴侣模式")
+	_, hMono := shapeGlyphs(fontMono, "127.0.0.1:18780")
+	if hEN == 0 || hZH != hEN || hMix != hEN || hMono != hEN {
+		t.Fatalf("expected harmonized vertical line height across Google Fonts, got EN=%d ZH=%d Mix=%d Mono=%d", hEN, hZH, hMix, hMono)
+	}
+
+	// Verify CJK->Latin space advance matches Latin->CJK space advance (no .notdef 1em space gap).
+	gCJKSpace, _ := shapeGlyphs(fontMedium, "仅 SOCKS5")
+	gLatSpace, _ := shapeGlyphs(fontMedium, "Rill 系统")
+	if len(gCJKSpace) < 2 || len(gLatSpace) < 5 {
+		t.Fatalf("unexpected shaped glyph counts: cjk=%d lat=%d", len(gCJKSpace), len(gLatSpace))
+	}
+	cjkSpAdv := gCJKSpace[1].Advance
+	latSpAdv := gLatSpace[4].Advance
+	if diff := cjkSpAdv - latSpAdv; diff < -fixed.I(1) || diff > fixed.I(1) {
+		t.Fatalf("CJK->Latin space advance (%v) mismatches Latin->CJK space advance (%v)", cjkSpAdv, latSpAdv)
+	}
+
+	// Verify release & reload cycle works cleanly (tray close / reopen).
+	releaseAppFontCollection()
+	col2, hasSC2 := loadAppFontCollection()
+	if !hasSC2 || len(col2) != 9 {
+		t.Fatalf("reload after releaseAppFontCollection failed: hasSC=%v len=%d", hasSC2, len(col2))
+	}
 }
 
 func TestSnackbarLayoutCompactWidth(t *testing.T) {

@@ -333,7 +333,7 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return labelSingleLine(gtx, g.th, "导入节点", unit.Sp(20), g.pal.OnSurface, fontRegular)
+					return labelSingleLine(gtx, g.th, "导入节点", unit.Sp(20), g.pal.OnSurface, fontMedium)
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return roundedCard(gtx, unit.Dp(20), g.pal.DrawerBg, func(gtx layout.Context) layout.Dimensions {
@@ -372,7 +372,7 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return labelText(gtx, g.th, "支持 RILLSUB1 加密订阅及明文/Base64 rill:// 与 JSON；直连 IP 自签 HTTPS 仅信任加密订阅", unit.Sp(12), g.pal.OnSurfaceVariant, fontRegular)
+				return labelText(gtx, g.th, "支持 RILLSUB1 加密及明文/Base64 rill://、JSON；直连 IP 自签 HTTPS 仅信任加密", unit.Sp(12), g.pal.OnSurfaceVariant, fontRegular)
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -537,7 +537,7 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return labelSingleLine(gtx, g.th, title, unit.Sp(20), g.pal.OnSurface, fontRegular)
+				return labelSingleLine(gtx, g.th, title, unit.Sp(20), g.pal.OnSurface, fontMedium)
 			})
 		}),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -570,7 +570,7 @@ func (g *guiApp) layoutExportModalBody(gtx layout.Context) layout.Dimensions {
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return labelSingleLine(gtx, g.th, g.exportTitle, unit.Sp(20), g.pal.OnSurface, fontRegular)
+			return labelSingleLine(gtx, g.th, g.exportTitle, unit.Sp(20), g.pal.OnSurface, fontMedium)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
