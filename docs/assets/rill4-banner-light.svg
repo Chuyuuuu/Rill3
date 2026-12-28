@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 96" width="320" height="96" role="img" aria-label="Rill/4">
+  <defs>
+    <linearGradient id="rill-ribbon-light" x1="18" y1="22" x2="82" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(41, 1) scale(0.94)">
+    <path d="M18 32C40 22 60 42 82 32" fill="none" stroke="url(#rill-ribbon-light)" stroke-width="9.5" stroke-linecap="round"/>
+    <path d="M18 50C40 40 60 60 82 50" fill="none" stroke="url(#rill-ribbon-light)" stroke-width="10.5" stroke-linecap="round"/>
+    <path d="M18 68C40 58 60 78 82 68" fill="none" stroke="url(#rill-ribbon-light)" stroke-width="9.5" stroke-linecap="round"/>
+  </g>
+  <text x="144" y="69"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+        font-size="60" font-weight="600" letter-spacing="-2" fill="#0f172a">Rill<tspan font-size="52" font-weight="300" fill="#94a3b8" dx="4" dy="-3">/</tspan><tspan font-size="60" font-weight="600" fill="#0f172a" dx="2" dy="3">4</tspan></text>
+</svg>

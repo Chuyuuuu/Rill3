@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Top Rill Wave (Bright Cyan) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M24,38 C36,28 50,48 64,38 C72,32 78,32 84,38"
+        android:strokeColor="#5EEAD4"
+        android:strokeLineCap="round"
+        android:strokeWidth="6.5" />
+    <!-- Middle Rill Wave (Electric Sky Blue) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M24,54 C36,44 50,64 64,54 C72,48 78,48 84,54"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="6.5" />
+    <!-- Bottom Rill Wave (Material Royal Blue) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M24,70 C36,60 50,80 64,70 C72,64 78,64 84,70"
+        android:strokeColor="#60A5FA"
+        android:strokeLineCap="round"
+        android:strokeWidth="6.5" />
+</vector>

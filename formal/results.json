@@ -1,0 +1,93 @@
+{
+  "go_sha256": {
+    "crypto.go": "f1afd45feaf3141b2086def2abb43ff6d7a2f4f11e593363345c06ac68ffefac",
+    "rail_reality.go": "615026b7bca8dea4773e029ac072416e810db57cd03d353ed8ffd89f3304ec9c",
+    "server.go": "dd19511c8645c6f23fe49c2c2c5286fd239c88f88be0e2f93fef2f79d405339a",
+    "session.go": "0918cb1220fefa252174c3181d413482a53905052952b0ee10a9757d9bb5763d",
+    "std_quic.go": "f4a74da771144cd356eed8ddeb356eb4ebc51a524bcee78fc6c4239ef7efd8b6",
+    "std_quic_fast1rtt.go": "5259c71676e553b834d196f3331dee3fb78c2638f2ab891bf239f2bd98c7f51b",
+    "std_quic_mux.go": "9b33cceda6303e155027912ae6c9167b30ce2d96f82726b8a33524c03a94348d"
+  },
+  "models": {
+    "Fast1RTT": {
+      "config_sha256": "6d24e2a1ecbe161ec063f2b13614e27c841cf4d8781fb4ff99749a58d3e1e07e",
+      "depth": 32,
+      "distinct": 31738,
+      "generated": 139256,
+      "postcondition": "Covered",
+      "sha256": "e05143e05e0db7936b99b1f23e9e25ce22f91655220b143bfac28fc84fdf3862",
+      "tlc": "2026.12.27.014309 (rev: 52a6ba2)"
+    },
+    "KeyPhase": {
+      "config_sha256": "180468dd35a8631cff33675cf6eb8634e08f0e8dbf63d642d0fd656f2d085b85",
+      "depth": 11,
+      "distinct": 1508,
+      "generated": 7687,
+      "postcondition": "Covered",
+      "sha256": "95019a85a4a518f3ed257443c500146369f8ec7d62fbc495759558d60cf4401c",
+      "tlc": "2026.12.27.014309 (rev: 52a6ba2)"
+    },
+    "MultiLane": {
+      "config_sha256": "9074dd0977bd0fc2942135d2e2c97c5a41bf99e9195aa092a82a0b3393314d24",
+      "depth": 14,
+      "distinct": 39402,
+      "generated": 123107,
+      "postcondition": "Covered",
+      "sha256": "12e8287fa7998a533457b225a38b9caf472d54680d7bf66b856d4aa187b64952",
+      "tlc": "2026.12.27.014309 (rev: 52a6ba2)"
+    },
+    "ReplayWindow": {
+      "config_sha256": "9436a690af44c805904e750940265b6ea1f9ad1187d9ba8edb5792d12e5b0cfa",
+      "depth": 14,
+      "distinct": 14061,
+      "generated": 196855,
+      "postcondition": "Witnesses",
+      "sha256": "fee9c3ce7a99a136b05c251882a4c7f4de3011c14d49a9a0c1c949b5b46ac0e7",
+      "tlc": "2026.12.27.014309 (rev: 52a6ba2)"
+    }
+  },
+  "proofs": {
+    "ReplayWindow": {
+      "sha256": "f71fea173e2d3ba2460719fa525cc270dd672e7e2b0b74c82f7fbb20272fe1bc",
+      "verified": [
+        "bit_update",
+        "clear_loop",
+        "integer_bounds",
+        "initial",
+        "history_agreement",
+        "reject_unchanged",
+        "preserve_maximum",
+        "preserve_history"
+      ],
+      "z3": "5.5.0"
+    },
+    "rill": {
+      "maude": "3.5.1",
+      "sha256": "a33d9b41fa23c8f4b47884e0cb5bdf43c759c8228298fa2645a9d78c3bca8766",
+      "tamarin": "1.12.0",
+      "verified": {
+        "authenticated_join": "all-traces",
+        "client_key_secrecy": "all-traces",
+        "confirmed_join": "all-traces",
+        "corrupt_cotenant_isolated": "exists-trace",
+        "honest_channel": "all-traces",
+        "independent_users": "exists-trace",
+        "join_once": "all-traces",
+        "mixed_rails": "exists-trace",
+        "multi_user_isolation": "all-traces",
+        "payload_secrecy": "all-traces",
+        "pinned_response": "all-traces",
+        "pinned_secret_secrecy": "all-traces",
+        "pinned_traffic_secrecy": "all-traces",
+        "pinned_uplink": "all-traces",
+        "quic_usable": "exists-trace",
+        "request_agreement": "all-traces",
+        "session_live": "all-traces",
+        "session_ownership": "all-traces",
+        "single_acceptance": "all-traces",
+        "tcp_usable": "exists-trace"
+      }
+    }
+  },
+  "tla2tools_sha256": "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8"
+}

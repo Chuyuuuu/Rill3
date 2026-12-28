@@ -1,0 +1,17 @@
+site,added_loss_pct,protocol,receiver,ingress_packets,injected_drops
+US Oracle,0,Rill/4,client,68931,0
+US Oracle,0,Rill/4,server,15662,0
+US Oracle,0,Hy2,client,147690,0
+US Oracle,0,Hy2,server,59563,0
+US Oracle,10,Rill/4,client,88213,8867
+US Oracle,10,Rill/4,server,14897,1405
+US Oracle,10,Hy2,client,165141,16536
+US Oracle,10,Hy2,server,69252,6820
+US Oracle,20,Rill/4,client,115201,23272
+US Oracle,20,Rill/4,server,14444,2858
+US Oracle,20,Hy2,client,187142,37370
+US Oracle,20,Hy2,server,77560,15625
+US Oracle,30,Rill/4,client,157084,47148
+US Oracle,30,Rill/4,server,16854,5106
+US Oracle,30,Hy2,client,214108,64198
+US Oracle,30,Hy2,server,87544,26454

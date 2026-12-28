@@ -1,0 +1,289 @@
+theory Rill
+begin
+
+builtins: signing, symmetric-encryption
+functions: exporter/4, traffic/2
+
+/* Proof-search heuristic only (does not alter rules or properties):
+   prioritize resolving !Session before expanding request verification. */
+tactic: session_first
+presort: S
+prio:
+  regex "!Session\("
+
+/* One pinned server may have arbitrarily many registered clients.
+   A client keypair may register on multiple servers with public or shared
+   contexts, and any co-tenant client key may be compromised. */
+rule Register_server:
+  [ Fr(~server) ]
+  -->
+  [ !Server(~server), Out(~server) ]
+
+rule Create_client:
+  [ Fr(~sk) ]
+  --[ GenClientKey(~sk) ]->
+  [ !ClientKey(~sk), Out(pk(~sk)) ]
+
+rule Register_client:
+  [ !Server(s), !ClientKey(sk), In(ctx) ]
+  -->
+  [ !Local(s,sk,ctx), !Registry(s,pk(sk),ctx) ]
+
+rule Reveal_client_key:
+  [ !ClientKey(sk) ]
+  --[ Corrupt(pk(sk)) ]->
+  [ Out(sk) ]
+
+/* TLS contract: full TLS 1.3 handshake (no session resumption).
+   Transport tag t is quantified over arbitrary public tags (strictly more
+   general than restricting to {'RL3Q', 'RL3T'}; witnesses instantiate both).
+   Pinned_TLS models an honest client verifying the pinned server key;
+   k (~secret) stays private to the endpoints.
+   Attacker_TLS models TLS ClientAuth=NoClientCert: an unauthenticated
+   adversary can establish TLS 1.3 channels to the server knowing ~secret. */
+rule Pinned_TLS:
+  [ !Server(s), In(t), Fr(~c), Fr(~secret) ]
+  --[ Pinned(s,~c,t), PinnedSecret(s,~c,t,~secret) ]->
+  [ ClientSide(s,~c,t,~secret), ServerSide(s,~c,t,~secret), Out(~c) ]
+
+rule Attacker_TLS:
+  [ !Server(s), In(t), Fr(~c), Fr(~secret) ]
+  --[ AttackerChannel(s,~c,t) ]->
+  [ ServerSide(s,~c,t,~secret), Out(<~c,~secret>) ]
+
+/* m is the exact 28-byte prefix, represented by an injective tuple.
+   Split the flags byte into PathJoin ('1' means set) and the other bits.
+   Request travels over the TLS uplink stream; <e,m,sig> is also leaked to
+   the network as an overapproximation so cross-channel unforgeability does
+   not rely on exporter or header secrecy. */
+rule Sign_request:
+  let m = <t,'4',<path,bits>,lanes,'0',sid,lid,q>
+      e = exporter(k,'EXPORTER-rill-v3-auth',ctx,'32')
+      sig = sign(<e,m>,sk)
+  in
+  [ ClientSide(s,c,t,k), !Local(s,sk,ctx), In(<path,bits,lanes,sid,lid,q>) ]
+  --[ Signed(s,pk(sk),c,m) ]->
+  [ Waiting(s,pk(sk),c,k,m),
+    Out(senc(<m,sig>,traffic(k,'up'))),
+    Out(<e,m,sig>) ]
+
+/* In(m) does not restrict the adversary: Sign_request already exposes
+   Out(<e,m,sig>) and Attacker_TLS exposes ~secret. It lets Tamarin bind
+   header fields directly without looping on senc deconstruction chains. */
+rule Verify_request:
+  let m = <t,'4',flags,lanes,reserved,sid,lid,q>
+      e = exporter(k,'EXPORTER-rill-v3-auth',ctx,'32')
+  in
+  [ ServerSide(s,c,t,k), !Registry(s,u,ctx),
+    In(m), In(senc(<m,sig>,traffic(k,'up'))) ]
+  --[ Eq(verify(sig,<e,m>,u),true), Verified(s,u,c,m) ]->
+  [ Authorized(s,u,c,k,m) ]
+
+restriction Signature_check:
+  "All x y #i. Eq(x,y)@i ==> x = y"
+
+/* A set PathJoin bit can reach creation only for a zero target. A fresh,
+   public session ID cannot match zero. Creation consumes no sequence. */
+rule Create_session:
+  let m = <t,'4',<path,bits>,lanes,reserved,target,lid,q>
+  in
+  [ Authorized(s,u,c,k,m), Fr(~sid) ]
+  --[ NewSession(path,target), Create(s,~sid,u,t,c) ]->
+  [ !Session(s,~sid,u), Live(~sid), Out(~sid), Ready(s,u,c,k,~sid,'1') ]
+
+restriction New_session:
+  "All target #i. NewSession('1',target)@i ==> target = '0'"
+
+/* The store is initially empty and append-only. Empty is an atomic read
+   at the write point. This restriction describes reads, not Attach events.
+   ReplayWindow.smt2 proves the production 257-word bitmap separately. */
+restriction Empty_read:
+  "All key #i. Empty(key)@i ==> not (Ex #j. Insert(key)@j & #j < #i)"
+
+restriction Nonzero:
+  "All n #i. Nonzero(n)@i ==> not (n = '0')"
+
+/* Consume the verified request. Match its key against the immutable owner
+   and check liveness and sequence in the same admission step. A later
+   failure need not produce a reply and cannot roll back this step. */
+rule Admit_join:
+  let m = <t,'4',<'1',bits>,lanes,reserved,sid,lid,q>
+  in
+  [ Authorized(s,u,c,k,m), !Session(s,sid,u) ]
+  --[ Nonzero(q), Empty(<'closed',sid>),
+      Empty(<'seq',sid,q>), Insert(<'seq',sid,q>),
+      Attach(s,sid,u,t,c,lid,q) ]->
+  [ Ready(s,u,c,k,sid,lid) ]
+
+rule Close_session:
+  [ Live(sid) ]
+  --[ Insert(<'closed',sid>), Closed(sid) ]->
+  [ ]
+
+/* Responses travel over the TLS downlink record layer (not a private fact),
+   so the network may drop, delay or attempt to forge/redirect them. */
+rule Reply_success:
+  let r = <'RL3A','ok',acceptedFlags,'00',sid,lane>
+  in
+  [ Ready(s,u,c,k,sid,lane), In(acceptedFlags) ]
+  --[ Nonzero(lane), Reply(s,c,r) ]->
+  [ Out(senc(r,traffic(k,'down'))), ServerData(u,c,k) ]
+
+rule Reply_allocated:
+  let r = <'RL3A','ok',acceptedFlags,'00',sid,lane>
+  in
+  [ Ready(s,u,c,k,sid,'0'), In(<acceptedFlags,lane>) ]
+  --[ Nonzero(lane), Reply(s,c,r) ]->
+  [ Out(senc(r,traffic(k,'down'))), ServerData(u,c,k) ]
+
+/* Record the client's local request and key. Do not assume that the
+   returned session agrees with a join request, prove it below. */
+rule Confirm_response:
+  let r = <'RL3A','ok',acceptedFlags,'00',sid,lane>
+  in
+  [ Waiting(s,u,c,k,m), In(senc(r,traffic(k,'down'))) ]
+  --[ Confirm(s,u,c,m,r) ]->
+  [ ClientData(u,c,k) ]
+
+/* One arbitrary fresh payload per direction under ideal record protection. */
+rule Uplink:
+  [ ClientData(u,c,k), Fr(~p) ]
+  --[ Payload(u,c,'up',~p) ]->
+  [ Out(senc(~p,traffic(k,'up'))) ]
+
+rule Downlink:
+  [ ServerData(u,c,k), Fr(~p) ]
+  --[ Payload(u,c,'down',~p) ]->
+  [ Out(senc(~p,traffic(k,'down'))) ]
+
+lemma client_key_secrecy [reuse]:
+  "All sk #i #j. GenClientKey(sk)@i & K(sk)@j
+     ==> (Ex #r. Corrupt(pk(sk))@r & #r < #j)"
+
+lemma pinned_secret_secrecy [reuse]:
+  "All s c t k #i #j. PinnedSecret(s,c,t,k)@i & K(k)@j ==> F"
+
+lemma pinned_traffic_secrecy [reuse]:
+  "All s c t k dir #i #j. PinnedSecret(s,c,t,k)@i & K(traffic(k,dir))@j ==> F"
+
+lemma single_acceptance [reuse]:
+  "All s u c m v n #i #j. Verified(s,u,c,m)@i & Verified(s,v,c,n)@j
+     ==> #i = #j"
+
+lemma pinned_uplink:
+  "All s u c t m #a #b. Pinned(s,c,t)@a & Verified(s,u,c,m)@b
+     ==> (Ex #j. Signed(s,u,c,m)@j & #a < #j & #j < #b)"
+
+lemma pinned_response [reuse]:
+  "All s u c m r #i. Confirm(s,u,c,m,r)@i
+     ==> (Ex t #a #b #d. Pinned(s,c,t)@a & Verified(s,u,c,m)@b
+          & Reply(s,c,r)@d & #a < #b & #b < #d & #d < #i)"
+
+lemma multi_user_isolation [heuristic={session_first}]:
+  "All s sid u v t w a b l m q r #i #j.
+     Attach(s,sid,u,t,a,l,q)@i & Attach(s,sid,v,w,b,m,r)@j ==> u = v"
+
+lemma join_once:
+  "All s sid u v t w a b l m q #i #j.
+     Attach(s,sid,u,t,a,l,q)@i & Attach(s,sid,v,w,b,m,q)@j ==> #i = #j"
+
+lemma session_live:
+  "All s sid u t c l q #i #j.
+     Attach(s,sid,u,t,c,l,q)@i & Closed(sid)@j ==> #i < #j"
+
+/* Reachability witnesses placed before disjunctive reuse lemmas so witness
+   search does not split on unrelated corruption branches. */
+lemma quic_usable:
+  exists-trace
+  "Ex s u c p d #i #j #l. Pinned(s,c,'RL3Q')@i
+     & Payload(u,c,'up',p)@j & Payload(u,c,'down',d)@l
+     & not (Ex #r. Corrupt(u)@r)"
+
+lemma tcp_usable:
+  exists-trace
+  "Ex s u c p d #i #j #l. Pinned(s,c,'RL3T')@i
+     & Payload(u,c,'up',p)@j & Payload(u,c,'down',d)@l
+     & not (Ex #r. Corrupt(u)@r)"
+
+/* Creation and the first join both carry sequence 1. Exercise both lane
+   branches and a close between the second admission and its reply. */
+lemma mixed_rails:
+  exists-trace
+  "Ex s sid u a b d #i #j #k #h #v #w #x #y.
+     Create(s,sid,u,'RL3Q',a)@i
+     & Confirm(s,u,a,<'RL3Q','4',<'0','0'>,'3','0','0','1','1'>,
+                     <'RL3A','ok','0','00',sid,'1'>)@x
+     & Attach(s,sid,u,'RL3T',b,'2','1')@j
+     & Confirm(s,u,b,<'RL3T','4',<'1','0'>,'3','0',sid,'2','1'>,
+                     <'RL3A','ok','1','00',sid,'2'>)@v
+     & Attach(s,sid,u,'RL3Q',d,'0','2')@k & Closed(sid)@h
+     & Reply(s,d,<'RL3A','ok','1','00',sid,'3'>)@y
+     & Confirm(s,u,d,<'RL3Q','4',<'1','0'>,'3','0',sid,'0','2'>,
+                     <'RL3A','ok','1','00',sid,'3'>)@w
+     & not (Ex #r. Corrupt(u)@r)
+     & #i < #x & #x < #j & #j < #v & #v < #k & #k < #h & #h < #y & #y < #w"
+
+lemma independent_users:
+  exists-trace
+  "Ex s x y u v t w c d l m q #i #j.
+     Attach(s,x,u,t,c,l,q)@i & Attach(s,y,v,w,d,m,q)@j
+     & not (u = v) & not (x = y)
+     & not (Ex #r1. Corrupt(u)@r1) & not (Ex #r2. Corrupt(v)@r2)"
+
+/* Co-tenant corruption + attacker-initiated TLS channel reachability witness:
+   a compromised co-tenant authenticates over Attacker_TLS while an honest user
+   on the same server exchanges payloads cleanly. */
+lemma corrupt_cotenant_isolated:
+  exists-trace
+  "Ex s u v sid1 sid2 c1 c2 c3 p d #a #b #e #f #g #k #l.
+     Corrupt(v)@a & AttackerChannel(s,c2,'RL3Q')@b & Create(s,sid2,v,'RL3Q',c2)@e
+     & Create(s,sid1,u,'RL3Q',c1)@f & Attach(s,sid1,u,'RL3T',c3,'2','1')@g
+     & Payload(u,c3,'up',p)@k & Payload(u,c3,'down',d)@l
+     & not (u = v) & not (Ex #r. Corrupt(u)@r)"
+
+lemma request_agreement [reuse]:
+  "All s u c m #i. Verified(s,u,c,m)@i & not (Ex #r. Corrupt(u)@r)
+     ==> (Ex #j. Signed(s,u,c,m)@j & #j < #i)"
+
+lemma honest_channel [reuse]:
+  "All s u c m #i. Verified(s,u,c,m)@i & not (Ex #r. Corrupt(u)@r)
+     ==> (Ex t #p. Pinned(s,c,t)@p & #p < #i)"
+
+lemma payload_secrecy:
+  "All u c dir p #i. Payload(u,c,dir,p)@i & not (Ex #r. Corrupt(u)@r)
+     ==> not (Ex #j. K(p)@j)"
+
+lemma authenticated_join:
+  "All s sid u t c l q #i. Attach(s,sid,u,t,c,l,q)@i & not (Ex #r. Corrupt(u)@r)
+     ==> (Ex bits lanes z #a #b.
+          Signed(s,u,c,<t,'4',<'1',bits>,lanes,z,sid,l,q>)@a
+        & Verified(s,u,c,<t,'4',<'1',bits>,lanes,z,sid,l,q>)@b
+        & #a < #b & #b < #i)"
+
+lemma session_ownership:
+  "All s sid u t c l q #i. Attach(s,sid,u,t,c,l,q)@i & not (Ex #r. Corrupt(u)@r)
+     ==> (Ex w a m #x #y #j.
+          Signed(s,u,a,m)@x & Verified(s,u,a,m)@y & Create(s,sid,u,w,a)@j
+        & #x < #y & #y < #j & #j < #i)"
+
+/* The premise is client-side only. The server may close the session after
+   admission and before sending the success response. Holds for any honest
+   principal u even when co-tenant users are compromised and attacker-initiated
+   TLS connections are active. */
+lemma confirmed_join:
+  "All s u c t bits lanes z sid lid q r #i.
+     Confirm(s,u,c,<t,'4',<'1',bits>,lanes,z,sid,lid,q>,r)@i
+     & not (sid = '0') & not (Ex #r0. Corrupt(u)@r0)
+     ==> (Ex a w m f lane #x #y #g #p #b #v #j #d.
+          Signed(s,u,a,m)@x & Verified(s,u,a,m)@y & Create(s,sid,u,w,a)@g
+        & Pinned(s,c,t)@p & Signed(s,u,c,<t,'4',<'1',bits>,lanes,z,sid,lid,q>)@b
+        & Verified(s,u,c,<t,'4',<'1',bits>,lanes,z,sid,lid,q>)@v
+        & Attach(s,sid,u,t,c,lid,q)@j & Reply(s,c,r)@d
+        & r = <'RL3A','ok',f,'00',sid,lane> & not (lane = '0')
+        & (lid = '0' | lid = lane) & not (q = '0')
+        & #x < #y & #y < #g & #g < #j
+        & #p < #b & #b < #v & #v < #j & #j < #d & #d < #i
+        & (All #h. Closed(sid)@h ==> #j < #h)
+        & (All v2 w2 a2 l2 #h. Attach(s,sid,v2,w2,a2,l2,q)@h ==> #j = #h))"
+
+end

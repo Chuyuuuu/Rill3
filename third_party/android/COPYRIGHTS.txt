@@ -1,0 +1,433 @@
+Android release dependencies
+============================
+
+Distinct copyright lines from the corresponding published sources and upstream notices.
+Original year strings and spelling are preserved, including incomplete dates.
+See README.md for links, embedded code, licenses and full notices.
+
+androidx.activity:activity-compose:1.10.0
+-----------------------------------------
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.activity:activity-ktx:1.10.0
+-------------------------------------
+The Android Open Source Project. This compatibility artifact has no separate source copyright line.
+
+androidx.activity:activity:1.10.0
+---------------------------------
+Copyright (C) 2020 The Android Open Source Project
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+
+androidx.annotation:annotation-experimental:1.4.1
+-------------------------------------------------
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+
+androidx.annotation:annotation-jvm:1.8.1
+----------------------------------------
+Copyright (C) 2013 The Android Open Source Project
+Copyright (C) 2014 The Android Open Source Project
+Copyright (C) 2015 The Android Open Source Project
+Copyright (C) 2016 The Android Open Source Project
+Copyright (C) 2017 The Android Open Source Project
+Copyright (C) 2020 The Android Open Source Project
+Copyright (C) 2021 The Android Open Source Project
+Copyright (C) 2022 The Android Open Source Project
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.arch.core:core-common:2.2.0
+------------------------------------
+Copyright 2018 The Android Open Source Project
+
+androidx.arch.core:core-runtime:2.2.0
+-------------------------------------
+Copyright (C) 2017 The Android Open Source Project
+
+androidx.autofill:autofill:1.0.0
+--------------------------------
+Copyright 2019 The Android Open Source Project
+
+androidx.collection:collection-jvm:1.4.4
+----------------------------------------
+Copyright (C) 2017 The Android Open Source Project
+Copyright (C) 2019 The Android Open Source Project
+Copyright 2018 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.collection:collection-ktx:1.4.4
+----------------------------------------
+The Android Open Source Project. This compatibility artifact has no separate source copyright line.
+
+androidx.compose.animation:animation-android:1.7.5
+--------------------------------------------------
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.animation:animation-core-android:1.7.5
+-------------------------------------------------------
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.foundation:foundation-android:1.7.5
+----------------------------------------------------
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.foundation:foundation-layout-android:1.7.5
+-----------------------------------------------------------
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.material3:material3-android:1.3.1
+--------------------------------------------------
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.material:material-icons-core-android:1.7.5
+-----------------------------------------------------------
+Copyright 2020 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.material:material-icons-extended-android:1.7.5
+---------------------------------------------------------------
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.material:material-ripple-android:1.7.5
+-------------------------------------------------------
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+
+androidx.compose.runtime:runtime-android:1.7.5
+----------------------------------------------
+Copyright 2016-2019 JetBrains s.r.o.
+Copyright 2016-2020 JetBrains s.r.o.
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.runtime:runtime-saveable-android:1.7.5
+-------------------------------------------------------
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+
+androidx.compose.ui:ui-android:1.7.5
+------------------------------------
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.ui:ui-geometry-android:1.7.5
+---------------------------------------------
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+
+androidx.compose.ui:ui-graphics-android:1.7.5
+---------------------------------------------
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.ui:ui-text-android:1.7.5
+-----------------------------------------
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2020 The Android Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.compose.ui:ui-tooling-preview-android:1.7.5
+----------------------------------------------------
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+
+androidx.compose.ui:ui-unit-android:1.7.5
+-----------------------------------------
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+
+androidx.compose.ui:ui-util-android:1.7.5
+-----------------------------------------
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+
+androidx.concurrent:concurrent-futures:1.1.0
+--------------------------------------------
+Copyright 2018 The Android Open Source Project
+
+androidx.core:core-ktx:1.15.0
+-----------------------------
+Copyright (C) 2017 The Android Open Source Project
+Copyright (C) 2018 The Android Open Source Project
+Copyright (C) 20188 The Android Open Source Project
+Copyright (C) 2019 The Android Open Source Project
+Copyright 2018 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+
+androidx.core:core:1.15.0
+-------------------------
+Copyright (C) 2009 The Android Open Source Project
+Copyright (C) 2011 The Android Open Source Project
+Copyright (C) 2012 The Android Open Source Project
+Copyright (C) 2013 The Android Open Source Project
+Copyright (C) 2014 The Android Open Source Project
+Copyright (C) 2015 The Android Open Source Project
+Copyright (C) 2016 The Android Open Source Project
+Copyright (C) 2017 The Android Open Source Project
+Copyright (C) 2018 The Android Open Source Project
+Copyright (C) 2019 The Android Open Source Project
+Copyright (C) 2021 The Android Open Source Project
+Copyright (C) 2022 The Android Open Source Project
+Copyright (C) 2023 The Android Open Source Project
+Copyright 2015 The Android Open Source Project
+Copyright 2017 The Android Open Source Project
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.customview:customview-poolingcontainer:1.0.0
+-----------------------------------------------------
+Copyright 2021 The Android Open Source Project
+
+androidx.emoji2:emoji2:1.3.0
+----------------------------
+Copyright 2008 Google Inc.  All rights reserved.
+Copyright 2014 Google Inc. All rights reserved.
+Copyright 2017 Google Inc. All rights reserved.
+Copyright 2019 Google Inc. All rights reserved.
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+FlatBuffers and its Utf8Safe implementation
+
+androidx.graphics:graphics-path:1.0.1
+-------------------------------------
+Copyright (C) 2006 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+
+androidx.interpolator:interpolator:1.0.0
+----------------------------------------
+Copyright 2018 The Android Open Source Project
+
+androidx.lifecycle:lifecycle-common-java8:2.8.7
+-----------------------------------------------
+The Android Open Source Project. This compatibility artifact has no separate source copyright line.
+
+androidx.lifecycle:lifecycle-common-jvm:2.8.7
+---------------------------------------------
+Copyright (C) 2017 The Android Open Source Project
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+
+androidx.lifecycle:lifecycle-livedata-core:2.8.7
+------------------------------------------------
+Copyright (C) 2017 The Android Open Source Project
+Copyright 2018 The Android Open Source Project
+
+androidx.lifecycle:lifecycle-process:2.8.7
+------------------------------------------
+Copyright (C) 2017 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+
+androidx.lifecycle:lifecycle-runtime-android:2.8.7
+--------------------------------------------------
+Copyright (C) 2017 The Android Open Source Project
+Copyright (C) 2024 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.lifecycle:lifecycle-runtime-compose-android:2.8.7
+----------------------------------------------------------
+Copyright 2022 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.lifecycle:lifecycle-runtime-ktx-android:2.8.7
+------------------------------------------------------
+The Android Open Source Project. This compatibility artifact has no separate source copyright line.
+
+androidx.lifecycle:lifecycle-viewmodel-android:2.8.7
+----------------------------------------------------
+Copyright (C) 2017 The Android Open Source Project
+Copyright (C) 2024 The Android Open Source Project
+Copyright 2017 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2023 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.lifecycle:lifecycle-viewmodel-compose-android:2.8.7
+------------------------------------------------------------
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+Copyright 2024 The Android Open Source Project
+
+androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7
+------------------------------------------------
+The Android Open Source Project. This compatibility artifact has no separate source copyright line.
+
+androidx.lifecycle:lifecycle-viewmodel-savedstate:2.8.7
+-------------------------------------------------------
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+
+androidx.profileinstaller:profileinstaller:1.4.0
+------------------------------------------------
+Copyright (C) 2021 The Android Open Source Project
+Copyright 2021 The Android Open Source Project
+Copyright 2022 The Android Open Source Project
+
+androidx.savedstate:savedstate-ktx:1.2.1
+----------------------------------------
+Copyright 2020 The Android Open Source Project
+
+androidx.savedstate:savedstate:1.2.1
+------------------------------------
+Copyright 2018 The Android Open Source Project
+Copyright 2019 The Android Open Source Project
+Copyright 2020 The Android Open Source Project
+
+androidx.startup:startup-runtime:1.1.1
+--------------------------------------
+Copyright 2020 The Android Open Source Project
+
+androidx.tracing:tracing:1.2.0
+------------------------------
+Copyright 2020 The Android Open Source Project
+
+androidx.versionedparcelable:versionedparcelable:1.1.1
+------------------------------------------------------
+Copyright 2018 The Android Open Source Project
+
+com.google.guava:listenablefuture:1.0
+-------------------------------------
+Copyright (C) 2007 The Guava Authors
+
+com.google.zxing:core:3.5.3
+---------------------------
+Copyright (C) 2010 ZXing authors
+Copyright (C) 2012 ZXing authors
+Copyright 2006 Jeremias Maerki
+Copyright 2006 Jeremias Maerki in part, and ZXing Authors in part
+Copyright 2006 Jeremias Maerki.
+Copyright 2006-2007 Jeremias Maerki.
+Copyright 2007 Jeremias Maerki.
+Copyright 2007 ZXing authors
+Copyright 2008 ZXing authors
+Copyright 2009 ZXing authors
+Copyright 2010 ZXing authors
+Copyright 2011 ZXing authors
+Copyright 2012 ZXing authors
+Copyright 2013 ZXing authors
+Copyright 2014 ZXing authors
+Copyright 2015 ZXing authors
+Copyright 2021 ZXing authors
+Copyright 2022 ZXing authors
+
+com.journeyapps:zxing-android-embedded:4.3.0
+--------------------------------------------
+Copyright (C) 2008 ZXing authors
+Copyright (C) 2010 ZXing authors
+Copyright (C) 2012 ZXing authors
+Copyright (C) 2012-201 ZXing authors, Journey Mobile
+Copyright (C) 2013 ZXing authors
+Copyright (C) 2014 ZXing authors
+Copyright 2009 ZXing authors
+
+org.jetbrains.kotlin:kotlin-stdlib:2.2.10
+-----------------------------------------
+Copyright (c) 2007-present, Stephen Colebourne & Michael Nascimento Santos
+Copyright 2007 Google Inc.
+Copyright 2010-2015 JetBrains s.r.o.
+Copyright 2010-2016 JetBrains s.r.o.
+Copyright 2010-2017 JetBrains s.r.o.
+Copyright 2010-2018 JetBrains s.r.o. Use of this source code is governed by the Apache 2.0 license
+Copyright 2010-2018 JetBrains s.r.o. and Kotlin Programming Language contributors.
+Copyright 2010-2019 JetBrains s.r.o. and Kotlin Programming Language contributors.
+Copyright 2010-2020 JetBrains s.r.o. and Kotlin Programming Language contributors.
+Copyright 2010-2021 JetBrains s.r.o. and Kotlin Programming Language contributors.
+Copyright 2010-2022 JetBrains s.r.o. and Kotlin Programming Language contributors.
+Copyright 2010-2023 JetBrains s.r.o. and Kotlin Programming Language contributors.
+Copyright 2010-2024 JetBrains s.r.o. and Kotlin Programming Language contributors.
+Copyright 2010-2025 JetBrains s.r.o. and Kotlin Programming Language contributors.
+Copyright 2011 The Guava Authors
+Copyright Eric Ford & Hubert Holin 2001.
+
+org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0
+------------------------------------------------------
+Copyright 2000-2020 JetBrains s.r.o. and Kotlin Programming Language contributors.
+
+org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.9.0
+-------------------------------------------------------
+Copyright 2000-2020 JetBrains s.r.o. and Kotlin Programming Language contributors.
+
+org.jetbrains:annotations:23.0.0
+--------------------------------
+Copyright 2000-2020 JetBrains s.r.o.
+Copyright 2000-2021 JetBrains s.r.o.
+
+Gradle Wrapper and launch scripts (source distribution)
+-------------------------------------------------------
+Copyright © 2015 the original authors.
+Copyright 2015 the original author or authors.

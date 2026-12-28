@@ -1,0 +1,760 @@
+package rill
+
+import (
+	"context"
+	"crypto/ecdh"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ParsePortSpec parses port lists like "2053", "2053,2054,2055", or "20000-20031".
+func ParsePortSpec(spec string) ([]uint16, error) {
+	if strings.TrimSpace(spec) == "" {
+		return nil, nil
+	}
+	var out []uint16
+	for _, part := range strings.Split(spec, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if a, b, ok := strings.Cut(part, "-"); ok {
+			lo, e1 := strconv.Atoi(strings.TrimSpace(a))
+			hi, e2 := strconv.Atoi(strings.TrimSpace(b))
+			if e1 != nil || e2 != nil || lo < 1 || hi > 65535 || lo > hi || hi-lo > 4096 {
+				return nil, fmt.Errorf("invalid port range %q", part)
+			}
+			for p := lo; p <= hi; p++ {
+				out = append(out, uint16(p))
+			}
+		} else {
+			p, err := strconv.Atoi(part)
+			if err != nil || p < 1 || p > 65535 {
+				return nil, fmt.Errorf("invalid port %q", part)
+			}
+			out = append(out, uint16(p))
+		}
+	}
+	return out, nil
+}
+
+// Client provides a local SOCKS5 TCP CONNECT + UDP ASSOCIATE (and optional HTTP/HTTPS
+// mixed-port) proxy backed by a persistent multi-lane Rill v2/v3 tunnel (UDP + optional REALITY TCP).
+type Client struct {
+	Identity    *Identity
+	Server      string // host:port (primary IPv4 or IPv6 UDP server address)
+	Alternate   string // optional second-family host:port for simultaneous IPv4+IPv6 dual-stack lanes
+	RealityAddr string // optional genuine kernel TLS 1.3 REALITY TCP endpoint (UDP-block survival / cross-protocol agg)
+	TCPMode     string // "off", "auto" (default), or "always" when RealityAddr is set
+	Options     SessionOptions
+	Mixed       bool // when true, auto-detect SOCKS5 and HTTP/HTTPS on the same listener port
+	AllowLAN    bool // when true, permit binding non-loopback listen addresses
+
+	dialer      net.Dialer
+	ctx         context.Context
+	cancel      context.CancelFunc
+	closed      bool
+	mu          sync.Mutex
+	session     *Session
+	dialing     *clientDial
+	laneDialSeq atomic.Uint32
+
+	// Active SOCKS5 UDP ASSOCIATE local relays keyed by flowID.
+	udpMu    sync.RWMutex
+	udpFlows map[uint32]*clientUDPRelay
+	nextFlow atomic.Uint32
+}
+
+type clientDial struct {
+	done    chan struct{}
+	session *Session
+	err     error
+}
+
+type clientUDPRelay struct {
+	sock       *net.UDPConn
+	onDatagram func(sourceAddr string, payload []byte)
+	mu         sync.Mutex
+	clientAddr netip.AddrPort
+}
+
+func (c *Client) Serve(l net.Listener) error {
+	addr, ok := l.Addr().(*net.TCPAddr)
+	if !ok || (!c.AllowLAN && !addr.IP.IsLoopback()) {
+		return errors.New("proxy listener must be loopback unless AllowLAN is set")
+	}
+	c.Options.normalize()
+	if err := bindInterface(&c.dialer, c.Options.Interface); err != nil {
+		return err
+	}
+	c.dialer.Timeout = 6 * time.Second
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	ownedCtx := false
+	if c.ctx == nil {
+		c.ctx, c.cancel = context.WithCancel(context.Background())
+		ownedCtx = true
+	}
+	cancel := c.cancel
+	c.mu.Unlock()
+	if ownedCtx {
+		defer cancel()
+	}
+	c.udpMu.Lock()
+	if c.udpFlows == nil {
+		c.udpFlows = make(map[uint32]*clientUDPRelay)
+	}
+	c.udpMu.Unlock()
+
+	// Pre-warm the persistent pure-UDP multi-lane tunnel immediately on startup!
+	go func() {
+		_, _ = c.getSession()
+	}()
+
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			if ownedCtx {
+				c.Close()
+			}
+			return err
+		}
+		go func(app net.Conn) {
+			defer app.Close()
+			if c.Mixed {
+				_ = c.handleMixed(app)
+				return
+			}
+			_ = c.handleSocks(app)
+		}(conn)
+	}
+}
+
+func (c *Client) Close() {
+	c.mu.Lock()
+	c.closed = true
+	cancel := c.cancel
+	s := c.session
+	c.session = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if s != nil {
+		s.Close()
+	}
+}
+
+func (c *Client) resolveTarget(endpoint string, portOverride uint16) (netip.AddrPort, bool, error) {
+	host, portStr, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return netip.AddrPort{}, false, err
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return netip.AddrPort{}, false, errWire
+	}
+	if portOverride != 0 {
+		portNum = int(portOverride)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		return netip.AddrPortFrom(ip, uint16(portNum)), ip.Is6(), nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(c.ctx, "ip4", host)
+	if err != nil || len(ips) == 0 {
+		ips, err = net.DefaultResolver.LookupNetIP(c.ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return netip.AddrPort{}, false, err
+		}
+	}
+	ip := ips[0].Unmap()
+	return netip.AddrPortFrom(ip, uint16(portNum)), ip.Is6(), nil
+}
+
+func (c *Client) dialEndpoint(endpoint string, portOverride uint16) (*net.UDPConn, netip.AddrPort, bool, SocketCaps, error) {
+	remote, isV6, err := c.resolveTarget(endpoint, portOverride)
+	if err != nil {
+		return nil, netip.AddrPort{}, false, SocketCaps{}, err
+	}
+	network := "udp4"
+	if isV6 {
+		network = "udp6"
+	}
+	conn, err := c.dialer.DialContext(c.ctx, network, remote.String())
+	if err != nil {
+		return nil, netip.AddrPort{}, false, SocketCaps{}, err
+	}
+	u := conn.(*net.UDPConn)
+	caps := ConfigureUDPSocket(u, isV6, c.Options.Stats)
+	return u, remote, isV6, caps, nil
+}
+
+func endpointFamily(endpoint string) int {
+	host, _, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return 0
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return 0
+	}
+	if ip.Unmap().Is6() {
+		return 6
+	}
+	return 4
+}
+
+// dialUDP dials a sibling/rotated lane, balancing IPv4 and IPv6 when dual-stack is configured.
+func (c *Client) dialUDP(portOverride uint16, preferFamily int) (*net.UDPConn, netip.AddrPort, bool, SocketCaps, error) {
+	primary, fallback := c.Server, c.Alternate
+	if c.Alternate != "" {
+		srvFam := endpointFamily(c.Server)
+		altFam := endpointFamily(c.Alternate)
+		switch {
+		case preferFamily != 0 && altFam == preferFamily && srvFam != preferFamily:
+			primary, fallback = c.Alternate, c.Server
+		case preferFamily != 0 && srvFam == preferFamily:
+			primary, fallback = c.Server, c.Alternate
+		case c.laneDialSeq.Add(1)%2 == 1:
+			primary, fallback = c.Alternate, c.Server
+		}
+	}
+	u, remote, isV6, caps, err := c.dialEndpoint(primary, portOverride)
+	if err != nil && fallback != "" {
+		return c.dialEndpoint(fallback, portOverride)
+	}
+	return u, remote, isV6, caps, err
+}
+
+// getSession returns the active persistent pure-UDP session or performs a 1-RTT UDP handshake.
+func (c *Client) getSession() (*Session, error) {
+	c.mu.Lock()
+	if c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return nil, errSessionClosed
+	}
+	if c.session != nil && c.session.Context().Err() == nil {
+		s := c.session
+		c.mu.Unlock()
+		return s, nil
+	}
+	if d := c.dialing; d != nil {
+		c.mu.Unlock()
+		select {
+		case <-d.done:
+			return d.session, d.err
+		case <-c.ctx.Done():
+			return nil, errSessionClosed
+		}
+	}
+	d := &clientDial{done: make(chan struct{})}
+	c.dialing = d
+	c.mu.Unlock()
+
+	s, err := c.handshakeSession()
+
+	c.mu.Lock()
+	c.dialing = nil
+	if err == nil {
+		c.session = s
+		d.session = s
+	} else {
+		d.err = err
+	}
+	close(d.done)
+	c.mu.Unlock()
+	return s, err
+}
+
+func (c *Client) handshakeSession() (*Session, error) {
+	// Standalone REALITY TCP mode when no UDP server is configured.
+	if c.Server == "" && c.RealityAddr != "" {
+		return c.DialRealitySession(c.RealityAddr)
+	}
+
+	// Standard RFC 9000/9001/9221 quic-go + Go crypto/tls TLS 1.3 (X25519MLKEM768) stack.
+	if c.Options.Cover.IsStandardQUIC() {
+		hasTCPFallback := c.RealityAddr != "" && !strings.EqualFold(c.TCPMode, "off")
+		attempts := 6
+		attemptTimeout := 4 * time.Second
+		if hasTCPFallback {
+			// Bound total QUIC wait to ~4s when TLS TCP fallback is configured (accounting for
+			// dual-stack Server+Alternate dialing inside each attempt) so high-RTT QUIC nodes
+			// complete handshakes cleanly while still leaving headroom for REALITY TCP takeover.
+			if c.Alternate != "" {
+				attempts = 1
+				attemptTimeout = 2 * time.Second
+			} else {
+				attempts = 2
+				attemptTimeout = 2 * time.Second
+			}
+		} else if c.Options.Cover == CoverAuto {
+			attempts = 3
+		}
+		sess, err := c.handshakeStdQUIC(attempts, attemptTimeout)
+		if err == nil {
+			c.maybeStartRealityRail(sess)
+			return sess, nil
+		}
+		if hasTCPFallback {
+			return c.DialRealitySession(c.RealityAddr)
+		}
+		return nil, err
+	}
+
+	ephem, err := ecdh.X25519().GenerateKey(randReader)
+	if err != nil {
+		return nil, err
+	}
+	cipherID := PreferredCipher(c.Options.Cipher)
+
+	pickEndpointAndPort := func(attempt int) (string, uint16) {
+		ep := c.Server
+		if c.Alternate != "" && attempt%2 == 1 {
+			ep = c.Alternate
+		}
+		var port uint16
+		if n := len(c.Options.ServerPorts); n > 0 {
+			port = c.Options.ServerPorts[int(randomUint32()%uint32(n))]
+		}
+		return ep, port
+	}
+
+	pickCoverForAttempt := func(attempt int) CoverMode {
+		if c.Options.Cover != CoverAuto {
+			return c.Options.Cover
+		}
+		// Auto-cover survival ladder (after MimicQUIC): WebRTC DTLS/SRTP (0..1) -> Raw (2..3).
+		if attempt < 2 {
+			return CoverWebRTC
+		}
+		return CoverRaw
+	}
+
+	var respBuf [MaxWireDatagram]byte
+	var sh ServerHello
+	var matchedSalt [12]byte
+	var matchedCover CoverMode
+	var sock *net.UDPConn
+	var remote netip.AddrPort
+	var isV6 bool
+	var caps SocketCaps
+	gotSH := false
+
+	type sentAttempt struct {
+		salt  [12]byte
+		cover CoverMode
+	}
+	var sentSalts []sentAttempt
+	var chBuf [MaxWireDatagram]byte
+	maxAttempts := 6
+	if c.Options.Cover == CoverAuto {
+		maxAttempts = 4
+	}
+	for attempt := range maxAttempts {
+		if c.ctx.Err() != nil {
+			if sock != nil {
+				_ = sock.Close()
+			}
+			return nil, c.ctx.Err()
+		}
+		attemptCover := pickCoverForAttempt(attempt)
+		// Dial fresh endpoint/port on attempt 0 or whenever rotating endpoint/port/cover on retry.
+		if sock == nil || attempt >= 2 {
+			if sock != nil {
+				_ = sock.Close()
+				sock = nil
+				sentSalts = sentSalts[:0]
+			}
+			ep, port := pickEndpointAndPort(attempt)
+			sck, rem, v6, cp, derr := c.dialEndpoint(ep, port)
+			if derr != nil && c.Alternate != "" {
+				fb := c.Alternate
+				if ep == c.Alternate {
+					fb = c.Server
+				}
+				sck, rem, v6, cp, derr = c.dialEndpoint(fb, port)
+			}
+			if derr != nil {
+				continue
+			}
+			sock, remote, isV6, caps = sck, rem, v6, cp
+		}
+
+		// Always seal a fresh anti-replay salt per attempt so a lost ServerHello
+		// never causes retries to be silently rejected by the server's salt replay filter!
+		rawCH, salt, serr := c.Identity.SealClientHelloMin(chBuf[:], ephem, cipherID, byte(c.Options.Lanes), 0)
+		if serr != nil {
+			_ = sock.Close()
+			return nil, serr
+		}
+		chPkt, cerr := c.Identity.WrapControlCover(attemptCover, rawCH, true)
+		if cerr != nil {
+			_ = sock.Close()
+			return nil, cerr
+		}
+		sentSalts = append(sentSalts, sentAttempt{salt: salt, cover: attemptCover})
+
+		if _, werr := sock.Write(chPkt); werr != nil {
+			_ = sock.Close()
+			sock = nil
+			continue
+		}
+		wait := time.Duration(350+attempt*120) * time.Millisecond
+		_ = sock.SetReadDeadline(time.Now().Add(wait))
+		for {
+			n, rerr := sock.Read(respBuf[:])
+			if rerr != nil {
+				break
+			}
+			rawResp := respBuf[:n]
+			respCover := CoverRaw
+			if unwrapped, cm, ok := c.Identity.UnwrapControlCover(rawResp); ok {
+				rawResp = unwrapped
+				respCover = cm
+			}
+			var hdr [WireHeaderLen]byte
+			if !c.Identity.UnmaskHeaderInto(rawResp, &hdr) || hdr[8]&0xF0 != PktTypeServerHello {
+				continue
+			}
+			for i := len(sentSalts) - 1; i >= 0; i-- {
+				if sentSalts[i].cover != respCover {
+					continue
+				}
+				parsed, oerr := c.Identity.OpenServerHello(rawResp, &hdr, sentSalts[i].salt, ephem.PublicKey().Bytes())
+				if oerr == nil {
+					sh = parsed
+					matchedSalt = sentSalts[i].salt
+					matchedCover = respCover
+					gotSH = true
+					break
+				}
+			}
+			if gotSH {
+				break
+			}
+		}
+		if gotSH {
+			break
+		}
+	}
+	if !gotSH || sock == nil {
+		if sock != nil {
+			_ = sock.Close()
+		}
+		if c.RealityAddr != "" && !strings.EqualFold(c.TCPMode, "off") {
+			return c.DialRealitySession(c.RealityAddr)
+		}
+		return nil, errHandshakeTimeout
+	}
+	_ = sock.SetReadDeadline(time.Time{})
+
+	srvPub, err := ecdh.X25519().NewPublicKey(sh.ServerPub[:])
+	if err != nil {
+		_ = sock.Close()
+		return nil, err
+	}
+	shared, err := ephem.ECDH(srvPub)
+	if err != nil {
+		_ = sock.Close()
+		return nil, err
+	}
+	sc, err := NewSessionCrypto(c.Identity, false, sh.Cipher, sh.SessionID, shared, matchedSalt)
+	if err != nil {
+		_ = sock.Close()
+		return nil, err
+	}
+
+	opts := c.Options
+	opts.Cover = matchedCover
+	opts.HasAlternate = c.Alternate != ""
+	if len(opts.ServerPorts) == 0 {
+		opts.ServerPorts = []uint16{remote.Port()}
+	}
+	sess := NewSession(c.ctx, false, sc, opts)
+	sess.dialClientUDP = c.dialUDP
+	sess.onDatagram = c.dispatchServerDatagram
+
+	lane1 := sess.AddLane(1, sh.LaneToken, sock, remote, isV6, caps, laneActive)
+	go ReadUDPLoop(sock, false, caps, func(pkt []byte, _ netip.AddrPort) {
+		sess.HandleClientDatagram(lane1, pkt)
+	})
+	sess.Start()
+	sess.SpawnClientSiblingLanes()
+	c.maybeStartRealityRail(sess)
+	return sess, nil
+}
+
+func (c *Client) maybeStartRealityRail(sess *Session) {
+	if sess == nil || c.RealityAddr == "" || strings.EqualFold(c.TCPMode, "off") {
+		return
+	}
+	if strings.EqualFold(c.TCPMode, "always") {
+		go func() {
+			_, _ = c.AttachRealityRail(sess, c.RealityAddr)
+		}()
+		return
+	}
+	// "auto" mode: continuously monitor UDP health and seamlessly attach (and reconnect if dropped)
+	// a standard Go crypto/tls TLS 1.3 TCP rail if UDP lanes suffer severe policing or 1-RTT blackhole.
+	// Once healthy UDP lanes recover, gracefully retire the temporary TCP rail so slow/cubic TCP
+	// never anchors or head-of-line-blocks a healthy multi-lane UDP tunnel.
+	go func() {
+		tick := time.NewTicker(500 * time.Millisecond)
+		defer tick.Stop()
+		degradedTicks := 0
+		recoveredTicks := 0
+		backoff := time.Second
+		var nextTryAt time.Time
+		for {
+			select {
+			case <-sess.Context().Done():
+				return
+			case now := <-tick.C:
+				sess.stateMu.Lock()
+				var tcpLaneID uint32
+				udpActive := 0
+				udpHealthy := 0
+				severe := true
+				var deadUDP []*laneState
+				for _, l := range sess.lanes {
+					if l.phase != laneActive {
+						continue
+					}
+					if l.isTCP {
+						tcpLaneID = l.id
+						continue
+					}
+					udpActive++
+					lastRxNs := l.lastRxNano.Load()
+					// Only count genuinely unacknowledged ack-eliciting packets in flight
+					// (standalone FrameAck/FramePong/MTU probes increment nextPktNum without
+					// expecting an ACK and must NEVER false-trigger stalledBlackhole while idle!).
+					var oldestUnackAge time.Duration
+					if l.cc != nil && l.cc.Inflight > 0 {
+						for pn := l.oldestUnacked; pn < l.nextPktNum; pn++ {
+							slot := l.getSent(pn)
+							if slot == nil || slot.meta.Acked || slot.meta.Lost {
+								continue
+							}
+							if !slot.meta.SentAt.IsZero() {
+								oldestUnackAge = now.Sub(slot.meta.SentAt)
+							}
+							break
+						}
+					}
+					noReplyBlackhole := l.cc != nil && l.cc.Inflight > 0 && l.rxBytes.Load() == 0 && oldestUnackAge >= time.Second
+					stalledBlackhole := oldestUnackAge >= 2500*time.Millisecond && (lastRxNs == 0 || now.Sub(time.Unix(0, lastRxNs)) >= 2500*time.Millisecond)
+					if noReplyBlackhole || stalledBlackhole || l.ptoBlackholes > 0 {
+						deadUDP = append(deadUDP, l)
+						continue
+					}
+					if l.cc.LossRate < 0.25 && l.cc.State != CCDrain {
+						severe = false
+						if l.rxBytes.Load() > 0 {
+							udpHealthy++
+						}
+					}
+				}
+				sess.stateMu.Unlock()
+				if tcpLaneID != 0 {
+					degradedTicks = 0
+					backoff = time.Second
+					if udpHealthy >= 1 && !severe {
+						recoveredTicks++
+						if recoveredTicks >= 10 {
+							sess.retireLane(tcpLaneID)
+							recoveredTicks = 0
+						}
+					} else {
+						recoveredTicks = 0
+					}
+					continue
+				}
+				recoveredTicks = 0
+				if udpActive == 0 || severe {
+					degradedTicks++
+				} else {
+					degradedTicks = 0
+				}
+				if degradedTicks >= 2 && (nextTryAt.IsZero() || !now.Before(nextTryAt)) {
+					if _, err := c.AttachRealityRail(sess, c.RealityAddr); err == nil {
+						// Drain completely blackholed UDP lanes so PTO & new streams immediately
+						// flow over the healthy REALITY TLS 1.3 TCP rail instead of stalling.
+						if len(deadUDP) > 0 {
+							sess.stateMu.Lock()
+							for _, dl := range deadUDP {
+								if dl.phase == laneActive && dl.rxBytes.Load() == 0 {
+									dl.phase = laneDraining
+								}
+							}
+							sess.stateMu.Unlock()
+							sess.wakeTX()
+						}
+						backoff = time.Second
+						nextTryAt = time.Time{}
+					} else {
+						nextTryAt = now.Add(backoff)
+						backoff = min(backoff*2, 16*time.Second)
+					}
+					degradedTicks = 0
+				}
+			}
+		}
+	}()
+}
+
+func (c *Client) handleSocks(app net.Conn) error {
+	_ = app.SetDeadline(time.Now().Add(20 * time.Second))
+	req, err := readSocksRequest(app)
+	if err != nil {
+		return err
+	}
+	if req.cmd == socksCmdUDPAssociate {
+		_ = app.SetDeadline(time.Time{})
+		return c.handleUDPAssociate(app)
+	}
+	sess, err := c.getSession()
+	if err != nil {
+		_ = writeSocksReply(app, 5, netip.AddrPort{})
+		return err
+	}
+
+	// Optional 0-RTT FastOpen (disabled by default): when explicitly enabled, reply SOCKS5 OK
+	// immediately and coalesce the first app write into FrameStreamOpen. By default, wait for
+	// remote StreamAccept below so SOCKS5 clients observe real upstream connect status and latency.
+	if c.Options.FastOpen {
+		if err := writeSocksReply(app, 0, netip.AddrPort{}); err != nil {
+			return err
+		}
+		var initBuf [900]byte
+		_ = app.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
+		n, rerr := app.Read(initBuf[:])
+		_ = app.SetDeadline(time.Time{})
+		if rerr != nil {
+			var ne net.Error
+			if !errors.As(rerr, &ne) || !ne.Timeout() {
+				if n == 0 {
+					return rerr
+				}
+			}
+		}
+		st, err := sess.OpenStream(req.target, initBuf[:n])
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		return st.BridgeConn(app)
+	}
+
+	// Strict SOCKS5 open: wait for server's StreamAccept before replying to SOCKS5 client.
+	st, err := sess.OpenStream(req.target, nil)
+	if err != nil {
+		_ = writeSocksReply(app, 5, netip.AddrPort{})
+		return err
+	}
+	defer st.Close()
+	waitCtx, cancel := context.WithTimeout(c.ctx, 12*time.Second)
+	err = st.WaitAccept(waitCtx)
+	cancel()
+	if err != nil {
+		_ = writeSocksReply(app, 5, netip.AddrPort{})
+		return err
+	}
+	if err := writeSocksReply(app, 0, netip.AddrPort{}); err != nil {
+		return err
+	}
+	_ = app.SetDeadline(time.Time{})
+	return st.BridgeConn(app)
+}
+
+func (c *Client) handleUDPAssociate(ctrlConn net.Conn) error {
+	sess, err := c.getSession()
+	if err != nil {
+		_ = writeSocksReply(ctrlConn, 5, netip.AddrPort{})
+		return err
+	}
+	u, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_ = writeSocksReply(ctrlConn, 5, netip.AddrPort{})
+		return err
+	}
+	defer u.Close()
+	bindAddr := u.LocalAddr().(*net.UDPAddr).AddrPort()
+	if err := writeSocksReply(ctrlConn, 0, bindAddr); err != nil {
+		return err
+	}
+
+	flowID := c.nextFlow.Add(1)
+	relay := &clientUDPRelay{sock: u}
+	c.udpMu.Lock()
+	c.udpFlows[flowID] = relay
+	c.udpMu.Unlock()
+	defer func() {
+		c.udpMu.Lock()
+		delete(c.udpFlows, flowID)
+		c.udpMu.Unlock()
+	}()
+
+	// Close UDP relay when the SOCKS5 TCP control connection terminates (per RFC 1928).
+	go func() {
+		var tmp [16]byte
+		for {
+			if _, rerr := ctrlConn.Read(tmp[:]); rerr != nil {
+				_ = u.Close()
+				return
+			}
+		}
+	}()
+
+	var buf [2048]byte
+	for {
+		n, from, err := u.ReadFromUDPAddrPort(buf[:])
+		if err != nil {
+			return nil
+		}
+		target, payload, perr := ParseSocksUDP(buf[:n])
+		if perr != nil || len(payload) > maxDatagramPayload {
+			continue
+		}
+		relay.mu.Lock()
+		relay.clientAddr = from
+		relay.mu.Unlock()
+		_ = sess.SendDatagram(flowID, target, payload)
+	}
+}
+
+func (c *Client) dispatchServerDatagram(flowID uint32, sourceAddr string, payload []byte) {
+	c.udpMu.RLock()
+	relay := c.udpFlows[flowID]
+	c.udpMu.RUnlock()
+	if relay == nil {
+		return
+	}
+	if relay.onDatagram != nil {
+		relay.onDatagram(sourceAddr, payload)
+		return
+	}
+	relay.mu.Lock()
+	cliAddr := relay.clientAddr
+	relay.mu.Unlock()
+	if !cliAddr.IsValid() {
+		return
+	}
+	pkt, err := BuildSocksUDP(make([]byte, 0, 32+len(payload)), sourceAddr, payload)
+	if err != nil {
+		return
+	}
+	_, _ = relay.sock.WriteToUDPAddrPort(pkt, cliAddr)
+}
