@@ -697,7 +697,7 @@ func (f *PathFabric) collectHealthySplitLanes(lanes, dst []*laneState, now time.
 		if l.cc.SRTT > refRTT {
 			refRTT = l.cc.SRTT
 		}
-		if !l.isTCP && !l.cc.Quarantined && !l.cc.TrialMode && l.ptoBlackholes == 0 {
+		if f.isUDPHealthyForTCPDemotion(l) {
 			anyHealthyUDP = true
 			if l.cc.SRTT > 0 && l.cc.SRTT < bestRTT {
 				bestRTT = l.cc.SRTT

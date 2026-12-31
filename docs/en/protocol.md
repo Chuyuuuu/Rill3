@@ -105,6 +105,7 @@ Concatenate frames without a count. Each frame starts with a one-byte type, show
 | `0a` / `0b` | Ping / Pong | `token u64, padLen varint, padLen × 0x00` |
 | `0c` | LaneRetire | `lane varint` |
 | `0e` | DropWindow | `low u16, high u16` |
+| `0f` | QoSHint | `flags u8` (bit 0: `WantTCP`, bit 1: `UDPDegraded`) |
 | `15` | SymTail | `symID varint, innerFrames` (consumes remainder of packet) |
 | `16` | SymLen | `symID varint, innerFrames V` |
 | `18` | SymAck | `cumSym varint, highestDelta varint, rxBitmap u64` (anchored upward from `cumSym + 1`) |

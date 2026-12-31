@@ -2,6 +2,7 @@ package rill
 
 import (
 	"math"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,6 +21,8 @@ const (
 // FabricDecision reports maintenance actions selected by the Elastic Path Fabric.
 type FabricDecision struct {
 	RotateLaneID   uint32
+	RotateGroupID  uint32
+	RotateCooldown time.Duration
 	RotateDead     bool
 	RotateQoS      bool
 	RotateECMP     bool
@@ -29,13 +32,15 @@ type FabricDecision struct {
 
 // PathFabric owns BottleneckGroups, elastic path lifecycle, and DAPS arrival-time scheduling.
 type PathFabric struct {
-	groups       map[uint32]*GroupCC
-	initialMbps  float64
-	ceilingMbps  float64
-	targetMbps   float64
+	groups         map[uint32]*GroupCC
+	initialMbps    float64
+	ceilingMbps    float64
+	targetMbps     float64
 	maxLanes       int
 	hasAlternate   bool
 	forceSplitWarm bool
+	rotateInterval time.Duration
+	peerQoSHint    atomic.Uint32 // Latest FrameQoSHint received from peer (lock-free read in hot path)
 
 	// Flowlet lease state for single-stream DAPS scheduling.
 	lastFlowletLane uint32
@@ -56,14 +61,89 @@ type PathFabric struct {
 
 func NewPathFabric(opts SessionOptions, now time.Time) *PathFabric {
 	return &PathFabric{
-		groups:       make(map[uint32]*GroupCC, 4),
-		initialMbps:  opts.InitialMbps,
-		ceilingMbps:  opts.MaxMbps,
-		targetMbps:   opts.TargetMbps,
+		groups:         make(map[uint32]*GroupCC, 4),
+		initialMbps:    opts.InitialMbps,
+		ceilingMbps:    opts.MaxMbps,
+		targetMbps:     opts.TargetMbps,
 		maxLanes:       opts.Lanes,
 		hasAlternate:   opts.HasAlternate,
 		forceSplitWarm: opts.HandshakeSplit == HandshakeSplitBWR,
+		rotateInterval: opts.RotateInterval,
 	}
+}
+
+func (f *PathFabric) SetPeerQoSHint(hint byte) {
+	if f == nil {
+		return
+	}
+	f.peerQoSHint.Store(uint32(hint))
+}
+
+func (f *PathFabric) PeerQoSHint() byte {
+	if f == nil {
+		return 0
+	}
+	return byte(f.peerQoSHint.Load())
+}
+
+// HasObservedThrottle reports whether any active UDP BottleneckGroup observed per-5-tuple QoS.
+func (f *PathFabric) HasObservedThrottle() bool {
+	if f == nil {
+		return false
+	}
+	for _, g := range f.groups {
+		if !g.IsTCP && g.QoSProf != nil && g.QoSProf.HasObservedThrottle() {
+			return true
+		}
+	}
+	return false
+}
+
+// GroupQoSProfiler returns the per-group QoSProfiler governing lane l (falling back to fallback).
+func (f *PathFabric) GroupQoSProfiler(l *laneState, fallback *QoSProfiler) *QoSProfiler {
+	if g := f.GroupFor(l); g != nil && g.QoSProf != nil {
+		return g.QoSProf
+	}
+	return fallback
+}
+
+// RecordAllLossyRotation arms gain verification on the group owning laneID after a RotateAllLossy
+// rotation so ineffective full-IP UDP rotations back off exponentially and mark the group Degraded.
+func (f *PathFabric) RecordAllLossyRotation(groupID uint32, baselineLoss float64) {
+	if f == nil || groupID == 0 {
+		return
+	}
+	g := f.groups[groupID]
+	if g == nil || g.IsTCP {
+		return
+	}
+	g.pendingAllLossy = true
+	g.preAllLossyLoss = baselineLoss
+}
+
+// isUDPHealthyForTCPDemotion returns true only when UDP lane l is genuinely healthy enough to
+// justify throttling/demoting a rescue TCP rail behind UDP. Mild link UDP policing, high queuing,
+// group-wide degradation, or an explicit peer QoSHint immediately lifts TCP demotion.
+func (f *PathFabric) isUDPHealthyForTCPDemotion(l *laneState) bool {
+	if l == nil || l.isTCP || l.phase != laneActive || l.cc == nil {
+		return false
+	}
+	if f.PeerQoSHint()&(QoSHintWantTCP|QoSHintUDPDegraded) != 0 {
+		return false
+	}
+	if l.ptoBlackholes > 0 || l.cc.Quarantined || l.cc.TrialMode {
+		return false
+	}
+	if g := f.groups[l.cc.GroupID]; g != nil && (g.Degraded || g.State == CCDrain) {
+		return false
+	}
+	if l.cc.EffectiveLoss() >= 0.12 || l.cc.EffectiveQueueDelay() >= 60*time.Millisecond {
+		return false
+	}
+	if l.rxDecidedPkts.Load() >= 16 && l.rxLossRate() >= 0.12 {
+		return false
+	}
+	return true
 }
 
 // InitialTargetLanes keeps one lane per available address family while idle,
@@ -110,6 +190,7 @@ func (f *PathFabric) AssignGroup(l *laneState, now time.Time) *GroupCC {
 			initMbps = max(4.0, initMbps*0.5)
 		}
 		g = NewGroupCC(gid, l.isV6, l.isTCP, initMbps, f.ceilingMbps, f.targetMbps, now)
+		g.QoSProf = NewQoSProfiler(laneByteRotateQuota, f.rotateInterval)
 		f.groups[gid] = g
 	}
 	l.cc.GroupID = gid
@@ -300,6 +381,8 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 	dataIdle := now.Sub(lastDataAt) > 2*time.Second
 
 	// 1. Evaluate TrialMode paths (promote once 16 decided pkts prove clean; quarantine if bad!).
+	// Also evaluate RotateAllLossy gain: if newly rotated 5-tuples still suffer high loss,
+	// classify the group as full-IP / group-wide UDP degradation and back off exponentially.
 	for _, l := range lanes {
 		if l.phase != laneActive || l.isTCP || l.cc == nil || !l.cc.TrialMode {
 			continue
@@ -307,9 +390,32 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 		if l.cc.FastDecided < 16 {
 			continue
 		}
+		g := f.groups[l.cc.GroupID]
+		if g != nil && g.pendingAllLossy {
+			g.pendingAllLossy = false
+			if l.cc.FastLoss >= 0.25 && l.cc.FastLoss >= g.preAllLossyLoss-0.10 {
+				g.AllLossyNoGain++
+				if g.AllLossyCooldown < ecmpAllLossyCooldown {
+					g.AllLossyCooldown = ecmpAllLossyCooldown
+				}
+				g.AllLossyCooldown = min(180*time.Second, max(20*time.Second, g.AllLossyCooldown*3))
+				if g.AllLossyNoGain >= 2 {
+					if !g.Degraded {
+						g.Degraded = true
+						g.DegradedSince = now
+					}
+					g.AllLossyCooldown = min(180*time.Second, max(60*time.Second, g.AllLossyCooldown))
+				}
+			} else if l.cc.FastLoss < 0.15 || l.cc.FastLoss < g.preAllLossyLoss-0.18 {
+				g.AllLossyNoGain = 0
+				g.Degraded = false
+				g.DegradedSince = time.Time{}
+				g.AllLossyCooldown = ecmpAllLossyCooldown
+			}
+		}
 		bestSibLoss := 1.0
 		for _, sib := range lanes {
-			if sib != l && sib.phase == laneActive && !sib.isTCP && sib.isV6 == l.isV6 && sib.cc != nil && !sib.cc.TrialMode && sib.cc.FastDecided >= 20 {
+			if sib != l && sib.phase == laneActive && !sib.isTCP && sib.cc != nil && sib.cc.GroupID == l.cc.GroupID && !sib.cc.TrialMode && sib.cc.FastDecided >= 20 {
 				if el := sib.cc.EffectiveLoss(); el < bestSibLoss {
 					bestSibLoss = el
 				}
@@ -327,46 +433,71 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 		}
 	}
 
-	// 3. Per-family best metrics & outlier / QoS / blackhole detection.
-	var (
-		bestRTT4, bestRTT6             = time.Duration(math.MaxInt64), time.Duration(math.MaxInt64)
-		provenMinLoss4, provenMinLoss6 = 1.0, 1.0
-		provenClean4, provenClean6     = 0, 0
-		bestBw4, bestBw6               = 0.0, 0.0
-		activeUDP                      = 0
-	)
+	// 2. Clear Degraded flag once active non-trial lanes in a degraded group prove sustained clean delivery.
+	for _, g := range f.groups {
+		if g.IsTCP || !g.Degraded || dataIdle {
+			continue
+		}
+		if !g.DegradedSince.IsZero() && now.Sub(g.DegradedSince) < 10*time.Second {
+			continue
+		}
+		cleanActive := false
+		for _, l := range lanes {
+			if l.phase != laneActive || l.isTCP || l.cc == nil || l.cc.GroupID != g.ID || l.cc.TrialMode || l.cc.Quarantined {
+				continue
+			}
+			if l.cc.FastDecided >= 24 && l.cc.EffectiveLoss() < 0.08 && l.cc.EffectiveQueueDelay() < 40*time.Millisecond &&
+				!l.cc.LastSentAt.IsZero() && now.Sub(l.cc.LastSentAt) < 2*time.Second {
+				cleanActive = true
+				break
+			}
+		}
+		if cleanActive {
+			g.Degraded = false
+			g.DegradedSince = time.Time{}
+			g.AllLossyNoGain = 0
+			g.AllLossyCooldown = ecmpAllLossyCooldown
+		}
+	}
+
+	// 3. Per-group best metrics & outlier / QoS / blackhole detection.
+	type groupStats struct {
+		bestRTT       time.Duration
+		provenMinLoss float64
+		provenClean   int
+		bestBw        float64
+		activeCnt     int
+	}
+	grpStats := make(map[uint32]*groupStats, len(f.groups)+2)
+	getGS := func(gid uint32) *groupStats {
+		gs := grpStats[gid]
+		if gs == nil {
+			gs = &groupStats{
+				bestRTT:       time.Duration(math.MaxInt64),
+				provenMinLoss: 1.0,
+			}
+			grpStats[gid] = gs
+		}
+		return gs
+	}
+	activeUDP := 0
 	for _, l := range lanes {
 		if l.phase != laneActive || l.isTCP || l.cc == nil {
 			continue
 		}
 		activeUDP++
 		c := l.cc
-		if c.SRTT > 0 {
-			if l.isV6 {
-				if c.SRTT < bestRTT6 {
-					bestRTT6 = c.SRTT
-				}
-			} else if c.SRTT < bestRTT4 {
-				bestRTT4 = c.SRTT
-			}
+		gs := getGS(c.GroupID)
+		gs.activeCnt++
+		if c.SRTT > 0 && c.SRTT < gs.bestRTT {
+			gs.bestRTT = c.SRTT
 		}
-		if c.LastDelivBW > 0 {
-			if l.isV6 {
-				if c.LastDelivBW > bestBw6 {
-					bestBw6 = c.LastDelivBW
-				}
-			} else if c.LastDelivBW > bestBw4 {
-				bestBw4 = c.LastDelivBW
-			}
+		if c.LastDelivBW > gs.bestBw {
+			gs.bestBw = c.LastDelivBW
 		}
 		if c.FastDecided >= 36 && (c.LossRate > 0 || c.DeliveredBytes >= 48*1024) {
-			el := c.EffectiveLoss()
-			if l.isV6 {
-				if el < provenMinLoss6 {
-					provenMinLoss6 = el
-				}
-			} else if el < provenMinLoss4 {
-				provenMinLoss4 = el
+			if el := c.EffectiveLoss(); el < gs.provenMinLoss {
+				gs.provenMinLoss = el
 			}
 		}
 	}
@@ -375,12 +506,11 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 			continue
 		}
 		c := l.cc
+		gs := getGS(c.GroupID)
 		if c.FastDecided >= 36 && (c.LossRate > 0 || c.DeliveredBytes >= 48*1024) {
 			el := c.EffectiveLoss()
-			if l.isV6 && provenMinLoss6 < 0.12 && el <= provenMinLoss6+0.05 {
-				provenClean6++
-			} else if !l.isV6 && provenMinLoss4 < 0.12 && el <= provenMinLoss4+0.05 {
-				provenClean4++
+			if gs.provenMinLoss < 0.12 && el <= gs.provenMinLoss+0.05 {
+				gs.provenClean++
 			}
 		}
 	}
@@ -403,10 +533,8 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 		c := l.cc
 		g := f.groups[c.GroupID]
 		el := c.EffectiveLoss()
-		famClean, famMinLoss, famBestBw, famBestRTT := provenClean4, provenMinLoss4, bestBw4, bestRTT4
-		if l.isV6 {
-			famClean, famMinLoss, famBestBw, famBestRTT = provenClean6, provenMinLoss6, bestBw6, bestRTT6
-		}
+		gs := getGS(c.GroupID)
+		famClean, famMinLoss, famBestBw, famBestRTT := gs.provenClean, gs.provenMinLoss, gs.bestBw, gs.bestRTT
 
 		var oldestUnackAge time.Duration
 		if l.oldestUnacked < l.nextPktNum {
@@ -418,29 +546,35 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 
 		score := 0.0
 		isDead, isQoS, isECMP, isAllLossy := false, false, false, false
+		peakClean := c.PeakCleanBW
+		if peakClean == 0 && c.HadCleanHighBw {
+			peakClean = max(famBestBw, 1500*1024)
+		}
 
 		switch {
 		case l.ptoBlackholes > 0 || (oldestUnackAge > max(3*time.Second, c.SRTT*8) && lastAckAge > max(3*time.Second, c.SRTT*8) && c.Inflight > 16*1024):
 			score = 10.0
 			isDead = true
 		case c.Quarantined || (famClean >= 1 && famMinLoss < 0.12 && c.FastDecided >= 36 && c.LossRate >= 0.25 && el > famMinLoss+0.25 && el >= 0.35):
-			// Severe same-family ECMP loss outlier!
+			// Severe same-group ECMP loss outlier!
 			c.Quarantined = true
 			score = 6.0 + el*2.0
 			isECMP = true
-		case famBestBw > 500*1024 && c.HadCleanHighBw && c.DeliveredBytes >= 256*1024 && age >= 2500*time.Millisecond &&
-			c.LastDelivBW > 0 && c.LastDelivBW < famBestBw*0.28 && c.LastDelivBW <= 600*1024 &&
-			c.Inflight >= c.InflightCap*25/100 && (el >= 0.12 || c.EffectiveQueueDelay() >= 60*time.Millisecond) &&
+		case gs.activeCnt >= 2 && famBestBw >= 300*1024 && peakClean >= 300*1024 && c.DeliveredBytes >= 256*1024 && age >= 2500*time.Millisecond &&
+			c.LastDelivBW > 0 && c.LastDelivBW < peakClean*0.35 && c.LastDelivBW < famBestBw*0.40 &&
+			c.Inflight >= c.InflightCap*25/100 && (el >= 0.08 || c.EffectiveQueueDelay() >= 50*time.Millisecond) &&
 			(g == nil || g.State != CCDrain):
-			// Uncorrelated single-lane stateful per-5-tuple stateful rate limiting (MUST show active distress
-			// while loaded, never triggered by lightly-scheduled or inter-request idle lanes!).
+			// Uncorrelated single-lane stateful per-5-tuple stateful rate limiting (relative to each lane's
+			// PeakCleanBW and sibling group best, never triggered when the entire IP/group drops together).
 			score = 5.0 + (1.0 - c.LastDelivBW/famBestBw)
 			isQoS = true
 		case famBestRTT < time.Second && c.SRTT > famBestRTT*22/10+120*time.Millisecond && c.DeliveredBytes >= 128*1024:
 			score = 2.5 + float64(c.SRTT-famBestRTT)/float64(time.Second)
 			isECMP = true
-		case activeUDP >= 2 && (g == nil || g.State != CCDrain) &&
+		case gs.activeCnt >= 2 && (g == nil || g.State != CCDrain) &&
 			age >= 8*time.Second && c.FastDecided >= 40 && el >= 0.48:
+			// Group-wide severe loss: subject to exponential backoff via g.AllLossyCooldown
+			// once RotateAllLossy proves ineffective (full-IP UDP throttling).
 			score = 1.5 + el
 			isECMP = true
 			isAllLossy = true
@@ -452,10 +586,18 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 		if score > worstScore {
 			worstScore = score
 			dec.RotateLaneID = l.id
+			dec.RotateGroupID = c.GroupID
 			dec.RotateDead = isDead
 			dec.RotateQoS = isQoS
 			dec.RotateECMP = isECMP
 			dec.RotateAllLossy = isAllLossy
+			if isAllLossy && g != nil && g.AllLossyCooldown > 0 {
+				dec.RotateCooldown = g.AllLossyCooldown
+			} else if isDead || (isECMP && !isAllLossy) {
+				dec.RotateCooldown = ecmpHuntCooldown
+			} else {
+				dec.RotateCooldown = laneRotateCooldown
+			}
 		}
 	}
 
@@ -518,6 +660,7 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 	}
 	expandWait := max(1200*time.Millisecond, 6*maxRTT)
 	effThroughput := max(aggDeliv, f.smoothedTotalBps)
+	observedThrottle := f.HasObservedThrottle() || (qosProf != nil && qosProf.HasObservedThrottle())
 	// Evaluate expansion gain ONLY when new lane(s) actually joined (activeUDP > preExpandLanes),
 	// >=expandWait elapsed, AND >=8 MiB transferred! Never mark expansionExhausted if dial failed/skipped.
 	if !f.lastExpandAt.IsZero() && now.Sub(f.lastExpandAt) >= expandWait && f.preExpandAggDeliv > 0 && !dataIdle {
@@ -527,7 +670,7 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 		} else if totBytes >= f.preExpandBytes+(8<<20) {
 			windowBps := float64(totBytes-f.preExpandBytes) / now.Sub(f.lastExpandAt).Seconds()
 			postBps := max(effThroughput, windowBps)
-			if postBps > 0 && postBps < f.preExpandAggDeliv*1.10 && !(qosProf != nil && qosProf.HasObservedThrottle()) {
+			if postBps > 0 && postBps < f.preExpandAggDeliv*1.10 && !observedThrottle {
 				f.expandNoGain++
 				needNoGain := 1
 				if anyProvenRand || rxTot > txTot*2 {
@@ -546,7 +689,7 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 	}
 	if dec.RotateLaneID == 0 && !dataIdle && !anyDraining && activeUDP < f.maxLanes &&
 		(f.lastExpandAt.IsZero() || now.Sub(f.lastExpandAt) >= expandWait) {
-		if (qosProf != nil && qosProf.HasObservedThrottle()) || (!f.expansionExhausted && totBytes >= 4<<20) {
+		if observedThrottle || (!f.expansionExhausted && totBytes >= 4<<20) {
 			dec.WantExpand = true
 			f.lastExpandAt = now
 			f.preExpandAggDeliv = effThroughput
@@ -721,7 +864,7 @@ func (f *PathFabric) PickSendLane(lanes []*laneState, now time.Time, bypassCap, 
 		if l.cc.SRTT > refRTT {
 			refRTT = l.cc.SRTT
 		}
-		if !l.isTCP && l.ptoBlackholes == 0 && !l.cc.Quarantined {
+		if f.isUDPHealthyForTCPDemotion(l) {
 			anyHealthyUDP = true
 			if l.cc.SRTT > 0 && l.cc.SRTT < bestRTT {
 				bestRTT = l.cc.SRTT
@@ -739,11 +882,13 @@ func (f *PathFabric) PickSendLane(lanes []*laneState, now time.Time, bypassCap, 
 		}
 	}
 
-	// Flowlet lease: keep sending contiguous packets on the same bulk lane while ready (GSO boost!).
+	// Flowlet lease: keep sending contiguous packets on the same bulk lane while ready (GSO boost!),
+	// but break the lease immediately if a UDP lane degrades so a rescue TCP rail can take over.
 	if !lowLatency && !bypassCap && f.lastFlowletLane != 0 && f.flowletRemain > 0 {
 		for _, l := range lanes {
 			if l.id == f.lastFlowletLane && l.phase == laneActive && l.cc != nil &&
 				!l.cc.Quarantined && l.ptoBlackholes == 0 &&
+				(l.isTCP || f.isUDPHealthyForTCPDemotion(l)) &&
 				(l.railCanSend == nil || l.railCanSend()) &&
 				l.cc.CanSend() && !l.cc.NextSend.After(now) {
 				if !hasWiderForDgram || int(l.mtu.Load())-overhead >= minDgramNeed {

@@ -29,6 +29,7 @@ const (
 	FramePong         byte = 0x0B
 	FrameLaneRetire   byte = 0x0C
 	FrameDropWindow   byte = 0x0E
+	FrameQoSHint      byte = 0x0F // Peer-side QoS degradation / TCP rescue advisory (1-byte bitmask)
 
 	// Selectively retransmitted frames.
 	FrameSymTail byte = 0x15 // symID:varint || innerFrames (consumes rest of packet; zero length field!)
@@ -47,6 +48,11 @@ const (
 	StreamFlagFIN    byte = 1 << 0
 	streamFlagHasLen byte = 1 << 1
 	streamFlagHasOff byte = 1 << 2
+)
+
+const (
+	QoSHintWantTCP     byte = 1 << 0 // Peer sender observes sustained UDP throttling/degradation while !appLimited
+	QoSHintUDPDegraded byte = 1 << 1 // Peer sender proved group-wide / full-IP UDP degradation
 )
 
 const MaxAckRanges = 24
@@ -98,10 +104,11 @@ type Frame struct {
 	HighestSym uint32
 	SymBitmap  uint64
 
-	// Ping / Pong / DropWindow fields
+	// Ping / Pong / DropWindow / QoSHint fields
 	Token    uint64
 	DropLow  uint16
 	DropHigh uint16
+	QoSHint  byte
 }
 
 // quicVarintLen returns the encoded RFC 9000 varint byte length of v.
@@ -302,6 +309,11 @@ func AppendDropWindow(dst []byte, low, high uint16) []byte {
 	dst = append(dst, FrameDropWindow)
 	dst = be.AppendUint16(dst, low)
 	dst = be.AppendUint16(dst, high)
+	return dst
+}
+
+func AppendQoSHint(dst []byte, flags byte) []byte {
+	dst = append(dst, FrameQoSHint, flags)
 	return dst
 }
 
@@ -616,6 +628,15 @@ func ParseFrames(plain []byte, fn func(Frame) error) error {
 			hi := be.Uint16(plain[pos+2:])
 			pos += 4
 			if err := fn(Frame{Type: kind, DropLow: lo, DropHigh: hi}); err != nil {
+				return err
+			}
+		case FrameQoSHint:
+			if pos+1 > n {
+				return errWire
+			}
+			flags := plain[pos]
+			pos++
+			if err := fn(Frame{Type: kind, QoSHint: flags}); err != nil {
 				return err
 			}
 		default:

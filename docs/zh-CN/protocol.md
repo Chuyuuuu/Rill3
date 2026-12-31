@@ -111,6 +111,7 @@ signature = Ed25519.Sign(clientPrivateKey, ekm || request[0:28])
 | `0a` / `0b` | Ping / Pong | `token u64, padLen varint, padLen × 0x00` |
 | `0c` | LaneRetire | `lane varint` |
 | `0e` | DropWindow | `low u16, high u16` |
+| `0f` | QoSHint | `flags u8`（位 0：`WantTCP`，位 1：`UDPDegraded`） |
 | `15` | SymTail | `symID varint, innerFrames`（占据数据包剩余字节） |
 | `16` | SymLen | `symID varint, innerFrames V` |
 | `18` | SymAck | `cumSym varint, highestDelta varint, rxBitmap u64`（以 `cumSym + 1` 为起点向上锚定） |

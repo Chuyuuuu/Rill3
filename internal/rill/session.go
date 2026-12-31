@@ -181,26 +181,56 @@ type laneState struct {
 	rxAckDeadline  time.Time
 	lastPtoAt      time.Time
 	rttVar         time.Duration
+
+	// Per-lane proactive rotation jitter factor in [0.875, 1.0625) so proactive rotations
+	// spread smoothly across ~0.70x..0.85x of learned throttle points instead of a fixed tick.
+	proactiveJitter float64
+
+	// Lightweight RX-side downlink loss & throughput estimator (updated under rxMu,
+	// read lock-free via atomics) so download-dominated clients observe UDP policing locally.
+	rxWinStart    time.Time
+	rxWinStartMax uint64
+	rxWinPkts     uint64
+	rxWinBytes    uint64
+	rxLossBits    atomic.Uint64
+	rxRateBits    atomic.Uint64
+	rxDecidedPkts atomic.Uint64
+}
+
+func (l *laneState) rxLossRate() float64 {
+	if l == nil {
+		return 0
+	}
+	return math.Float64frombits(l.rxLossBits.Load())
+}
+
+func (l *laneState) rxRateBps() float64 {
+	if l == nil {
+		return 0
+	}
+	return math.Float64frombits(l.rxRateBits.Load())
 }
 
 func newLaneState(id uint32, token uint64, sock *net.UDPConn, remote netip.AddrPort, isV6 bool, caps SocketCaps, cc *PathCC, phase lanePhase, now time.Time) *laneState {
 	l := &laneState{
-		id:            id,
-		token:         token,
-		socket:        sock,
-		remoteAddr:    remote,
-		caps:          caps,
-		isV6:          isV6,
-		phase:         phase,
-		createdAt:     now,
-		cc:            cc,
-		nextPktNum:    1,
-		oldestUnacked: 1,
-		sentOverflow:  make(map[uint64]*sentSlot),
-		midProbeSize:  MidProbeDatagram - int(randomUint32()%9),
-		wideProbeSize: WideProbeDatagram - int(randomUint32()%9),
-		nextProbeAt:   now.Add(jitterDuration(15*time.Millisecond, 55*time.Millisecond)),
-		nextKeepalive: now.Add(jitterDuration(15*time.Second, 42*time.Second)),
+		id:              id,
+		token:           token,
+		socket:          sock,
+		remoteAddr:      remote,
+		caps:            caps,
+		isV6:            isV6,
+		phase:           phase,
+		createdAt:       now,
+		cc:              cc,
+		nextPktNum:      1,
+		oldestUnacked:   1,
+		sentOverflow:    make(map[uint64]*sentSlot),
+		midProbeSize:    MidProbeDatagram - int(randomUint32()%9),
+		wideProbeSize:   WideProbeDatagram - int(randomUint32()%9),
+		nextProbeAt:     now.Add(jitterDuration(15*time.Millisecond, 55*time.Millisecond)),
+		nextKeepalive:   now.Add(jitterDuration(15*time.Second, 42*time.Second)),
+		proactiveJitter: 0.875 + float64(fastRandomUint32()%1875)/10000.0,
+		rxWinStart:      now,
 	}
 	l.lastRxNano.Store(now.UnixNano())
 	l.mtu.Store(MinSafeDatagram)
@@ -208,6 +238,10 @@ func newLaneState(id uint32, token uint64, sock *net.UDPConn, remote netip.AddrP
 }
 
 func (l *laneState) recordRxPkt(pktNum uint64, ackEliciting bool, now time.Time) bool {
+	return l.recordRxPktBytes(pktNum, 0, ackEliciting, now)
+}
+
+func (l *laneState) recordRxPktBytes(pktNum uint64, wireBytes int, ackEliciting bool, now time.Time) bool {
 	l.rxMu.Lock()
 	defer l.rxMu.Unlock()
 	if !l.rxReplay.Accept(pktNum) {
@@ -231,6 +265,51 @@ func (l *laneState) recordRxPkt(pktNum uint64, ackEliciting bool, now time.Time)
 		if diff <= 64 {
 			l.rxBitmap |= uint64(1) << (diff - 1)
 		}
+	}
+	// Update lightweight downlink loss & rate window for download-dominated QoS detection.
+	if l.rxWinStart.IsZero() {
+		l.rxWinStart = now
+		l.rxWinStartMax = l.rxLargest
+	}
+	l.rxWinPkts++
+	if wireBytes > 0 {
+		l.rxWinBytes += uint64(wireBytes)
+	}
+	dt := now.Sub(l.rxWinStart)
+	expected := uint64(0)
+	if l.rxLargest > l.rxWinStartMax {
+		expected = l.rxLargest - l.rxWinStartMax
+	}
+	if dt > 3*time.Second && l.rxWinPkts < 4 {
+		l.rxWinStart = now
+		l.rxWinStartMax = l.rxLargest
+		l.rxWinPkts = 0
+		l.rxWinBytes = 0
+	} else if (dt >= 500*time.Millisecond && expected >= 8) || (dt >= 50*time.Millisecond && expected >= 32) {
+		var sampleLoss float64
+		if l.rxWinPkts < expected {
+			sampleLoss = float64(expected-l.rxWinPkts) / float64(expected)
+		}
+		oldLoss := math.Float64frombits(l.rxLossBits.Load())
+		newLoss := 0.65*oldLoss + 0.35*sampleLoss
+		if l.rxDecidedPkts.Load() == 0 {
+			newLoss = sampleLoss
+		}
+		l.rxLossBits.Store(math.Float64bits(newLoss))
+
+		sampleRate := float64(l.rxWinBytes) / max(0.05, dt.Seconds())
+		oldRate := math.Float64frombits(l.rxRateBits.Load())
+		newRate := 0.65*oldRate + 0.35*sampleRate
+		if oldRate == 0 {
+			newRate = sampleRate
+		}
+		l.rxRateBits.Store(math.Float64bits(newRate))
+
+		l.rxDecidedPkts.Add(expected)
+		l.rxWinStart = now
+		l.rxWinStartMax = l.rxLargest
+		l.rxWinPkts = 0
+		l.rxWinBytes = 0
 	}
 	for l.rxCumAck < l.rxLargest {
 		next := l.rxCumAck + 1
@@ -444,6 +523,13 @@ type Session struct {
 	dropWin *DropWindowDetector
 	qosProf *QoSProfiler
 
+	// Bidirectional QoS coordination & UDP dial health (protects against mild / full-IP UDP policing).
+	udpDialFailStreak atomic.Int32
+	localQoSHint      atomic.Uint32 // Last FrameQoSHint bitmask sent to peer
+	peerQoSHint       atomic.Uint32 // Latest FrameQoSHint bitmask received from peer
+	qosHintBadTicks   int           // stateMu protected: consecutive 200ms ticks of !appLimited UDP throttling
+	qosHintCleanTicks int           // stateMu protected: consecutive 200ms ticks of clean UDP delivery
+
 	// LaneJoin anti-replay protection (formally verified Z3/Tamarin boundary).
 	nextJoinSeq  atomic.Uint64
 	joinReplayMu sync.Mutex
@@ -623,6 +709,14 @@ func (s *Session) queueControl(item txItem) {
 	case FrameLaneRetire:
 		for i := range s.ctrlQ {
 			if s.ctrlQ[i].kind == FrameLaneRetire && s.ctrlQ[i].streamID == item.streamID {
+				merged = true
+				break
+			}
+		}
+	case FrameQoSHint:
+		for i := range s.ctrlQ {
+			if s.ctrlQ[i].kind == FrameQoSHint {
+				s.ctrlQ[i].status = item.status
 				merged = true
 				break
 			}
@@ -1138,8 +1232,12 @@ func (s *Session) joinNewLane(port uint16, retireOldID uint32, preferFamily int)
 		joinSeq := s.nextJoinSeq.Add(1)
 		l, err := s.dialClientQUIC(port, preferFamily, newID, joinSeq)
 		if err != nil || l == nil {
+			if s.ctx.Err() == nil {
+				s.udpDialFailStreak.Add(1)
+			}
 			return
 		}
+		s.udpDialFailStreak.Store(0)
 		// FastQUIC 在绑定套接字后已排入一次确认，标准通道在这里补发。
 		if l.fastQUIC == nil {
 			s.enqueueConfirmPing(l.id)
@@ -1164,6 +1262,9 @@ func (s *Session) joinNewLane(port uint16, retireOldID uint32, preferFamily int)
 	}
 	sock, remote, isV6, caps, err := s.dialClientUDP(port, preferFamily)
 	if err != nil {
+		if s.ctx.Err() == nil {
+			s.udpDialFailStreak.Add(1)
+		}
 		return
 	}
 	s.stateMu.Lock()
@@ -1212,6 +1313,7 @@ func (s *Session) joinNewLane(port uint16, retireOldID uint32, preferFamily int)
 			active := l.phase == laneActive
 			s.stateMu.Unlock()
 			if active {
+				s.udpDialFailStreak.Store(0)
 				if retireOldID != 0 {
 					s.retireLane(retireOldID)
 					s.Stats.LaneRotations.Add(1)
@@ -1220,6 +1322,9 @@ func (s *Session) joinNewLane(port uint16, retireOldID uint32, preferFamily int)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+	}
+	if s.ctx.Err() == nil {
+		s.udpDialFailStreak.Add(1)
 	}
 	s.removeFailedJoiningLane(newID, token, sock)
 }
@@ -1502,7 +1607,7 @@ func (s *Session) HandlePlainDatagram(l *laneState, payload []byte) {
 }
 
 func (s *Session) processPlainDatagram(l *laneState, pktNum uint64, plain []byte, from netip.AddrPort, now time.Time) {
-	if !l.recordRxPkt(pktNum, false, now) {
+	if !l.recordRxPktBytes(pktNum, len(plain)+s.wireOverhead(), false, now) {
 		return
 	}
 	s.lastActivity.Store(now.UnixNano())
@@ -1612,6 +1717,12 @@ func (s *Session) dispatchFrame(l *laneState, f Frame, now time.Time) bool {
 			s.dropWin.SetPeerWindow(f.DropLow, f.DropHigh)
 		}
 		return false
+	case FrameQoSHint:
+		s.peerQoSHint.Store(uint32(f.QoSHint))
+		if s.fabric != nil {
+			s.fabric.SetPeerQoSHint(f.QoSHint)
+		}
+		return true
 	case FrameLaneRetire:
 		go s.handleLaneRetire(f.LaneID)
 		return true
@@ -1691,6 +1802,11 @@ func (s *Session) dispatchInnerFrame(l *laneState, f Frame) {
 		}
 	case FrameLaneRetire:
 		go s.handleLaneRetire(f.LaneID)
+	case FrameQoSHint:
+		s.peerQoSHint.Store(uint32(f.QoSHint))
+		if s.fabric != nil {
+			s.fabric.SetPeerQoSHint(f.QoSHint)
+		}
 	}
 }
 
@@ -2805,6 +2921,8 @@ func (s *Session) rescueOversizedSymbol(symID uint32, maxPlain int) {
 			rescuedCtrl = append(rescuedCtrl, txItem{kind: FrameStreamWindow, streamID: f.StreamID, offset: f.Offset})
 		case FrameLaneRetire:
 			rescuedCtrl = append(rescuedCtrl, txItem{kind: FrameLaneRetire, streamID: f.LaneID})
+		case FrameQoSHint:
+			rescuedCtrl = append(rescuedCtrl, txItem{kind: FrameQoSHint, status: f.QoSHint})
 		}
 		return nil
 	})
@@ -3157,6 +3275,8 @@ func itemWireSize(it txItem) int {
 		return 1 + quicVarintLen(uint64(it.streamID)) + quicVarintLen(uint64(len(it.addr))) + len(it.addr) + quicVarintLen(uint64(len(it.data))) + len(it.data)
 	case FrameLaneRetire:
 		return 1 + quicVarintLen(uint64(it.streamID))
+	case FrameQoSHint:
+		return 2
 	default:
 		return 16
 	}
@@ -3178,6 +3298,8 @@ func appendItem(dst []byte, it txItem) []byte {
 		return AppendDatagram(dst, it.streamID, it.addr, it.data)
 	case FrameLaneRetire:
 		return AppendLaneRetire(dst, it.streamID)
+	case FrameQoSHint:
+		return AppendQoSHint(dst, it.status)
 	default:
 		return dst
 	}
@@ -3537,66 +3659,141 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 	lastDataAt := time.Unix(0, s.lastDataActivity.Load())
 	dec := s.fabric.EvaluateFabric(s.lanes, now, lastDataAt, s.qosProf, s.opts.RotateInterval)
 
-	// Record stateful QoS threshold for 0.80x proactive rotation learning.
+	// Record stateful QoS threshold into the lane's BottleneckGroup QoSProfiler (and mirror to
+	// session-level qosProf for backwards compatibility/telemetry) for 0.70x..0.85x proactive rotation.
 	if dec.RotateLaneID != 0 && dec.RotateQoS {
 		for _, l := range s.lanes {
 			if l.id == dec.RotateLaneID {
-				s.qosProf.RecordThrottle(l.txBytes.Load()+l.rxBytes.Load(), now.Sub(l.createdAt))
+				totBytes := l.txBytes.Load() + l.rxBytes.Load()
+				age := now.Sub(l.createdAt)
+				if gp := s.fabric.GroupQoSProfiler(l, nil); gp != nil {
+					gp.RecordThrottle(totBytes, age)
+				}
+				s.qosProf.RecordThrottle(totBytes, age)
 				break
 			}
 		}
 	}
 
-	// Proactive staggered rotation ONLY when QoSProfiler observed throttling OR -rotate was configured.
-	dynByteQuota, dynTimeQuota := s.qosProf.Quotas()
-	if s.opts.RotateInterval > 0 && s.opts.RotateInterval < dynTimeQuota {
-		dynTimeQuota = s.opts.RotateInterval
-	}
-	proactiveArmed := s.opts.RotateInterval > 0 || s.qosProf.HasObservedThrottle()
-	if dec.RotateLaneID == 0 && proactiveArmed && !s.server && s.canDialClientLanes() &&
-		!s.fabric.SnapshotTXState(s.lanes).Draining && now.Sub(s.lastRotateAt) >= laneRotateCooldown {
-		var heavyID uint32
+	// Proactive staggered Make-Before-Break rotation driven by whichever endpoint is actively
+	// sending bulk traffic (client on uploads, server on downloads via FrameLaneRetire!).
+	// Each BottleneckGroup uses its own isolated QoSProfiler so throttling on IPv4 never forces
+	// unnecessary rotations on healthy IPv6 or sibling Entry ASNs.
+	canProactiveRotate := s.server || s.canDialClientLanes()
+	if dec.RotateLaneID == 0 && canProactiveRotate && now.Sub(s.lastRotateAt) >= laneRotateCooldown {
+		var heavyLane *laneState
+		var heavyProf *QoSProfiler
 		var maxBytes uint64
+		var oldestLane *laneState
+		var oldestProf *QoSProfiler
+		var oldestQuota time.Duration
+
 		for _, l := range s.lanes {
-			if l.phase == laneActive && !l.isTCP && now.Sub(l.createdAt) >= 1500*time.Millisecond {
-				tot := l.txBytes.Load() + l.rxBytes.Load()
-				if s.qosProf.HasObservedThrottle() && tot >= dynByteQuota && tot > maxBytes {
-					maxBytes = tot
-					heavyID = l.id
+			if l.phase != laneActive || l.isTCP || l.cc == nil {
+				continue
+			}
+			age := now.Sub(l.createdAt)
+			if age < 1500*time.Millisecond {
+				continue
+			}
+			if !l.retireRequestedAt.IsZero() && now.Sub(l.retireRequestedAt) < 4*time.Second {
+				continue
+			}
+			g := s.fabric.GroupFor(l)
+			if g != nil && g.State == CCDrain {
+				continue
+			}
+			gp := s.fabric.GroupQoSProfiler(l, s.qosProf)
+			groupThrottled := gp != nil && gp.HasObservedThrottle()
+			// Only the endpoint actually transmitting significant traffic on this lane triggers
+			// proactive quota rotation, avoiding duplicate rotations and idle churn.
+			if s.server && !groupThrottled {
+				continue
+			}
+			if !groupThrottled && s.opts.RotateInterval <= 0 {
+				continue
+			}
+			txB := l.txBytes.Load()
+			tot := txB + l.rxBytes.Load()
+			if s.server && txB < 256*1024 {
+				continue
+			}
+			if !s.server && tot < 256*1024 {
+				continue
+			}
+
+			dynByteQuota, dynTimeQuota := gp.QuotasWithJitter(l.proactiveJitter)
+			if s.opts.RotateInterval > 0 {
+				jInt := time.Duration(float64(s.opts.RotateInterval) * l.proactiveJitter)
+				if jInt < dynTimeQuota {
+					dynTimeQuota = jInt
+				}
+			}
+			if groupThrottled && tot >= dynByteQuota && tot > maxBytes {
+				maxBytes = tot
+				heavyLane = l
+				heavyProf = gp
+			} else if !s.server && dynTimeQuota > 0 && !nextProactive.IsZero() && now.After(*nextProactive) && age >= dynTimeQuota {
+				if oldestLane == nil || l.createdAt.Before(oldestLane.createdAt) {
+					oldestLane = l
+					oldestProf = gp
+					oldestQuota = dynTimeQuota
+				}
+			} else if s.server && groupThrottled && dynTimeQuota > 0 && age >= dynTimeQuota && txB >= 256*1024 {
+				if oldestLane == nil || l.createdAt.Before(oldestLane.createdAt) {
+					oldestLane = l
+					oldestProf = gp
+					oldestQuota = dynTimeQuota
 				}
 			}
 		}
-		if heavyID != 0 {
-			dec.RotateLaneID = heavyID
+
+		if heavyLane != nil {
+			dec.RotateLaneID = heavyLane.id
+			dec.RotateGroupID = heavyLane.cc.GroupID
+			dec.RotateCooldown = laneRotateCooldown
+			if heavyProf != nil {
+				heavyProf.RecordCleanRotation()
+			}
 			s.qosProf.RecordCleanRotation()
-		} else if dynTimeQuota > 0 && !nextProactive.IsZero() && now.After(*nextProactive) {
-			var oldest *laneState
-			for _, l := range s.lanes {
-				if l.phase == laneActive && !l.isTCP && now.Sub(l.createdAt) >= dynTimeQuota && l.txBytes.Load()+l.rxBytes.Load() >= 256*1024 {
-					if oldest == nil || l.createdAt.Before(oldest.createdAt) {
-						oldest = l
-					}
-				}
+		} else if oldestLane != nil {
+			dec.RotateLaneID = oldestLane.id
+			dec.RotateGroupID = oldestLane.cc.GroupID
+			dec.RotateCooldown = laneRotateCooldown
+			if !s.server && oldestQuota > 0 {
+				*nextProactive = now.Add(oldestQuota / time.Duration(max(1, len(s.lanes))))
 			}
-			if oldest != nil {
-				dec.RotateLaneID = oldest.id
-				*nextProactive = now.Add(dynTimeQuota / time.Duration(max(1, len(s.lanes))))
-				s.qosProf.RecordCleanRotation()
+			if oldestProf != nil {
+				oldestProf.RecordCleanRotation()
 			}
+			s.qosProf.RecordCleanRotation()
 		}
 	}
 
-	cooldown := laneRotateCooldown
-	if dec.RotateDead || (dec.RotateECMP && !dec.RotateAllLossy) {
-		cooldown = ecmpHuntCooldown
-	} else if dec.RotateAllLossy {
-		cooldown = ecmpAllLossyCooldown
+	cooldown := dec.RotateCooldown
+	if cooldown <= 0 {
+		cooldown = laneRotateCooldown
+		if dec.RotateDead || (dec.RotateECMP && !dec.RotateAllLossy) {
+			cooldown = ecmpHuntCooldown
+		} else if dec.RotateAllLossy {
+			cooldown = ecmpAllLossyCooldown
+		}
 	}
 	rotateID := dec.RotateLaneID
 	rotateDead := dec.RotateDead
 	var rotateFam int
 	if rotateID != 0 && len(s.lanes) >= 2 && now.Sub(s.lastRotateAt) >= cooldown {
 		s.lastRotateAt = now
+		if dec.RotateAllLossy {
+			var baseLoss float64
+			for _, l := range s.lanes {
+				if l.id == rotateID && l.cc != nil {
+					baseLoss = l.cc.EffectiveLoss()
+					break
+				}
+			}
+			s.fabric.RecordAllLossyRotation(dec.RotateGroupID, baseLoss)
+		}
 		if s.server {
 			for _, l := range s.lanes {
 				if l.id == rotateID {
@@ -3610,6 +3807,19 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 	} else {
 		rotateID = 0
 		rotateDead = false
+	}
+
+	// Evaluate sender-side UDP QoS advisory (FrameQoSHint) so download-dominated clients are
+	// immediately notified when all server-side UDP groups suffer mild or full-IP policing
+	// while real origin data is waiting (!appLimited).
+	var qosHintToSend byte
+	sendQoSHint := false
+	if s.server {
+		hint, changed := s.evaluateLocalQoSHintLocked(now, lastDataAt)
+		if changed {
+			qosHintToSend = hint
+			sendQoSHint = true
+		}
 	}
 
 	// Replenish if live lanes dropped below initial lean target (1-2), OR expand on proven QoS gain.
@@ -3670,6 +3880,9 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 			s.onUnregister(tok)
 		}
 	}
+	if sendQoSHint {
+		s.queueControl(txItem{kind: FrameQoSHint, status: qosHintToSend})
+	}
 
 	if rotateID != 0 {
 		if s.server {
@@ -3693,6 +3906,106 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 	if s.opts.Stats && shouldLog {
 		s.logStats()
 	}
+}
+
+// evaluateLocalQoSHintLocked computes the sender-side FrameQoSHint advisory (under stateMu)
+// every 200ms. It distinguishes genuine !appLimited UDP policing/degradation from low-rate
+// interactive app traffic and prevents empty-UDP false recovery while a TCP rail is active.
+func (s *Session) evaluateLocalQoSHintLocked(now, lastDataAt time.Time) (byte, bool) {
+	cur := byte(s.localQoSHint.Load())
+	activeUDP := 0
+	allDegraded := true
+	allPoliced := true
+	anyLoadedCleanUDP := false
+
+	appLimited := s.activeOutStreams.Load() == 0 && !s.txQHasDgram.Load()
+	recentData := !lastDataAt.IsZero() && now.Sub(lastDataAt) < 1500*time.Millisecond
+	hasDemand := !appLimited && recentData
+
+	for _, l := range s.lanes {
+		if l.phase != laneActive || l.isTCP || l.cc == nil {
+			continue
+		}
+		activeUDP++
+		c := l.cc
+		g := s.fabric.GroupFor(l)
+
+		grpDegraded := g != nil && g.Degraded
+		if !grpDegraded {
+			allDegraded = false
+		}
+
+		qDelay := c.EffectiveQueueDelay()
+		loss := c.EffectiveLoss()
+		highQueue := c.MinRTT > 0 && qDelay >= max(80*time.Millisecond, c.MinRTT*4/5)
+		mildThrottle := false
+		if g != nil && g.LastDeliveredBps > 0 {
+			if g.PeakCleanGroupBW >= 1500*1024 && g.LastDeliveredBps < min(g.PeakCleanGroupBW*0.25, 1500*1024) &&
+				(loss >= 0.03 || qDelay >= 40*time.Millisecond) {
+				mildThrottle = true
+			} else if g.LastDeliveredBps <= 350*1024 && (loss >= 0.05 || qDelay >= 50*time.Millisecond) {
+				mildThrottle = true
+			}
+		}
+
+		lanePoliced := l.ptoBlackholes > 0 || c.Quarantined || grpDegraded ||
+			(g != nil && g.State == CCDrain) || loss >= 0.15 || highQueue || mildThrottle
+		if !lanePoliced {
+			allPoliced = false
+		}
+
+		// Require recent actual traffic on this UDP lane before treating it as recovered,
+		// preventing idle-UDP false-clear oscillations when a TCP rail carries all traffic.
+		loadedRecently := !c.LastSentAt.IsZero() && now.Sub(c.LastSentAt) < 1500*time.Millisecond && c.FastDecided >= 16
+		if loadedRecently && !lanePoliced && !c.TrialMode && loss < 0.08 && qDelay < 40*time.Millisecond {
+			anyLoadedCleanUDP = true
+		}
+	}
+
+	if activeUDP == 0 {
+		s.qosHintBadTicks = 0
+		s.qosHintCleanTicks = 0
+		return cur, false
+	}
+
+	want := cur
+	switch {
+	case allDegraded:
+		want = QoSHintWantTCP | QoSHintUDPDegraded
+		s.qosHintBadTicks = 10
+		s.qosHintCleanTicks = 0
+	case hasDemand && allPoliced:
+		s.qosHintBadTicks++
+		s.qosHintCleanTicks = 0
+		if s.qosHintBadTicks >= 10 { // 2.0s sustained !appLimited UDP policing
+			want = QoSHintWantTCP
+			if cur&QoSHintUDPDegraded != 0 {
+				want |= QoSHintUDPDegraded
+			}
+		}
+	case anyLoadedCleanUDP:
+		s.qosHintBadTicks = 0
+		s.qosHintCleanTicks++
+		if s.qosHintCleanTicks >= 25 { // 5.0s sustained loaded clean UDP delivery
+			want = 0
+		}
+	case !lastDataAt.IsZero() && now.Sub(lastDataAt) >= 30*time.Second && appLimited:
+		// Clear stale advisory once the session has been completely idle.
+		s.qosHintBadTicks = 0
+		s.qosHintCleanTicks = 0
+		want = 0
+	default:
+		if s.qosHintBadTicks > 0 {
+			s.qosHintBadTicks--
+		}
+		s.qosHintCleanTicks = 0
+	}
+
+	if want != cur {
+		s.localQoSHint.Store(uint32(want))
+		return want, true
+	}
+	return cur, false
 }
 
 func (s *Session) logStats() {

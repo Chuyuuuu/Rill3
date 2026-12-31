@@ -210,6 +210,7 @@ type PathCC struct {
 	LossRate       float64 // Smoothed per-interval loss
 	FastLoss       float64 // Order-independent batch EWMA loss (converges in <1 RTT)
 	FastDecided    int     // Total acked + lost packets decided on this path
+	PeakCleanBW    float64 // Highest clean (<8% loss) delivery rate observed on this path (bytes/sec)
 	HadCleanHighBw bool    // Distinguishes stateful per-5-tuple ISP QoS from bad ECMP draws
 
 	// Per-path role flags managed by Elastic Path Fabric.
@@ -394,7 +395,10 @@ func (p *PathCC) ApplyBatchLoss(acked, lost int, now time.Time) {
 			} else if deliv > 0 {
 				p.BtlBw = 0.85*p.BtlBw + 0.15*deliv
 			}
-			if deliv >= 1500*1024 && p.LossRate < 0.08 && p.DeliveredBytes >= 256*1024 {
+			if deliv >= 300*1024 && p.LossRate < 0.08 && p.DeliveredBytes >= 256*1024 {
+				if deliv > p.PeakCleanBW {
+					p.PeakCleanBW = deliv
+				}
 				p.HadCleanHighBw = true
 			}
 		}
@@ -418,6 +422,16 @@ type GroupCC struct {
 	submitted                             uint64    // 只累计成功提交的受控字节，不含短写后缀。
 	BaseRandomLoss                        float64
 	ProvenRandomLoss                      bool
+
+	// Per-group (EntryID, IfaceID, Family) QoS threshold learner & full-IP degradation state.
+	QoSProf          *QoSProfiler
+	PeakCleanGroupBW float64       // Highest clean (!excess && !standing) group delivery rate observed
+	Degraded         bool          // Proven group-wide / full-IP UDP degradation (RotateAllLossy ineffective)
+	DegradedSince    time.Time
+	AllLossyNoGain   int           // Consecutive RotateAllLossy rotations with no meaningful loss improvement
+	AllLossyCooldown time.Duration // Exponential backoff for RotateAllLossy (6s -> 18s -> 36s -> ... -> 180s)
+	pendingAllLossy  bool          // Waiting to score the replacement TrialMode lane after RotateAllLossy
+	preAllLossyLoss  float64       // Loss baseline before RotateAllLossy
 
 	started, lastSent      time.Time
 	train                  uint16
@@ -507,6 +521,8 @@ func NewGroupCC(id uint32, isV6, isTCP bool, initialMbps, ceilingMbps, targetFlo
 		ID: id, IsV6: isV6, IsTCP: isTCP, State: CCStartup,
 		InitialRate: initBps, CeilingRate: ceilBps, TargetFloor: floorBps,
 		Rate: initBps, CruiseRate: initBps, gain: maxProbeFraction,
+		QoSProf:          NewQoSProfiler(laneByteRotateQuota, 0),
+		AllLossyCooldown: ecmpAllLossyCooldown,
 	}
 }
 
@@ -929,6 +945,9 @@ func (g *GroupCC) control(a ackSample, queue, baseRTT float64, appLimited bool) 
 	g.ProvenRandomLoss = g.BaseRandomLoss > e
 	excess := p > g.BaseRandomLoss+e
 
+	if !excess && !standing && x.good > g.PeakCleanGroupBW {
+		g.PeakCleanGroupBW = x.good
+	}
 	if best || g.peakDelivery == 0 {
 		g.peakDelivery, g.peakWire = x.good, x.wire
 		g.flatRounds = 0
@@ -1174,6 +1193,21 @@ func (q *QoSProfiler) Quotas() (uint64, time.Duration) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.byteQuota, q.timeQuota
+}
+
+// QuotasWithJitter scales the learned byte and time quotas by factor (typically in [0.875, 1.0625]
+// per lane, yielding ~0.70x..0.85x of median throttle trigger) and clamps to safe bounds so
+// proactive rotations never emit a rigid fixed-byte/fixed-interval fingerprint.
+func (q *QoSProfiler) QuotasWithJitter(factor float64) (uint64, time.Duration) {
+	b, d := q.Quotas()
+	if factor <= 0 {
+		factor = 1.0
+	}
+	jb := uint64(float64(b) * factor)
+	jb = min(maxDynamicByteQuota, max(minDynamicByteQuota, jb))
+	jd := time.Duration(float64(d) * factor)
+	jd = min(maxDynamicTimeQuota, max(minDynamicTimeQuota, jd))
+	return jb, jd
 }
 
 func (q *QoSProfiler) HasObservedThrottle() bool {

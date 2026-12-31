@@ -507,6 +507,163 @@ func (c *Client) handshakeSession() (*Session, error) {
 	return sess, nil
 }
 
+const (
+	tcpRailDefaultMinHold     = 25 * time.Second
+	tcpRailDefaultIdleRetire  = 45 * time.Second
+	tcpRailDefaultTickPeriod  = 500 * time.Millisecond
+)
+
+type tcpRailHealthSnapshot struct {
+	hasTCP           bool
+	udpActive        int
+	udpBlackholeAll  bool
+	udpAllLossy      bool // all active UDP lanes have max(txLoss, rxLoss) >= 0.15, CCDrain, or Degraded
+	udpAllQueued     bool // active traffic + all active UDP lanes have QueueDelay >= max(80ms, 0.8*MinRTT)
+	udpMildThrottled bool // active traffic + aggregate UDP rate severely throttled with congestion evidence
+	udpLoadedHealthy bool // >=1 active UDP lane carried real traffic recently with low loss & low queue
+	udpDialFailing   bool // >=2 consecutive UDP lane dial failures
+	peerQoSHint      byte // FrameQoSHint received from server (QoSHintWantTCP | QoSHintUDPDegraded)
+	hasActiveStreams bool
+	udpRateBps       float64
+	tcpRateBps       float64
+	tcpUnderperforms bool // TCP itself is clearly slower/worse than healthy active UDP
+}
+
+// tcpRailAutoController governs -tcp-rail auto attachment and hysteresis-protected retirement.
+// Separated from socket I/O so every transition (mild policing, downlink hint, min-hold anti-ping-pong,
+// loaded-recovery retirement, idle reclamation) can be deterministically verified in unit tests.
+type tcpRailAutoController struct {
+	minHold        time.Duration
+	idleRetire     time.Duration
+	tickPeriod     time.Duration
+	degradedTicks  int
+	recoveredTicks int
+	idleTicks      int
+	uselessTicks   int
+	backoff        time.Duration
+	nextTryAt      time.Time
+	tcpAttachedAt  time.Time
+	peakUDPRateBps float64
+}
+
+func newTCPRailAutoController() *tcpRailAutoController {
+	return &tcpRailAutoController{
+		minHold:    tcpRailDefaultMinHold,
+		idleRetire: tcpRailDefaultIdleRetire,
+		tickPeriod: tcpRailDefaultTickPeriod,
+		backoff:    time.Second,
+	}
+}
+
+func (ctrl *tcpRailAutoController) onAttachSucceeded(now time.Time) {
+	ctrl.tcpAttachedAt = now
+	ctrl.degradedTicks = 0
+	ctrl.recoveredTicks = 0
+	ctrl.idleTicks = 0
+	ctrl.uselessTicks = 0
+	ctrl.backoff = time.Second
+	ctrl.nextTryAt = time.Time{}
+}
+
+func (ctrl *tcpRailAutoController) onAttachFailed(now time.Time) {
+	ctrl.nextTryAt = now.Add(ctrl.backoff)
+	ctrl.backoff = min(ctrl.backoff*2, 16*time.Second)
+	ctrl.degradedTicks = 0
+}
+
+func (ctrl *tcpRailAutoController) step(now time.Time, snap tcpRailHealthSnapshot) (wantAttach, wantRetire bool) {
+	if snap.udpRateBps > ctrl.peakUDPRateBps && !snap.udpAllLossy && !snap.udpAllQueued {
+		ctrl.peakUDPRateBps = snap.udpRateBps
+	}
+
+	if snap.hasTCP {
+		ctrl.degradedTicks = 0
+		ctrl.backoff = time.Second
+		if ctrl.tcpAttachedAt.IsZero() {
+			ctrl.tcpAttachedAt = now
+		}
+
+		// 1. Idle reclamation: once all streams are gone and session stays idle, retire temporary TCP.
+		if !snap.hasActiveStreams && snap.udpActive >= 1 && !snap.udpBlackholeAll {
+			ctrl.idleTicks++
+			needIdle := max(1, int(ctrl.idleRetire/ctrl.tickPeriod))
+			if ctrl.idleTicks >= needIdle {
+				ctrl.idleTicks = 0
+				ctrl.recoveredTicks = 0
+				ctrl.uselessTicks = 0
+				return false, true
+			}
+		} else {
+			ctrl.idleTicks = 0
+		}
+
+		// 2. Minimum hold window prevents 5s empty-UDP ping-pong oscillation immediately after attach.
+		if now.Sub(ctrl.tcpAttachedAt) < ctrl.minHold {
+			ctrl.recoveredTicks = 0
+			ctrl.uselessTicks = 0
+			return false, false
+		}
+
+		// 3. Loaded-recovery retirement: retire TCP only when server cleared QoSHint AND at least one
+		// UDP lane proved healthy while actually carrying live traffic (never on empty idle UDP!).
+		hintClear := snap.peerQoSHint&(QoSHintWantTCP|QoSHintUDPDegraded) == 0
+		if hintClear && snap.udpLoadedHealthy && !snap.udpBlackholeAll && !snap.udpAllLossy && !snap.udpAllQueued {
+			ctrl.recoveredTicks++
+			if ctrl.recoveredTicks >= 20 { // 10s sustained loaded UDP health
+				ctrl.recoveredTicks = 0
+				ctrl.uselessTicks = 0
+				return false, true
+			}
+		} else {
+			ctrl.recoveredTicks = 0
+		}
+
+		// 4. Gain-failure retirement: if TCP itself is materially slower than healthy UDP, step down.
+		if hintClear && snap.tcpUnderperforms && !snap.udpBlackholeAll && !snap.udpAllLossy {
+			ctrl.uselessTicks++
+			if ctrl.uselessTicks >= 20 { // 10s sustained TCP underperformance
+				ctrl.uselessTicks = 0
+				ctrl.nextTryAt = now.Add(30 * time.Second)
+				return false, true
+			}
+		} else {
+			ctrl.uselessTicks = 0
+		}
+		return false, false
+	}
+
+	ctrl.recoveredTicks = 0
+	ctrl.idleTicks = 0
+	ctrl.uselessTicks = 0
+	ctrl.tcpAttachedAt = time.Time{}
+
+	urgentTrigger := snap.udpActive == 0 || snap.udpBlackholeAll || snap.udpDialFailing ||
+		snap.peerQoSHint&(QoSHintWantTCP|QoSHintUDPDegraded) != 0
+	switch {
+	case urgentTrigger:
+		ctrl.degradedTicks += 2 // 0.5-1.0s fast attach on blackhole, dial failure, or server HintWantTCP
+	case snap.udpAllLossy:
+		ctrl.degradedTicks++ // 2.0s (4 ticks) on sustained >=15% tx/rx loss or CCDrain
+	case snap.udpAllQueued || snap.udpMildThrottled:
+		ctrl.degradedTicks++ // 3.0s (6 ticks) on sustained queuing or mild token-bucket policing
+	default:
+		if ctrl.degradedTicks > 0 {
+			ctrl.degradedTicks--
+		}
+	}
+
+	needTicks := 6
+	if urgentTrigger {
+		needTicks = 2
+	} else if snap.udpAllLossy {
+		needTicks = 4
+	}
+	if ctrl.degradedTicks >= needTicks && (ctrl.nextTryAt.IsZero() || !now.Before(ctrl.nextTryAt)) {
+		return true, false
+	}
+	return false, false
+}
+
 func (c *Client) maybeStartRealityRail(sess *Session) {
 	if sess == nil || len(c.buildTCPDialCandidates(c.RealityAddr, 0)) == 0 || strings.EqualFold(c.TCPMode, "off") {
 		return
@@ -517,27 +674,34 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 		}()
 		return
 	}
-	// "auto" mode: continuously monitor UDP health and seamlessly attach (and reconnect if dropped)
-	// a standard Go crypto/tls TLS 1.3 TCP rail if UDP lanes suffer severe policing or 1-RTT blackhole.
-	// Once healthy UDP lanes recover, gracefully retire the temporary TCP rail so slow/cubic TCP
-	// never anchors or head-of-line-blocks a healthy multi-lane UDP tunnel.
+	// "auto" mode: continuously monitor bidirectional UDP health (blackholes, tx+rx loss, queuing,
+	// mild token-bucket policing, UDP dial failures, and server FrameQoSHint advisories) and attach
+	// a TLS 1.3 TCP rail on degradation, retiring it only after min-hold + loaded UDP recovery or idle.
 	go func() {
-		tick := time.NewTicker(500 * time.Millisecond)
+		ctrl := newTCPRailAutoController()
+		tick := time.NewTicker(ctrl.tickPeriod)
 		defer tick.Stop()
-		degradedTicks := 0
-		recoveredTicks := 0
-		backoff := time.Second
-		var nextTryAt time.Time
+		var prevUDPBytes uint64
+		var prevTCPBytes uint64
+		prevSampleAt := time.Now()
 		for {
 			select {
 			case <-sess.Context().Done():
 				return
 			case now := <-tick.C:
+				dt := max(0.1, now.Sub(prevSampleAt).Seconds())
+				prevSampleAt = now
+
 				sess.stateMu.Lock()
 				var tcpLaneID uint32
+				var curUDPBytes, curTCPBytes uint64
 				udpActive := 0
-				udpHealthy := 0
-				severe := true
+				udpObserved := 0
+				blackholeCnt := 0
+				lossyCnt := 0
+				queuedCnt := 0
+				loadedHealthy := false
+				anyMildEvidence := false
 				var deadUDP []*laneState
 				for _, l := range sess.lanes {
 					if l.phase != laneActive {
@@ -545,9 +709,12 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 					}
 					if l.isTCP {
 						tcpLaneID = l.id
+						curTCPBytes += l.txBytes.Load() + l.rxBytes.Load()
 						continue
 					}
 					udpActive++
+					lBytes := l.txBytes.Load() + l.rxBytes.Load()
+					curUDPBytes += lBytes
 					lastRxNs := l.lastRxNano.Load()
 					// Only count genuinely unacknowledged ack-eliciting packets in flight
 					// (standalone FrameAck/FramePong/MTU probes increment nextPktNum without
@@ -569,38 +736,100 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 					stalledBlackhole := oldestUnackAge >= 2500*time.Millisecond && (lastRxNs == 0 || now.Sub(time.Unix(0, lastRxNs)) >= 2500*time.Millisecond)
 					if noReplyBlackhole || stalledBlackhole || l.ptoBlackholes > 0 {
 						deadUDP = append(deadUDP, l)
+						udpObserved++
+						blackholeCnt++
+						lossyCnt++
+						queuedCnt++
 						continue
 					}
-					if l.cc.LossRate < 0.25 && l.cc.State != CCDrain {
-						severe = false
-						if l.rxBytes.Load() > 0 {
-							udpHealthy++
+
+					g := sess.fabric.GroupFor(l)
+					txLoss := l.cc.EffectiveLoss()
+					rxDec := l.rxDecidedPkts.Load()
+					rxLoss := 0.0
+					if rxDec >= 16 {
+						rxLoss = l.rxLossRate()
+					}
+					biLoss := max(txLoss, rxLoss)
+					qDelay := l.cc.EffectiveQueueDelay()
+					grpDegraded := g != nil && g.Degraded
+					hasSample := l.cc.FastDecided >= 8 || rxDec >= 16 || l.cc.State == CCDrain || grpDegraded
+					if hasSample {
+						udpObserved++
+						if biLoss >= 0.15 || l.cc.State == CCDrain || grpDegraded {
+							lossyCnt++
 						}
+						if l.cc.MinRTT > 0 && qDelay >= max(80*time.Millisecond, l.cc.MinRTT*4/5) {
+							queuedCnt++
+						}
+					}
+					if biLoss >= 0.03 || qDelay >= 40*time.Millisecond {
+						anyMildEvidence = true
+					}
+
+					// Check whether this UDP lane is genuinely healthy while carrying live traffic.
+					recentActivity := (!l.cc.LastSentAt.IsZero() && now.Sub(l.cc.LastSentAt) < 1500*time.Millisecond) ||
+						(lastRxNs != 0 && now.Sub(time.Unix(0, lastRxNs)) < 1500*time.Millisecond)
+					if recentActivity && !grpDegraded && l.cc.State != CCDrain && !l.cc.Quarantined &&
+						biLoss < 0.05 && qDelay < 40*time.Millisecond && (l.cc.LastDelivBW >= 128*1024 || l.rxRateBps() >= 128*1024) {
+						loadedHealthy = true
 					}
 				}
+				sess.streamMu.RLock()
+				hasActiveStreams := len(sess.streams) > 0
+				sess.streamMu.RUnlock()
 				sess.stateMu.Unlock()
-				if tcpLaneID != 0 {
-					degradedTicks = 0
-					backoff = time.Second
-					if udpHealthy >= 1 && !severe {
-						recoveredTicks++
-						if recoveredTicks >= 10 {
-							sess.retireLane(tcpLaneID)
-							recoveredTicks = 0
-						}
-					} else {
-						recoveredTicks = 0
+
+				var udpDeltaBytes, tcpDeltaBytes uint64
+				if curUDPBytes >= prevUDPBytes {
+					udpDeltaBytes = curUDPBytes - prevUDPBytes
+				}
+				if curTCPBytes >= prevTCPBytes {
+					tcpDeltaBytes = curTCPBytes - prevTCPBytes
+				}
+				prevUDPBytes = curUDPBytes
+				prevTCPBytes = curTCPBytes
+				udpRateBps := float64(udpDeltaBytes) / dt
+				tcpRateBps := float64(tcpDeltaBytes) / dt
+
+				if udpDeltaBytes < 16*1024 && tcpLaneID != 0 {
+					// If UDP barely carried bytes in this interval while TCP is active, do not
+					// mistake empty/idle UDP for loaded recovery!
+					loadedHealthy = false
+				}
+
+				mildThrottled := false
+				if hasActiveStreams && udpActive > 0 && anyMildEvidence && udpDeltaBytes > 0 {
+					if ctrl.peakUDPRateBps >= 1500*1024 && udpRateBps < min(ctrl.peakUDPRateBps*0.25, 1500*1024) {
+						mildThrottled = true
 					}
+				}
+
+				snap := tcpRailHealthSnapshot{
+					hasTCP:           tcpLaneID != 0,
+					udpActive:        udpActive,
+					udpBlackholeAll:  udpActive > 0 && blackholeCnt == udpActive,
+					udpAllLossy:      udpObserved > 0 && lossyCnt == udpObserved,
+					udpAllQueued:     hasActiveStreams && udpObserved > 0 && queuedCnt == udpObserved,
+					udpMildThrottled: mildThrottled,
+					udpLoadedHealthy: loadedHealthy,
+					udpDialFailing:   sess.udpDialFailStreak.Load() >= 2,
+					peerQoSHint:      byte(sess.peerQoSHint.Load()),
+					hasActiveStreams: hasActiveStreams,
+					udpRateBps:       udpRateBps,
+					tcpRateBps:       tcpRateBps,
+					tcpUnderperforms: tcpLaneID != 0 && hasActiveStreams && udpActive > 0 && tcpRateBps > 0 && udpRateBps > tcpRateBps*1.5,
+				}
+
+				wantAttach, wantRetire := ctrl.step(now, snap)
+				if wantRetire && tcpLaneID != 0 {
+					sess.retireLane(tcpLaneID)
 					continue
 				}
-				recoveredTicks = 0
-				if udpActive == 0 || severe {
-					degradedTicks++
-				} else {
-					degradedTicks = 0
-				}
-				if degradedTicks >= 2 && (nextTryAt.IsZero() || !now.Before(nextTryAt)) {
+				if wantAttach {
 					if _, err := c.AttachRealityRail(sess, c.RealityAddr); err == nil {
+						ctrl.onAttachSucceeded(now)
+						sess.udpDialFailStreak.Store(0)
 						// Drain completely blackholed UDP lanes so PTO & new streams immediately
 						// flow over the healthy REALITY TLS 1.3 TCP rail instead of stalling.
 						if len(deadUDP) > 0 {
@@ -613,13 +842,9 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 							sess.stateMu.Unlock()
 							sess.wakeTX()
 						}
-						backoff = time.Second
-						nextTryAt = time.Time{}
 					} else {
-						nextTryAt = now.Add(backoff)
-						backoff = min(backoff*2, 16*time.Second)
+						ctrl.onAttachFailed(now)
 					}
-					degradedTicks = 0
 				}
 			}
 		}
