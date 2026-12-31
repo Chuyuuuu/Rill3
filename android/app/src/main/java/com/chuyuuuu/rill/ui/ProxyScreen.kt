@@ -493,8 +493,9 @@ private fun NodeRow(
                 Text(
                     text = buildString {
                         append(config.displayEndpoint())
+                        if (config.entries.size > 1) append(" (+${config.entries.size - 1} 入口)")
                         if (config.alternate.isNotBlank()) append(" + v6")
-                        if (config.reality.isNotBlank()) append(" + REALITY")
+                        if (config.reality.isNotBlank()) append(" + TCP")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,

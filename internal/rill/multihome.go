@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -92,6 +93,132 @@ func ParseInterfaceList(raw string) []string {
 	return out
 }
 
+// MultihomeInterface describes a local routable network interface suitable for desktop/server
+// multi-NIC TrafficSliver-Net lane dispersion (e.g. Ethernet + Wi-Fi, dual WAN, multi-NIC hosts).
+type MultihomeInterface struct {
+	Name  string `json:"name"`
+	Index int    `json:"index"`
+	IPv4  string `json:"ipv4,omitempty"`
+	IPv6  string `json:"ipv6,omitempty"`
+	MTU   int    `json:"mtu,omitempty"`
+}
+
+// Summary formats a compact label such as "en0 · 192.168.1.10" for GUI chips and logs.
+func (m MultihomeInterface) Summary() string {
+	switch {
+	case m.IPv4 != "":
+		return m.Name + " · " + m.IPv4
+	case m.IPv6 != "":
+		return m.Name + " · " + m.IPv6
+	default:
+		return m.Name
+	}
+}
+
+// DiscoverMultihomeInterfaces enumerates active, routable local network interfaces on the host,
+// filtering out loopback, link-local, fake-IP TUN, and common virtual/container bridges so GUI
+// pickers and auto-multihome only propose genuine uplink NICs.
+func DiscoverMultihomeInterfaces() []MultihomeInterface {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	out := make([]MultihomeInterface, 0, 4)
+	for _, ifc := range ifaces {
+		addrs, aerr := ifc.Addrs()
+		if aerr != nil {
+			continue
+		}
+		if mi, ok := filterMultihomeInterface(ifc.Name, ifc.Index, ifc.MTU, ifc.Flags, addrs); ok {
+			out = append(out, mi)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		iV4 := out[i].IPv4 != ""
+		jV4 := out[j].IPv4 != ""
+		if iV4 != jV4 {
+			return iV4
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func filterMultihomeInterface(name string, index, mtu int, flags net.Flags, addrs []net.Addr) (MultihomeInterface, bool) {
+	if flags&net.FlagUp == 0 || flags&net.FlagLoopback != 0 {
+		return MultihomeInterface{}, false
+	}
+	if isVirtualMultihomeIfaceName(name) {
+		return MultihomeInterface{}, false
+	}
+	var v4, v6 string
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+			continue
+		}
+		if isProxyTunReservedAddr(addr) {
+			continue
+		}
+		if addr.Is4() && v4 == "" {
+			v4 = addr.String()
+		} else if addr.Is6() && v6 == "" {
+			v6 = addr.String()
+		}
+	}
+	if v4 == "" && v6 == "" {
+		return MultihomeInterface{}, false
+	}
+	return MultihomeInterface{
+		Name:  name,
+		Index: index,
+		IPv4:  v4,
+		IPv6:  v6,
+		MTU:   mtu,
+	}, true
+}
+
+func isVirtualMultihomeIfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return true
+	}
+	for _, prefix := range []string{
+		"lo", "utun", "awdl", "llw", "anpi", "ap", "bridge", "gif", "stf", "vmenet",
+		"docker", "br-", "veth", "cni", "flannel", "kube", "virbr", "vmnet", "vboxnet",
+		"tailscale", "zt", "wg", "tun", "tap", "clash", "mihomo", "meta", "sing",
+		"wintun", "vethernet", "npcap", "teredo", "isatap", "loopback",
+	} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	for _, sub := range []string{"loopback", "wintun", "vmware", "virtualbox", "hyper-v", "tailscale", "wireguard", "zerotier"} {
+		if strings.Contains(low, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	fakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	rillTunV4    = netip.MustParsePrefix("172.19.0.0/24")
+	rillTunV6    = netip.MustParsePrefix("fdfe:dcba:9876::/48")
+)
+
+func isProxyTunReservedAddr(addr netip.Addr) bool {
+	return fakeIPPrefix.Contains(addr) || rillTunV4.Contains(addr) || rillTunV6.Contains(addr)
+}
+
 type laneDialTarget struct {
 	entryID    uint16
 	ifaceID    uint16
@@ -123,6 +250,17 @@ func (c *Client) effectiveInterfaces() []string {
 		add(name)
 	}
 	add(c.Options.Interface)
+	if len(out) == 1 && strings.EqualFold(out[0], "auto") {
+		discovered := DiscoverMultihomeInterfaces()
+		if len(discovered) < 2 {
+			return nil
+		}
+		autoNames := make([]string, 0, len(discovered))
+		for _, d := range discovered {
+			autoNames = append(autoNames, d.Name)
+		}
+		return autoNames
+	}
 	return out
 }
 

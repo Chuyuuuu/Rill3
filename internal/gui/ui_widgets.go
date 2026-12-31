@@ -391,6 +391,64 @@ func pillButton(gtx layout.Context, th *material.Theme, pal md3Palette, btn *wid
 	})
 }
 
+// md3FilterChip renders a compact Material Design 3 filter chip for selecting local NICs.
+func md3FilterChip(gtx layout.Context, th *material.Theme, pal md3Palette, btn *widget.Clickable, text string, selected bool) layout.Dimensions {
+	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		fg := pal.OnSurfaceVariant
+		bg := pal.DrawerBg
+		if selected {
+			fg = pal.OnPrimaryContainer
+			bg = pal.PrimaryContainer
+		}
+		macro := op.Record(gtx.Ops)
+		dims := layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			if selected {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawVectorIcon(gtx, icoCheck, unit.Dp(14), fg)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return labelSingleLine(gtx, th, text, unit.Sp(12.5), fg, fontMonoMed)
+					}),
+				)
+			}
+			return labelSingleLine(gtx, th, text, unit.Sp(12.5), fg, fontMono)
+		})
+		call := macro.Stop()
+
+		minH := gtx.Dp(32)
+		origH := dims.Size.Y
+		if dims.Size.Y < minH {
+			dims.Size.Y = minH
+		}
+		rad := gtx.Dp(10)
+		rr := clip.UniformRRect(image.Rectangle{Max: dims.Size}, rad)
+		paint.FillShape(gtx.Ops, bg, rr.Op(gtx.Ops))
+		if !selected {
+			inset := gtx.Dp(1)
+			strokeRR := clip.UniformRRect(image.Rect(inset, inset, dims.Size.X-inset, dims.Size.Y-inset), rad-inset)
+			paint.FillShape(gtx.Ops, pal.OutlineVariant, clip.Stroke{Path: strokeRR.Path(gtx.Ops), Width: float32(gtx.Dp(1))}.Op())
+		}
+		if btn.Pressed() {
+			paint.FillShape(gtx.Ops, scaleAlpha(pal.Hover, 1.5), rr.Op(gtx.Ops))
+		} else if btn.Hovered() {
+			paint.FillShape(gtx.Ops, pal.Hover, rr.Op(gtx.Ops))
+		}
+		stack := rr.Push(gtx.Ops)
+		pointer.CursorPointer.Add(gtx.Ops)
+		if dy := (dims.Size.Y - origH) / 2; dy > 0 {
+			off := op.Offset(image.Pt(0, dy)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			off.Pop()
+		} else {
+			call.Add(gtx.Ops)
+		}
+		stack.Pop()
+		return dims
+	})
+}
+
 func iconCircleButton(gtx layout.Context, pal md3Palette, btn *widget.Clickable, kind iconKind, sizeDp unit.Dp, col, hoverBg color.NRGBA) layout.Dimensions {
 	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		box := gtx.Dp(sizeDp)

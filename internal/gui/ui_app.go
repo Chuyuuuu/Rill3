@@ -35,6 +35,7 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
+	"github.com/Chuyuuuu/Rill3/internal/rill"
 	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
@@ -130,27 +131,34 @@ type guiApp struct {
 	clearLogsBtn widget.Clickable
 
 	// Settings view widgets
-	settingsScroll  widget.List
-	pickConfigBtn   widget.Clickable
-	listenEd        widget.Editor
-	listenSynced    string
-	saveListenBtn   widget.Clickable
-	modeSingleBtn   widget.Clickable
-	modeAllBtn      widget.Clickable
-	modeSegAnim     segmentedControlState
-	allowLANSw      animatedSwitch
-	socksOnlySw     animatedSwitch
-	mihomoCompSw    animatedSwitch
-	importClashBtn  widget.Clickable
-	copySubURLBtn   widget.Clickable
-	copyProvURLBtn  widget.Clickable
-	autostartSw     animatedSwitch
-	autostartMu     sync.Mutex
-	autostartOn     bool
-	autostartMethod string
-	checkUpdateBtn  widget.Clickable
-	copyEnvBtn      widget.Clickable
-	copyMihomoBtn   widget.Clickable
+	settingsScroll   widget.List
+	pickConfigBtn    widget.Clickable
+	listenEd         widget.Editor
+	listenSynced     string
+	saveListenBtn    widget.Clickable
+	modeSingleBtn    widget.Clickable
+	modeAllBtn       widget.Clickable
+	modeSegAnim      segmentedControlState
+	allowLANSw       animatedSwitch
+	socksOnlySw      animatedSwitch
+	multihomeSw      animatedSwitch
+	refreshIfacesBtn widget.Clickable
+	ifacesEd         widget.Editor
+	ifacesSynced     string
+	saveIfacesBtn    widget.Clickable
+	ifaceClicks      map[string]*widget.Clickable
+	multihomeBlurTag struct{}
+	mihomoCompSw     animatedSwitch
+	importClashBtn   widget.Clickable
+	copySubURLBtn    widget.Clickable
+	copyProvURLBtn   widget.Clickable
+	autostartSw      animatedSwitch
+	autostartMu      sync.Mutex
+	autostartOn      bool
+	autostartMethod  string
+	checkUpdateBtn   widget.Clickable
+	copyEnvBtn       widget.Clickable
+	copyMihomoBtn    widget.Clickable
 
 	// Update checker state
 	updateOnce    sync.Once
@@ -186,28 +194,36 @@ type guiApp struct {
 	impCancel     context.CancelFunc
 
 	// Edit modal
-	editOldName string
-	editShowAdv bool
-	editAdvBtn  widget.Clickable
-	editElastic bool
-	editElastSw animatedSwitch
-	edName      widget.Editor
-	edServer    widget.Editor
-	edAlternate widget.Editor
-	edReality   widget.Editor
-	edClientKey widget.Editor
-	edServerPub widget.Editor
-	edListen    widget.Editor
-	edSNI       widget.Editor
-	edCover     widget.Editor
-	edTcpRail   widget.Editor
-	edStealth   widget.Editor
-	edLanes     widget.Editor
-	edInitial   widget.Editor
-	edMax       widget.Editor
-	edTarget    widget.Editor
-	edPSK       widget.Editor
-	edIdentity  widget.Editor
+	editOldName  string
+	editBaseCfg  *rill.ClientConfig
+	editShowAdv  bool
+	editAdvBtn   widget.Clickable
+	editElastic  bool
+	editElastSw  animatedSwitch
+	editInsecure bool
+	editInsecSw  animatedSwitch
+	edName       widget.Editor
+	edServer     widget.Editor
+	edAlternate  widget.Editor
+	edReality    widget.Editor
+	edEntries    widget.Editor
+	edClientKey  widget.Editor
+	edServerPub  widget.Editor
+	edListen     widget.Editor
+	edSNI        widget.Editor
+	edCover      widget.Editor
+	edTcpRail    widget.Editor
+	edStealth    widget.Editor
+	edSplit      widget.Editor
+	edLanes      widget.Editor
+	edInitial    widget.Editor
+	edMax        widget.Editor
+	edTarget     widget.Editor
+	edMasquePath widget.Editor
+	edIfaces     widget.Editor
+	edCAFile     widget.Editor
+	edPSK        widget.Editor
+	edIdentity   widget.Editor
 
 	// Export modal
 	exportTitle string
@@ -274,6 +290,8 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	g.modalScroll.Axis = layout.Vertical
 	g.listenEd.SingleLine = true
 	g.listenEd.Submit = true
+	g.ifacesEd.SingleLine = true
+	g.ifacesEd.Submit = true
 	g.impNameEd.SingleLine = true
 	g.impSubURLEd.SingleLine = true
 	g.impSubURLEd.Submit = true
@@ -282,10 +300,11 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	g.pathEd.SingleLine = true
 	g.pathEd.Submit = true
 	for _, ed := range []*widget.Editor{
-		&g.edName, &g.edServer, &g.edAlternate, &g.edReality,
+		&g.edName, &g.edServer, &g.edAlternate, &g.edReality, &g.edEntries,
 		&g.edClientKey, &g.edServerPub, &g.edListen, &g.edSNI,
-		&g.edCover, &g.edTcpRail, &g.edStealth, &g.edLanes,
-		&g.edInitial, &g.edMax, &g.edTarget, &g.edPSK, &g.edIdentity,
+		&g.edCover, &g.edTcpRail, &g.edStealth, &g.edSplit, &g.edLanes,
+		&g.edInitial, &g.edMax, &g.edTarget, &g.edMasquePath, &g.edIfaces,
+		&g.edCAFile, &g.edPSK, &g.edIdentity,
 	} {
 		ed.SingleLine = true
 	}
@@ -639,7 +658,7 @@ func (g *guiApp) switchTab(next uiTab) {
 	}
 	g.tab = next
 	g.tabAnim.SetImmediate(0)
-	g.resetEditorAnims(&g.listenEd)
+	g.resetEditorAnims(&g.listenEd, &g.ifacesEd)
 	if next == tabTraffic {
 		g.trafficHoverIdx = -1
 		g.trafficAnim.SetImmediate(0)
@@ -694,6 +713,18 @@ func (g *guiApp) getNodeWidgets(name string) *nodeRowWidgets {
 		g.nodeClicks[name] = w
 	}
 	return w
+}
+
+func (g *guiApp) getIfaceBtn(name string) *widget.Clickable {
+	if g.ifaceClicks == nil {
+		g.ifaceClicks = make(map[string]*widget.Clickable)
+	}
+	b, ok := g.ifaceClicks[name]
+	if !ok {
+		b = &widget.Clickable{}
+		g.ifaceClicks[name] = b
+	}
+	return b
 }
 
 func (g *guiApp) loop(w *app.Window) error {
@@ -796,6 +827,7 @@ func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 		g.switchTab(tabSettings)
 		go func() {
 			g.refreshAutostartCache()
+			g.mgr.RefreshLocalInterfaces()
 			g.invalidate()
 		}()
 	}
@@ -953,6 +985,44 @@ func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 	if g.socksOnlySw.btn.Clicked(gtx) {
 		next := state.Settings
 		next.SocksOnly = !next.SocksOnly
+		go g.applySettings(next)
+	}
+
+	if g.multihomeSw.btn.Clicked(gtx) {
+		next := state.Settings
+		next.Multihome = !next.Multihome
+		go g.applySettings(next)
+	}
+	if g.refreshIfacesBtn.Clicked(gtx) {
+		go func() {
+			ifaces := g.mgr.RefreshLocalInterfaces()
+			g.showSnack(fmt.Sprintf("检测到 %d 张可用网卡", len(ifaces)))
+		}()
+	}
+	curIfacesText := strings.Join(state.Settings.Interfaces, ",")
+	if curIfacesText != g.ifacesSynced && !gtx.Focused(&g.ifacesEd) {
+		g.ifacesEd.SetText(curIfacesText)
+		g.ifacesSynced = curIfacesText
+	}
+	submitIfaces := g.saveIfacesBtn.Clicked(gtx)
+	for {
+		ev, ok := g.ifacesEd.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSub := ev.(widget.SubmitEvent); isSub {
+			submitIfaces = true
+		}
+	}
+	if submitIfaces {
+		gtx.Execute(key.FocusCmd{Tag: nil})
+		parsed := rill.ParseInterfaceList(g.ifacesEd.Text())
+		next := state.Settings
+		next.Interfaces = parsed
+		if len(parsed) > 0 {
+			next.Multihome = true
+		}
+		g.ifacesSynced = strings.Join(parsed, ",")
 		go g.applySettings(next)
 	}
 

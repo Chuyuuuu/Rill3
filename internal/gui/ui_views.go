@@ -16,6 +16,7 @@ import (
 	"gioui.org/op/paint"
 	"gioui.org/unit"
 
+	"github.com/Chuyuuuu/Rill3/internal/rill"
 	"github.com/Chuyuuuu/Rill3/internal/update"
 )
 
@@ -327,6 +328,15 @@ func (g *guiApp) layoutNodeRow(gtx layout.Context, state stateResponse, n nodeVi
 			if ep == "" {
 				ep = n.Config.Reality
 			}
+			if ep == "" && len(n.Config.Entries) > 0 {
+				ep = n.Config.Entries[0].Server
+				if ep == "" {
+					ep = n.Config.Entries[0].Reality
+				}
+			}
+			if len(n.Config.Entries) > 1 {
+				ep = fmt.Sprintf("%s (+%d 入口)", ep, len(n.Config.Entries)-1)
+			}
 			if n.Running && n.ListenAddr != "" && state.Settings.Mode == "all" {
 				ep = fmt.Sprintf("%s  ->  %s", ep, n.ListenAddr)
 			}
@@ -431,7 +441,7 @@ func (g *guiApp) layoutLogsTab(gtx layout.Context) layout.Dimensions {
 }
 
 func (g *guiApp) layoutSettingsTab(gtx layout.Context, state stateResponse) layout.Dimensions {
-	return md3List(gtx, g.th, g.pal, &g.settingsScroll, g.scrollState(&g.settingsScroll), 6, func(gtx layout.Context, idx int) layout.Dimensions {
+	return md3List(gtx, g.th, g.pal, &g.settingsScroll, g.scrollState(&g.settingsScroll), 8, func(gtx layout.Context, idx int) layout.Dimensions {
 		switch idx {
 		case 0:
 			return layout.Inset{Bottom: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -441,11 +451,17 @@ func (g *guiApp) layoutSettingsTab(gtx layout.Context, state stateResponse) layo
 			return g.layoutSettingsCard(gtx, state)
 		case 2:
 			return layout.Inset{Top: unit.Dp(26), Bottom: unit.Dp(10), Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return labelSingleLine(gtx, g.th, "Mihomo 与后台常驻", unit.Sp(14), g.pal.OnSurfaceVariant, fontMedium)
+				return labelSingleLine(gtx, g.th, "多网卡聚合 (Multihoming)", unit.Sp(14), g.pal.OnSurfaceVariant, fontMedium)
 			})
 		case 3:
-			return g.layoutMihomoCard(gtx, state)
+			return g.layoutMultihomeCard(gtx, state)
 		case 4:
+			return layout.Inset{Top: unit.Dp(26), Bottom: unit.Dp(10), Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return labelSingleLine(gtx, g.th, "Mihomo 与后台常驻", unit.Sp(14), g.pal.OnSurfaceVariant, fontMedium)
+			})
+		case 5:
+			return g.layoutMihomoCard(gtx, state)
+		case 6:
 			return layout.Inset{Top: unit.Dp(26), Bottom: unit.Dp(10), Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -586,6 +602,158 @@ func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) lay
 			})),
 		)
 	})
+}
+
+func (g *guiApp) layoutMultihomeCard(gtx layout.Context, state stateResponse) layout.Dimensions {
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: &g.multihomeBlurTag,
+			Kinds:  pointer.Press,
+		})
+		if !ok {
+			break
+		}
+		if pe, ok := ev.(pointer.Event); ok && pe.Kind == pointer.Press {
+			gtx.Execute(key.FocusCmd{Tag: nil})
+		}
+	}
+
+	selectedSet := make(map[string]bool, len(state.Settings.Interfaces))
+	for _, name := range state.Settings.Interfaces {
+		selectedSet[name] = true
+	}
+
+	statusDesc := "将加密车道并发分散到本机多张物理网卡（如以太网 + Wi-Fi / 多网口主机），按网卡独立调度与隔离拥塞组"
+	if state.Settings.Multihome {
+		switch {
+		case len(state.Settings.Interfaces) > 0:
+			statusDesc = fmt.Sprintf("已启用 · 绑定 %d 张网卡（%s）", len(state.Settings.Interfaces), joinIfaces(state.Settings.Interfaces))
+		case len(state.LocalInterfaces) >= 2:
+			statusDesc = fmt.Sprintf("已启用 · 自动使用检测到的 %d 张物理网卡", len(state.LocalInterfaces))
+		default:
+			statusDesc = fmt.Sprintf("已启用（自动模式）· 当前仅检测到 %d 张物理网卡，可点击下方或手动填写", len(state.LocalInterfaces))
+		}
+	}
+
+	// Process clicks on discovered NIC chips before layout so toggle feedback is immediate.
+	for _, nic := range state.LocalInterfaces {
+		btn := g.getIfaceBtn(nic.Name)
+		if btn.Clicked(gtx) {
+			next := state.Settings
+			if selectedSet[nic.Name] {
+				filtered := make([]string, 0, len(next.Interfaces))
+				for _, existing := range next.Interfaces {
+					if existing != nic.Name {
+						filtered = append(filtered, existing)
+					}
+				}
+				next.Interfaces = filtered
+			} else {
+				next.Interfaces = append(append([]string(nil), next.Interfaces...), nic.Name)
+				next.Multihome = true
+			}
+			g.ifacesSynced = joinIfaces(next.Interfaces)
+			g.ifacesEd.SetText(g.ifacesSynced)
+			go g.applySettings(next)
+		}
+	}
+
+	return roundedCardSurface(gtx, unit.Dp(24), g.pal.Surface, &g.multihomeBlurTag, true, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(g.settingRowWidget("开启多网卡并发", statusDesc, func(gtx layout.Context) layout.Dimensions {
+				return md3AnimatedSwitch(gtx, g.pal, &g.multihomeSw, state.Settings.Multihome)
+			})),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
+
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(16), Bottom: unit.Dp(16), Left: unit.Dp(22), Right: unit.Dp(22)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return labelSingleLine(gtx, g.th, "本机可用网卡", unit.Sp(14.5), g.pal.OnSurface, fontMedium)
+										}),
+										layout.Rigid(layout.Spacer{Height: unit.Dp(3)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return labelText(gtx, g.th, "点击网卡勾选/取消；全部不选且开启开关时自动并发全部物理网卡", unit.Sp(12.5), g.pal.OnSurfaceVariant, fontRegular)
+										}),
+									)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return pillButton(gtx, g.th, g.pal, &g.refreshIfacesBtn, "刷新网卡", g.pal.Surface, g.pal.Primary, unit.Dp(12), unit.Dp(34))
+								}),
+							)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if len(state.LocalInterfaces) == 0 {
+								return labelText(gtx, g.th, "未检测到可用物理网卡，可在下方手动输入网卡名", unit.Sp(12.5), g.pal.OnSurfaceVariant, fontRegular)
+							}
+							return g.layoutIfaceChipsWrap(gtx, state.LocalInterfaces, selectedSet)
+						}),
+					)
+				})
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
+
+			layout.Rigid(g.settingRowWidget("自定义出口网卡", "支持逗号分隔多个网卡名（留空即自动模式，节点级配置优先）", func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						gtx.Constraints.Min.X = gtx.Dp(196)
+						gtx.Constraints.Max.X = gtx.Dp(196)
+						return md3EditorField(gtx, g.th, g.pal, &g.ifacesEd, g.editorState(&g.ifacesEd), "en0,en7 或 eth0,eth1", true, unit.Dp(38))
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return pillButton(gtx, g.th, g.pal, &g.saveIfacesBtn, "保存", g.pal.Surface, g.pal.Primary, unit.Dp(12), unit.Dp(36))
+					}),
+				)
+			})),
+		)
+	})
+}
+
+func (g *guiApp) layoutIfaceChipsWrap(gtx layout.Context, ifaces []rill.MultihomeInterface, selected map[string]bool) layout.Dimensions {
+	const maxPerRow = 3
+	rows := make([]layout.FlexChild, 0, (len(ifaces)+maxPerRow-1)/maxPerRow*2)
+	for start := 0; start < len(ifaces); start += maxPerRow {
+		end := start + maxPerRow
+		if end > len(ifaces) {
+			end = len(ifaces)
+		}
+		slice := ifaces[start:end]
+		if start > 0 {
+			rows = append(rows, layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout))
+		}
+		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			cols := make([]layout.FlexChild, 0, len(slice)*2)
+			for i, nic := range slice {
+				n := nic
+				if i > 0 {
+					cols = append(cols, layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout))
+				}
+				cols = append(cols, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return md3FilterChip(gtx, g.th, g.pal, g.getIfaceBtn(n.Name), n.Summary(), selected[n.Name])
+				}))
+			}
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cols...)
+		}))
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+}
+
+func joinIfaces(list []string) string {
+	out := ""
+	for i, s := range list {
+		if i > 0 {
+			out += ","
+		}
+		out += s
+	}
+	return out
 }
 
 func (g *guiApp) layoutMihomoCard(gtx layout.Context, state stateResponse) layout.Dimensions {

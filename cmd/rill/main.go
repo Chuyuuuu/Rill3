@@ -70,7 +70,7 @@ func main() {
 		fs.StringVar(&realityAddr, "reality", "", "optional REALITY/HTTP2 TLS 1.3 TCP server endpoint")
 		fs.StringVar(&tcpRail, "tcp-rail", "auto", "TCP rail mode when -reality is set: off, auto, or always")
 		fs.StringVar(&iface, "interface", "", "bind outbound sockets to a network interface")
-		fs.StringVar(&ifacesSpec, "interfaces", "", "comma-separated egress interfaces for multihoming (e.g. en0,pdp_ip0)")
+		fs.StringVar(&ifacesSpec, "interfaces", "", "comma-separated egress interfaces for multihoming, or 'auto' to use all active physical NICs (e.g. auto, en0,en7, eth0,eth1)")
 		fs.StringVar(&masquePath, "masque-path", "", "optional explicit HTTP/3 MASQUE / HTTP/2 HTTPT secret URL path")
 		fs.StringVar(&caFile, "ca", "", "optional custom root CA PEM file for -cover masque TLS verification")
 		fs.BoolVar(&tlsInsecure, "tls-insecure", false, "skip X.509 CA verification in -cover masque (mutual Ed25519 pinning still enforced)")

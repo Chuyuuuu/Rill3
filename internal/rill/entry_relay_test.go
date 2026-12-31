@@ -503,3 +503,51 @@ func TestClientURI_MultiEntry_Masque_Multihome_RoundTrip(t *testing.T) {
 		t.Fatalf("entries mismatch: %+v", got.Entries)
 	}
 }
+
+func TestDiscoverMultihomeInterfaces_Filtering(t *testing.T) {
+	mkAddr := func(cidr string) net.Addr {
+		ip, ipNet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ipNet.IP = ip
+		return ipNet
+	}
+	up := net.FlagUp | net.FlagBroadcast | net.FlagMulticast
+
+	// Physical Ethernet + Wi-Fi + PPPoE uplinks must be accepted.
+	if mi, ok := filterMultihomeInterface("en0", 4, 1500, up, []net.Addr{mkAddr("192.168.1.10/24"), mkAddr("fe80::1/64")}); !ok || mi.IPv4 != "192.168.1.10" || mi.IPv6 != "" {
+		t.Fatalf("expected en0 accepted with IPv4 only (ignoring fe80::), got ok=%v mi=%+v", ok, mi)
+	}
+	if mi, ok := filterMultihomeInterface("Ethernet 2", 9, 1500, up, []net.Addr{mkAddr("10.0.2.5/24"), mkAddr("2001:db8::5/64")}); !ok || mi.IPv4 != "10.0.2.5" || mi.IPv6 != "2001:db8::5" {
+		t.Fatalf("expected Windows Ethernet 2 accepted, got ok=%v mi=%+v", ok, mi)
+	}
+	if mi, ok := filterMultihomeInterface("ppp0", 12, 1492, net.FlagUp|net.FlagPointToPoint, []net.Addr{mkAddr("203.0.113.8/32")}); !ok || mi.IPv4 != "203.0.113.8" {
+		t.Fatalf("expected PPPoE ppp0 accepted, got ok=%v mi=%+v", ok, mi)
+	}
+
+	// Loopback, TUN, Docker, fake-IP, and link-local-only interfaces must be excluded.
+	rejected := []struct {
+		name  string
+		flags net.Flags
+		addrs []net.Addr
+	}{
+		{"lo0", net.FlagUp | net.FlagLoopback, []net.Addr{mkAddr("127.0.0.1/8")}},
+		{"utun4", net.FlagUp | net.FlagPointToPoint, []net.Addr{mkAddr("198.18.0.1/16")}},
+		{"docker0", up, []net.Addr{mkAddr("172.17.0.1/16")}},
+		{"veth9a3f", up, []net.Addr{mkAddr("10.244.0.2/24")}},
+		{"awdl0", up, []net.Addr{mkAddr("fe80::1/64")}},
+		{"Wintun Userspace Tunnel", up, []net.Addr{mkAddr("172.19.0.1/30")}},
+		{"eth1", up, []net.Addr{mkAddr("169.254.10.2/16")}},
+		{"eth2", net.FlagBroadcast, []net.Addr{mkAddr("192.168.5.5/24")}}, // down
+		{"eth3", up, []net.Addr{mkAddr("198.18.0.1/16")}},               // fake-ip TUN range
+	}
+	for _, tc := range rejected {
+		if mi, ok := filterMultihomeInterface(tc.name, 1, 1500, tc.flags, tc.addrs); ok {
+			t.Fatalf("expected %s to be filtered out, got %+v", tc.name, mi)
+		}
+	}
+
+	// Host discovery must succeed without panicking.
+	_ = DiscoverMultihomeInterfaces()
+}

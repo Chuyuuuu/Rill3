@@ -154,7 +154,7 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.BoolVar(&b.strictOpen, "strict-open", false, "wait for upstream connect confirmation before proxy reply (default; overrides -fast-open)")
 	fs.DurationVar(&b.rotate, "rotate", 0, "optional proactive staggered lane rotation interval (e.g. 30s)")
 	fs.StringVar(&b.iface, "interface", "", "bind outbound sockets to a specific network interface")
-	fs.StringVar(&b.ifaces, "interfaces", "", "comma-separated egress interfaces for multihoming (e.g. en0,pdp_ip0)")
+	fs.StringVar(&b.ifaces, "interfaces", "", "comma-separated egress interfaces for multihoming, or 'auto' to use all active physical NICs (e.g. auto, en0,en7, eth0,eth1)")
 	fs.BoolVar(&b.stats, "stats", false, "print periodic transport stats")
 	fs.BoolVar(&b.noUpdateCheck, "no-update-check", false, "skip automatic GitHub Release update check on startup")
 }

@@ -105,6 +105,13 @@ fun SettingsScreen(
                     onCheckedChange = { onUpdateSettings(settings.copy(enableIpv6 = it), true) },
                 )
                 GroupDivider()
+                SettingsSwitchRow(
+                    title = "Wi-Fi + 5G 并发多宿主 (Multihoming)",
+                    subtitle = "免 Root 通过 Network.bindSocket 同时在 Wi-Fi 与蜂窝网络分发加密车道，提升多路径冗余与隔离度",
+                    checked = settings.enableMultihome,
+                    onCheckedChange = { onUpdateSettings(settings.copy(enableMultihome = it), true) },
+                )
+                GroupDivider()
                 SettingsClickRow(
                     title = "TUN MTU",
                     subtitle = "${settings.mtu} 字节",

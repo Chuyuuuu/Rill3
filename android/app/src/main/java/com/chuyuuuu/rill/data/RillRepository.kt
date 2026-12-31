@@ -108,8 +108,8 @@ class RillRepository(private val appContext: Context) {
             postMessage("节点名称不能为空")
             return false
         }
-        if (cfg.server.isBlank() && cfg.reality.isBlank()) {
-            postMessage("请填写服务器地址或 REALITY 地址")
+        if (cfg.server.isBlank() && cfg.reality.isBlank() && cfg.entries.none { it.server.isNotBlank() || it.reality.isNotBlank() }) {
+            postMessage("请填写服务器地址、REALITY 地址或至少一个多入口节点")
             return false
         }
         val cur = _bundle.value

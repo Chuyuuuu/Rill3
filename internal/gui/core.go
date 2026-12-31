@@ -127,32 +127,35 @@ type probeResult struct {
 }
 
 type AppSettings struct {
-	Listen          string `json:"listen"`
-	AllowLAN        bool   `json:"allow_lan"`
-	SocksOnly       bool   `json:"socks_only"`
-	Mode            string `json:"mode"` // "single" or "all"
-	MihomoCompanion bool   `json:"mihomo_companion,omitempty"`
-	MihomoSubAddr   string `json:"mihomo_sub_addr,omitempty"`
-	SilentStart     bool   `json:"silent_start,omitempty"`
+	Listen          string   `json:"listen"`
+	AllowLAN        bool     `json:"allow_lan"`
+	SocksOnly       bool     `json:"socks_only"`
+	Mode            string   `json:"mode"` // "single" or "all"
+	Multihome       bool     `json:"multihome,omitempty"`
+	Interfaces      []string `json:"interfaces,omitempty"`
+	MihomoCompanion bool     `json:"mihomo_companion,omitempty"`
+	MihomoSubAddr   string   `json:"mihomo_sub_addr,omitempty"`
+	SilentStart     bool     `json:"silent_start,omitempty"`
 }
 
 type AppManager struct {
-	mu          sync.Mutex
+	mu            sync.Mutex
 	configPath    string
 	bundle        rill.ClientBundle
 	settings      AppSettings
+	localIfaces   []rill.MultihomeInterface
 	darkTheme     *bool
 	ignoredUpdate string
 	connected     bool
-	sysProxyOn  bool
-	sysProxyErr string
-	mihomoSub   *mihomoSubServer
-	runners     map[string]*runningNode
-	probes      map[string]probeResult
-	history     []ratePoint
-	lastTxBytes uint64
-	lastRxBytes uint64
-	lastSample  time.Time
+	sysProxyOn    bool
+	sysProxyErr   string
+	mihomoSub     *mihomoSubServer
+	runners       map[string]*runningNode
+	probes        map[string]probeResult
+	history       []ratePoint
+	lastTxBytes   uint64
+	lastRxBytes   uint64
+	lastSample    time.Time
 	downMbps      float64
 	upMbps        float64
 	traffic       *trafficStore
@@ -163,12 +166,13 @@ type AppManager struct {
 
 func newAppManager(cfgPath string, settings AppSettings, logs *logBuffer) *AppManager {
 	m := &AppManager{
-		configPath: cfgPath,
-		settings:   settings,
-		runners:    make(map[string]*runningNode),
-		probes:     make(map[string]probeResult),
-		traffic:    loadTrafficStore(trafficStatsFilePath()),
-		logs:       logs,
+		configPath:  cfgPath,
+		settings:    settings,
+		localIfaces: rill.DiscoverMultihomeInterfaces(),
+		runners:     make(map[string]*runningNode),
+		probes:      make(map[string]probeResult),
+		traffic:     loadTrafficStore(trafficStatsFilePath()),
+		logs:        logs,
 		bundle: rill.ClientBundle{
 			Nodes: make(map[string]rill.ClientConfig),
 		},
@@ -406,13 +410,45 @@ func (m *AppManager) savePrefsLocked() {
 	})
 }
 
+func (m *AppManager) RefreshLocalInterfaces() []rill.MultihomeInterface {
+	found := rill.DiscoverMultihomeInterfaces()
+	m.mu.Lock()
+	m.localIfaces = found
+	m.mu.Unlock()
+	m.notifyChange()
+	return found
+}
+
+func resolveEffectiveInterfaces(cfg rill.ClientConfig, settings AppSettings) []string {
+	if len(cfg.Interfaces) > 0 || strings.TrimSpace(cfg.Interface) != "" {
+		return cfg.Interfaces
+	}
+	if !settings.Multihome {
+		return nil
+	}
+	var cleaned []string
+	seen := make(map[string]struct{}, len(settings.Interfaces))
+	for _, raw := range settings.Interfaces {
+		for _, name := range rill.ParseInterfaceList(raw) {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				cleaned = append(cleaned, name)
+			}
+		}
+	}
+	if len(cleaned) > 0 {
+		return cleaned
+	}
+	return []string{"auto"}
+}
+
 func validateBundle(b rill.ClientBundle) error {
 	if len(b.Nodes) == 0 {
 		return fmt.Errorf("配置文件中没有有效节点")
 	}
 	for name, cfg := range b.Nodes {
-		if strings.TrimSpace(cfg.Server) == "" && strings.TrimSpace(cfg.Reality) == "" {
-			return fmt.Errorf("节点 %s 缺少 server 或 reality 地址", name)
+		if strings.TrimSpace(cfg.Server) == "" && strings.TrimSpace(cfg.Reality) == "" && len(cfg.Entries) == 0 {
+			return fmt.Errorf("节点 %s 缺少 server / reality / entries 地址", name)
 		}
 		if _, err := rill.BuildClientIdentity(cfg); err != nil {
 			return fmt.Errorf("节点 %s 密钥无效: %w", name, err)
@@ -514,7 +550,7 @@ func (m *AppManager) ApplyConfigJSON(filename, content string) (string, error) {
 	return dst, nil
 }
 
-func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverride string, allowLAN, socksOnly bool) (*runningNode, error) {
+func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverride string, allowLAN, socksOnly bool, globalIfaces []string) (*runningNode, error) {
 	applyDefaults(&cfg)
 	if listenOverride != "" {
 		cfg.Listen = listenOverride
@@ -617,7 +653,7 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 			CAFile:          cfg.CAFile,
 			Stats:           false,
 			Interface:       cfg.Interface,
-			Interfaces:      cfg.Interfaces,
+			Interfaces:      globalIfaces,
 			ServerPorts:     parsedPorts,
 		},
 	}
@@ -705,7 +741,8 @@ func (m *AppManager) Connect(nodeName, mode string) error {
 		for _, name := range names {
 			cfg := m.bundle.Nodes[name]
 			listen := listenMap[name]
-			rn, err := m.startRunner(name, cfg, listen, m.settings.AllowLAN, m.settings.SocksOnly)
+			effIfaces := resolveEffectiveInterfaces(cfg, m.settings)
+			rn, err := m.startRunner(name, cfg, listen, m.settings.AllowLAN, m.settings.SocksOnly, effIfaces)
 			if err != nil {
 				m.stopAllLocked(true)
 				m.mu.Unlock()
@@ -723,7 +760,8 @@ func (m *AppManager) Connect(nodeName, mode string) error {
 		if listen == "" {
 			listen = "127.0.0.1:18780"
 		}
-		rn, err := m.startRunner(name, cfg, listen, m.settings.AllowLAN, m.settings.SocksOnly)
+		effIfaces := resolveEffectiveInterfaces(cfg, m.settings)
+		rn, err := m.startRunner(name, cfg, listen, m.settings.AllowLAN, m.settings.SocksOnly, effIfaces)
 		if err != nil {
 			m.stopAllLocked(true)
 			m.mu.Unlock()
@@ -790,8 +828,8 @@ func (m *AppManager) SaveNode(oldName, name string, cfg rill.ClientConfig) error
 	if name == "" {
 		return fmt.Errorf("节点名称不能为空")
 	}
-	if strings.TrimSpace(cfg.Server) == "" && strings.TrimSpace(cfg.Reality) == "" {
-		return fmt.Errorf("请填写服务器地址或 REALITY 地址")
+	if strings.TrimSpace(cfg.Server) == "" && strings.TrimSpace(cfg.Reality) == "" && len(cfg.Entries) == 0 {
+		return fmt.Errorf("请填写服务器地址、REALITY 地址或多入口列表")
 	}
 	if _, err := rill.BuildClientIdentity(cfg); err != nil {
 		return fmt.Errorf("密钥配置无效: %w", err)
@@ -959,6 +997,7 @@ func (m *AppManager) ProbeNode(name string) probeResult {
 	m.mu.Lock()
 	cfg, ok := m.bundle.Nodes[name]
 	existing := m.runners[name]
+	settings := m.settings
 	m.mu.Unlock()
 	if !ok {
 		return probeResult{OK: false, Error: "node not found", TestedAt: time.Now().Unix()}
@@ -969,7 +1008,8 @@ func (m *AppManager) ProbeNode(name string) probeResult {
 	if existing != nil {
 		proxyAddr = existing.listen
 	} else {
-		rn, err := m.startRunner(name+"-probe", cfg, "127.0.0.1:0", false, false)
+		effIfaces := resolveEffectiveInterfaces(cfg, settings)
+		rn, err := m.startRunner(name+"-probe", cfg, "127.0.0.1:0", false, false, effIfaces)
 		if err != nil {
 			res := probeResult{OK: false, Error: err.Error(), TestedAt: time.Now().Unix()}
 			m.mu.Lock()
@@ -1052,25 +1092,26 @@ type nodeView struct {
 }
 
 type stateResponse struct {
-	Version        string               `json:"version"`
-	OS             string               `json:"os"`
-	Arch           string               `json:"arch"`
-	ConfigPath     string               `json:"config_path"`
-	Connected      bool                 `json:"connected"`
-	ActiveNode     string               `json:"active_node"`
-	ActiveListen   string               `json:"active_listen"`
-	SysProxyOn     bool                 `json:"sys_proxy_on"`
-	SysProxyNote   string               `json:"sys_proxy_note"`
-	SysProxyErr    string               `json:"sys_proxy_err,omitempty"`
-	MihomoSubOn    bool                 `json:"mihomo_sub_on"`
-	MihomoSubURL   string               `json:"mihomo_sub_url"`
-	MihomoProvURL  string               `json:"mihomo_prov_url"`
-	Settings       AppSettings          `json:"settings"`
-	DownMbps       float64              `json:"down_mbps"`
-	UpMbps         float64              `json:"up_mbps"`
-	History        []ratePoint          `json:"history"`
-	PrimaryStats   rill.ClientTelemetry `json:"primary_stats"`
-	Nodes          []nodeView           `json:"nodes"`
+	Version         string                    `json:"version"`
+	OS              string                    `json:"os"`
+	Arch            string                    `json:"arch"`
+	ConfigPath      string                    `json:"config_path"`
+	Connected       bool                      `json:"connected"`
+	ActiveNode      string                    `json:"active_node"`
+	ActiveListen    string                    `json:"active_listen"`
+	SysProxyOn      bool                      `json:"sys_proxy_on"`
+	SysProxyNote    string                    `json:"sys_proxy_note"`
+	SysProxyErr     string                    `json:"sys_proxy_err,omitempty"`
+	MihomoSubOn     bool                      `json:"mihomo_sub_on"`
+	MihomoSubURL    string                    `json:"mihomo_sub_url"`
+	MihomoProvURL   string                    `json:"mihomo_prov_url"`
+	Settings        AppSettings               `json:"settings"`
+	LocalInterfaces []rill.MultihomeInterface `json:"local_interfaces,omitempty"`
+	DownMbps        float64                   `json:"down_mbps"`
+	UpMbps          float64                   `json:"up_mbps"`
+	History         []ratePoint               `json:"history"`
+	PrimaryStats    rill.ClientTelemetry      `json:"primary_stats"`
+	Nodes           []nodeView                `json:"nodes"`
 }
 
 func (m *AppManager) BuildState() stateResponse {
@@ -1117,26 +1158,30 @@ func (m *AppManager) BuildState() stateResponse {
 		subOn = true
 	}
 
+	localIfs := make([]rill.MultihomeInterface, len(m.localIfaces))
+	copy(localIfs, m.localIfaces)
+
 	return stateResponse{
-		Version:       appVersion,
-		OS:            runtime.GOOS,
-		Arch:          runtime.GOARCH,
-		ConfigPath:    m.configPath,
-		Connected:     m.connected,
-		ActiveNode:    m.bundle.Active,
-		ActiveListen:  activeListen,
-		SysProxyOn:    m.sysProxyOn,
-		SysProxyNote:  systemProxyPlatformNote(),
-		SysProxyErr:   m.sysProxyErr,
-		MihomoSubOn:   subOn,
-		MihomoSubURL:  fmt.Sprintf("http://%s/sub/mihomo.yaml", subAddr),
-		MihomoProvURL: fmt.Sprintf("http://%s/sub/providers.yaml", subAddr),
-		Settings:      m.settings,
-		DownMbps:     m.downMbps,
-		UpMbps:       m.upMbps,
-		History:      hist,
-		PrimaryStats: primaryStats,
-		Nodes:        nodes,
+		Version:         appVersion,
+		OS:              runtime.GOOS,
+		Arch:            runtime.GOARCH,
+		ConfigPath:      m.configPath,
+		Connected:       m.connected,
+		ActiveNode:      m.bundle.Active,
+		ActiveListen:    activeListen,
+		SysProxyOn:      m.sysProxyOn,
+		SysProxyNote:    systemProxyPlatformNote(),
+		SysProxyErr:     m.sysProxyErr,
+		MihomoSubOn:     subOn,
+		MihomoSubURL:    fmt.Sprintf("http://%s/sub/mihomo.yaml", subAddr),
+		MihomoProvURL:   fmt.Sprintf("http://%s/sub/providers.yaml", subAddr),
+		Settings:        m.settings,
+		LocalInterfaces: localIfs,
+		DownMbps:        m.downMbps,
+		UpMbps:          m.upMbps,
+		History:         hist,
+		PrimaryStats:    primaryStats,
+		Nodes:           nodes,
 	}
 }
 
@@ -1347,7 +1392,7 @@ func (m *AppManager) importPayloadLocked(raw, customName string, allowBase64 boo
 		if err := json.Unmarshal([]byte(raw), &bundle); err == nil && len(bundle.Nodes) > 0 {
 			var added []string
 			for k, v := range bundle.Nodes {
-				if strings.TrimSpace(v.Server) == "" && strings.TrimSpace(v.Reality) == "" {
+				if strings.TrimSpace(v.Server) == "" && strings.TrimSpace(v.Reality) == "" && len(v.Entries) == 0 {
 					return nil, fmt.Errorf("节点 %s 缺少服务器地址", k)
 				}
 				if _, ierr := rill.BuildClientIdentity(v); ierr != nil {
@@ -1379,8 +1424,8 @@ func (m *AppManager) importPayloadLocked(raw, customName string, allowBase64 boo
 		if err := json.Unmarshal([]byte(raw), &single); err != nil {
 			return nil, fmt.Errorf("JSON 解析失败: %w", err)
 		}
-		if strings.TrimSpace(single.Server) == "" && strings.TrimSpace(single.Reality) == "" {
-			return nil, fmt.Errorf("JSON 配置缺少 server 或 reality 地址")
+		if strings.TrimSpace(single.Server) == "" && strings.TrimSpace(single.Reality) == "" && len(single.Entries) == 0 {
+			return nil, fmt.Errorf("JSON 配置缺少 server / reality / entries 地址")
 		}
 		if _, err := rill.BuildClientIdentity(single); err != nil {
 			return nil, fmt.Errorf("密钥无效: %w", err)
@@ -1433,7 +1478,7 @@ func (m *AppManager) importPayloadLocked(raw, customName string, allowBase64 boo
 		batchUsed := make(map[string]bool, len(items))
 		parsed := make([]parsedItem, 0, len(items))
 		for i, item := range items {
-			if strings.TrimSpace(item.Server) == "" && strings.TrimSpace(item.Reality) == "" {
+			if strings.TrimSpace(item.Server) == "" && strings.TrimSpace(item.Reality) == "" && len(item.Entries) == 0 {
 				return nil, fmt.Errorf("第 %d 个节点缺少服务器地址", i+1)
 			}
 			if _, err := rill.BuildClientIdentity(item.ClientConfig); err != nil {
@@ -1593,6 +1638,10 @@ func deriveNodeNameWithBatch(cfg rill.ClientConfig, existing map[string]rill.Cli
 		base = strings.ReplaceAll(h, ":", "-")
 	} else if h, _, err := net.SplitHostPort(cfg.Reality); err == nil && h != "" {
 		base = strings.ReplaceAll(h, ":", "-")
+	} else if len(cfg.Entries) > 0 {
+		if h, _, err := net.SplitHostPort(cfg.Entries[0].Server); err == nil && h != "" {
+			base = strings.ReplaceAll(h, ":", "-")
+		}
 	}
 	name := base
 	for i := 2; ; i++ {

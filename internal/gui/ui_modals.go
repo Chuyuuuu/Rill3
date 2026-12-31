@@ -38,17 +38,24 @@ func (g *guiApp) openImportModal() {
 func (g *guiApp) openEditModal(name string, cfg *rill.ClientConfig) {
 	g.editOldName = name
 	g.editShowAdv = false
+	g.editBaseCfg = nil
+	if cfg != nil {
+		cp := *cfg
+		g.editBaseCfg = &cp
+	}
 	g.resetEditorAnims(
-		&g.edName, &g.edServer, &g.edAlternate, &g.edReality,
+		&g.edName, &g.edServer, &g.edAlternate, &g.edReality, &g.edEntries,
 		&g.edClientKey, &g.edServerPub, &g.edListen, &g.edSNI,
-		&g.edCover, &g.edTcpRail, &g.edStealth, &g.edLanes,
-		&g.edInitial, &g.edMax, &g.edTarget, &g.edPSK, &g.edIdentity,
+		&g.edCover, &g.edTcpRail, &g.edStealth, &g.edSplit, &g.edLanes,
+		&g.edInitial, &g.edMax, &g.edTarget, &g.edMasquePath, &g.edIfaces,
+		&g.edCAFile, &g.edPSK, &g.edIdentity,
 	)
 	g.edName.SetText(name)
 	if cfg != nil {
 		g.edServer.SetText(cfg.Server)
 		g.edAlternate.SetText(cfg.Alternate)
 		g.edReality.SetText(cfg.Reality)
+		g.edEntries.SetText(rill.FormatEntryList(cfg.Entries))
 		g.edClientKey.SetText(cfg.ClientKey)
 		g.edServerPub.SetText(cfg.ServerPub)
 		g.edListen.SetText(cfg.Listen)
@@ -56,31 +63,42 @@ func (g *guiApp) openEditModal(name string, cfg *rill.ClientConfig) {
 		g.edCover.SetText(cfg.Cover)
 		g.edTcpRail.SetText(cfg.TCPMode)
 		g.edStealth.SetText(cfg.Stealth)
+		g.edSplit.SetText(cfg.HandshakeSplit)
 		g.edLanes.SetText(strconv.Itoa(cfg.Lanes))
 		g.edInitial.SetText(strconv.FormatFloat(cfg.InitialMbps, 'f', -1, 64))
 		g.edMax.SetText(strconv.FormatFloat(cfg.MaxMbps, 'f', -1, 64))
 		g.edTarget.SetText(strconv.FormatFloat(cfg.TargetMbps, 'f', -1, 64))
+		g.edMasquePath.SetText(cfg.MasquePath)
+		g.edIfaces.SetText(strings.Join(cfg.Interfaces, ","))
+		g.edCAFile.SetText(cfg.CAFile)
 		g.edPSK.SetText(cfg.PSK)
 		g.edIdentity.SetText(cfg.Identity)
 		g.editElastic = cfg.Elastic
+		g.editInsecure = cfg.TLSInsecure
 	} else {
 		g.edServer.SetText("")
 		g.edAlternate.SetText("")
 		g.edReality.SetText("")
+		g.edEntries.SetText("")
 		g.edClientKey.SetText("")
 		g.edServerPub.SetText("")
 		g.edListen.SetText("127.0.0.1:18785")
 		g.edSNI.SetText("www.apple.com")
-		g.edCover.SetText("quic")
+		g.edCover.SetText("masque")
 		g.edTcpRail.SetText("auto")
 		g.edStealth.SetText("standard")
+		g.edSplit.SetText("auto")
 		g.edLanes.SetText("4")
 		g.edInitial.SetText("80")
 		g.edMax.SetText("400")
 		g.edTarget.SetText("0")
+		g.edMasquePath.SetText("")
+		g.edIfaces.SetText("")
+		g.edCAFile.SetText("")
 		g.edPSK.SetText("")
 		g.edIdentity.SetText("")
 		g.editElastic = true
+		g.editInsecure = false
 	}
 	g.modal = modalEdit
 }
@@ -417,48 +435,65 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 	if g.editElastSw.btn.Clicked(gtx) {
 		g.editElastic = !g.editElastic
 	}
+	if g.editInsecSw.btn.Clicked(gtx) {
+		g.editInsecure = !g.editInsecure
+	}
 	if g.modalPrimaryBtn.Clicked(gtx) {
-		lanes, _ := strconv.Atoi(strings.TrimSpace(g.edLanes.Text()))
-		if lanes <= 0 {
-			lanes = 4
-		}
-		initMbps, _ := strconv.ParseFloat(strings.TrimSpace(g.edInitial.Text()), 64)
-		maxMbps, _ := strconv.ParseFloat(strings.TrimSpace(g.edMax.Text()), 64)
-		targetMbps, _ := strconv.ParseFloat(strings.TrimSpace(g.edTarget.Text()), 64)
-		sni := strings.TrimSpace(g.edSNI.Text())
-		if sni == "" {
-			sni = "www.apple.com"
-		}
-		cover := strings.TrimSpace(g.edCover.Text())
-		if cover == "" {
-			cover = "quic"
-		}
-		cfg := rill.ClientConfig{
-			Server:      strings.TrimSpace(g.edServer.Text()),
-			Alternate:   strings.TrimSpace(g.edAlternate.Text()),
-			Reality:     strings.TrimSpace(g.edReality.Text()),
-			TCPMode:     strings.TrimSpace(g.edTcpRail.Text()),
-			SNI:         sni,
-			Listen:      strings.TrimSpace(g.edListen.Text()),
-			Cover:       cover,
-			Stealth:     strings.TrimSpace(g.edStealth.Text()),
-			Lanes:       lanes,
-			InitialMbps: initMbps,
-			MaxMbps:     maxMbps,
-			TargetMbps:  targetMbps,
-			PSK:         strings.TrimSpace(g.edPSK.Text()),
-			ClientKey:   strings.TrimSpace(g.edClientKey.Text()),
-			ServerPub:   strings.TrimSpace(g.edServerPub.Text()),
-			Identity:    strings.TrimSpace(g.edIdentity.Text()),
-			Elastic:     g.editElastic,
-		}
-		oldName := g.editOldName
-		newName := strings.TrimSpace(g.edName.Text())
-		if err := g.mgr.SaveNode(oldName, newName, cfg); err != nil {
-			g.showSnack(err.Error())
+		entries, eerr := rill.ParseEntryList(g.edEntries.Text())
+		if eerr != nil {
+			g.showSnack("多入口格式错误：" + eerr.Error())
 		} else {
-			g.modal = modalNone
-			g.showSnack("已保存节点")
+			lanes, _ := strconv.Atoi(strings.TrimSpace(g.edLanes.Text()))
+			if lanes <= 0 {
+				lanes = 4
+			}
+			initMbps, _ := strconv.ParseFloat(strings.TrimSpace(g.edInitial.Text()), 64)
+			maxMbps, _ := strconv.ParseFloat(strings.TrimSpace(g.edMax.Text()), 64)
+			targetMbps, _ := strconv.ParseFloat(strings.TrimSpace(g.edTarget.Text()), 64)
+			sni := strings.TrimSpace(g.edSNI.Text())
+			if sni == "" {
+				sni = "www.apple.com"
+			}
+			cover := strings.TrimSpace(g.edCover.Text())
+			if cover == "" {
+				cover = "quic"
+			}
+			var cfg rill.ClientConfig
+			if g.editBaseCfg != nil {
+				cfg = *g.editBaseCfg
+			}
+			cfg.Server = strings.TrimSpace(g.edServer.Text())
+			cfg.Alternate = strings.TrimSpace(g.edAlternate.Text())
+			cfg.Reality = strings.TrimSpace(g.edReality.Text())
+			cfg.Entries = entries
+			cfg.TCPMode = strings.TrimSpace(g.edTcpRail.Text())
+			cfg.SNI = sni
+			cfg.MasquePath = strings.TrimSpace(g.edMasquePath.Text())
+			cfg.CAFile = strings.TrimSpace(g.edCAFile.Text())
+			cfg.TLSInsecure = g.editInsecure
+			cfg.Listen = strings.TrimSpace(g.edListen.Text())
+			cfg.Cover = cover
+			cfg.Stealth = strings.TrimSpace(g.edStealth.Text())
+			cfg.HandshakeSplit = strings.TrimSpace(g.edSplit.Text())
+			cfg.Lanes = lanes
+			cfg.InitialMbps = initMbps
+			cfg.MaxMbps = maxMbps
+			cfg.TargetMbps = targetMbps
+			cfg.PSK = strings.TrimSpace(g.edPSK.Text())
+			cfg.ClientKey = strings.TrimSpace(g.edClientKey.Text())
+			cfg.ServerPub = strings.TrimSpace(g.edServerPub.Text())
+			cfg.Identity = strings.TrimSpace(g.edIdentity.Text())
+			cfg.Interfaces = rill.ParseInterfaceList(g.edIfaces.Text())
+			cfg.Elastic = g.editElastic
+
+			oldName := g.editOldName
+			newName := strings.TrimSpace(g.edName.Text())
+			if err := g.mgr.SaveNode(oldName, newName, cfg); err != nil {
+				g.showSnack(err.Error())
+			} else {
+				g.modal = modalNone
+				g.showSnack("已保存节点")
+			}
 		}
 	}
 
@@ -489,8 +524,13 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 	}
 
 	items := []layout.Widget{
-		rowPair("名称", &g.edName, "hk", false, "服务器地址", &g.edServer, "203.0.113.10:443", true),
-		rowPair("备用双栈（可选）", &g.edAlternate, "[IPv6]:443", true, "REALITY TCP（可选）", &g.edReality, "host:8443", true),
+		rowPair("名称", &g.edName, "hk", false, "主服务器地址", &g.edServer, "203.0.113.10:443", true),
+		rowPair("备用双栈（可选）", &g.edAlternate, "[IPv6]:443", true, "HTTPS/REALITY TCP（可选）", &g.edReality, "host:443", true),
+		func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return g.fieldBlock(gtx, "多入口中继列表（可选，逗号分隔 host:port[@sni]）", &g.edEntries, "edge1.example.com:443@edge1.example.com,edge2.example.com:443", true, unit.Dp(38))
+			})
+		},
 		func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return g.fieldBlock(gtx, "客户端密钥 (client_key)", &g.edClientKey, "", true, unit.Dp(38))
@@ -510,11 +550,13 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 
 	if g.editShowAdv {
 		items = append(items,
-			rowPair("独立端口（并发模式）", &g.edListen, "127.0.0.1:18785", true, "TLS SNI", &g.edSNI, "www.apple.com", true),
-			rowPair("协议栈 (quic/auto)", &g.edCover, "quic", true, "TCP 轨道 (auto/always/off)", &g.edTcpRail, "auto", true),
-			rowPair("整形等级 (standard/high)", &g.edStealth, "standard", true, "通道数 (1-16)", &g.edLanes, "4", true),
-			rowPair("起步速率 Mbps", &g.edInitial, "80", true, "上限速率 Mbps", &g.edMax, "400", true),
-			rowPair("目标速率 Mbps", &g.edTarget, "0", true, "PSK（可选）", &g.edPSK, "", true),
+			rowPair("独立端口（并发模式）", &g.edListen, "127.0.0.1:18785", true, "TLS SNI", &g.edSNI, "edge.example.com", true),
+			rowPair("外层协议 (masque/quic)", &g.edCover, "masque", true, "TCP 轨道 (auto/always/off)", &g.edTcpRail, "auto", true),
+			rowPair("整形等级 (standard/high)", &g.edStealth, "standard", true, "首包拆分 (auto/bwr/off)", &g.edSplit, "auto", true),
+			rowPair("通道数 (1-16)", &g.edLanes, "4", true, "起步速率 Mbps", &g.edInitial, "80", true),
+			rowPair("上限速率 Mbps", &g.edMax, "400", true, "目标底噪 Mbps", &g.edTarget, "0", true),
+			rowPair("MASQUE 路径（留空自动派生）", &g.edMasquePath, "/api/v1/s/...", true, "PSK（可选）", &g.edPSK, "", true),
+			rowPair("节点网卡覆盖（留空跟全局）", &g.edIfaces, "en0,en7", true, "自定义 CA PEM（可选）", &g.edCAFile, "/path/to/ca.pem", true),
 			func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return g.fieldBlock(gtx, "本地 Identity 目录（与密钥二选一）", &g.edIdentity, "~/.config/rill", true, unit.Dp(38))
@@ -524,10 +566,22 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return labelSingleLine(gtx, g.th, "弹性通道伸缩", unit.Sp(13.5), g.pal.OnSurface, fontRegular)
+							return labelSingleLine(gtx, g.th, "弹性通道伸缩 (elastic)", unit.Sp(13.5), g.pal.OnSurface, fontRegular)
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return md3AnimatedSwitch(gtx, g.pal, &g.editElastSw, g.editElastic)
+						}),
+					)
+				})
+			},
+			func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return labelSingleLine(gtx, g.th, "跳过外层 CA 校验 (仍保留 Ed25519 双向认证)", unit.Sp(13.5), g.pal.OnSurface, fontRegular)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return md3AnimatedSwitch(gtx, g.pal, &g.editInsecSw, g.editInsecure)
 						}),
 					)
 				})

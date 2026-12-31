@@ -635,3 +635,59 @@ func TestImportSubscriptionURLSelfSignedDirectIPTLS13(t *testing.T) {
 		t.Fatalf("long-lived self-signed direct-IP encrypted import failed: %v", err)
 	}
 }
+
+func TestDesktopMultihomeSettingsAndMultiEntrySave(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgPath := filepath.Join(t.TempDir(), "nodes.json")
+	mgr := newAppManager(cfgPath, AppSettings{
+		Listen:     "127.0.0.1:0",
+		Mode:       "single",
+		Multihome:  true,
+		Interfaces: []string{"en0", "en7"},
+	}, newLogBuffer(64, io.Discard))
+
+	// Entries-only multi-entry node (no legacy Server/Reality field) must save & validate cleanly.
+	cfg := makeTestNodeConfig(t, "")
+	cfg.Reality = ""
+	cfg.Cover = "masque"
+	cfg.HandshakeSplit = "bwr"
+	cfg.MasquePath = "/api/v1/edge"
+	cfg.Entries = []rill.EntryEndpoint{
+		{Server: "edge1.example.com:443", SNI: "edge1.example.com"},
+		{Server: "edge2.example.com:443", SNI: "edge2.example.com"},
+	}
+	if err := mgr.SaveNode("", "mesh-node", cfg); err != nil {
+		t.Fatalf("SaveNode entries-only failed: %v", err)
+	}
+
+	// Verify effective interface resolution precedence:
+	// 1. Global multihome explicit list
+	if got := resolveEffectiveInterfaces(cfg, mgr.settings); len(got) != 2 || got[0] != "en0" || got[1] != "en7" {
+		t.Fatalf("expected global multihome interfaces [en0 en7], got %v", got)
+	}
+	// 2. Global multihome auto mode (empty explicit list) -> ["auto"]
+	if got := resolveEffectiveInterfaces(cfg, AppSettings{Multihome: true}); len(got) != 1 || got[0] != "auto" {
+		t.Fatalf("expected auto multihome marker, got %v", got)
+	}
+	// 3. Multihome disabled -> nil
+	if got := resolveEffectiveInterfaces(cfg, AppSettings{Multihome: false, Interfaces: []string{"en0", "en7"}}); len(got) != 0 {
+		t.Fatalf("expected nil when multihome disabled, got %v", got)
+	}
+	// 4. Node-level explicit override takes precedence over global setting
+	cfgOverride := cfg
+	cfgOverride.Interfaces = []string{"eth0", "eth1"}
+	if got := resolveEffectiveInterfaces(cfgOverride, AppSettings{Multihome: false}); len(got) != 2 || got[0] != "eth0" || got[1] != "eth1" {
+		t.Fatalf("expected node override [eth0 eth1], got %v", got)
+	}
+
+	// Verify persistence through UpdateSettings -> gui-prefs.json.
+	next := mgr.settings
+	next.Interfaces = []string{"eth0", "wlan0"}
+	if err := mgr.UpdateSettings(next); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	prefs, ok := loadGUIPrefs()
+	if !ok || !prefs.Settings.Multihome || len(prefs.Settings.Interfaces) != 2 || prefs.Settings.Interfaces[1] != "wlan0" {
+		t.Fatalf("multihome prefs not persisted: ok=%v prefs=%+v", ok, prefs)
+	}
+}

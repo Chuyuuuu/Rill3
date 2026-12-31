@@ -2,6 +2,7 @@ package com.chuyuuuu.rill
 
 import com.chuyuuuu.rill.data.AppSettings
 import com.chuyuuuu.rill.data.CoreStatus
+import com.chuyuuuu.rill.data.EntryEndpointConfig
 import com.chuyuuuu.rill.data.NodeBundle
 import com.chuyuuuu.rill.data.NodeConfig
 import com.chuyuuuu.rill.data.ProbeResult
@@ -24,8 +25,14 @@ class ModelsTest {
             server = "203.0.113.10:443",
             alternate = "[2001:db8::10]:443",
             reality = "203.0.113.10:443",
+            entries = listOf(
+                EntryEndpointConfig(server = "edge1.example.com:443", reality = "edge1.example.com:443", sni = "edge1.example.com"),
+                EntryEndpointConfig(server = "edge2.example.com:443", sni = "edge2.example.com"),
+            ),
             tcpRail = "always",
             sni = "www.cloudflare.com",
+            masquePath = "/api/v1/edge",
+            tlsInsecure = true,
             clientKey = "deadbeef",
             serverPub = "cafebabe",
             psk = "0123456789abcdef",
@@ -33,11 +40,13 @@ class ModelsTest {
             lanes = 6,
             initialMbps = 100.0,
             maxMbps = 500.0,
-            cover = "quic",
+            cover = "masque",
             stealth = "strict",
+            handshakeSplit = "bwr",
             elastic = true,
             fastOpen = true,
             rotate = "5m",
+            interfaces = listOf("wifi", "cellular"),
         )
         val bundle = NodeBundle(
             active = "hk-1",
@@ -56,8 +65,14 @@ class ModelsTest {
         assertEquals(cfg.alternate, hk.alternate)
         assertEquals(cfg.reality, hk.reality)
         assertEquals("always", hk.tcpRail)
-        assertEquals("quic", hk.cover)
+        assertEquals("masque", hk.cover)
         assertEquals("strict", hk.stealth)
+        assertEquals("bwr", hk.handshakeSplit)
+        assertEquals("/api/v1/edge", hk.masquePath)
+        assertTrue(hk.tlsInsecure)
+        assertEquals(2, hk.entries.size)
+        assertEquals("edge2.example.com:443", hk.entries[1].server)
+        assertEquals(listOf("wifi", "cellular"), hk.interfaces)
         assertEquals(6, hk.lanes)
         assertTrue(hk.elastic)
         assertTrue(hk.fastOpen)
@@ -70,6 +85,7 @@ class ModelsTest {
             routeMode = RouteMode.DIRECT_LAN,
             remoteDns = "8.8.8.8:53",
             enableIpv6 = false,
+            enableMultihome = true,
             mtu = 1360,
             localProxyEnabled = true,
             localProxyPort = 19090,

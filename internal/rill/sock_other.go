@@ -1,17 +1,23 @@
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !windows
 
 package rill
 
 import (
 	"context"
 	"net"
+	"syscall"
 	"time"
 )
 
 func platformSleep(d time.Duration)      { time.Sleep(d) }
-func platformShortSleep(d time.Duration) { time.Sleep(d) }
+func platformShortSleep(d time.Duration) { time.Sleep(d / 2) }
 
-func bindInterface(_ *net.Dialer, _ string) error { return nil }
+func bindInterface(_ *net.Dialer, name string) error {
+	if name == "" {
+		return nil
+	}
+	return syscall.EPERM
+}
 
 func listenUDPPlatform(network, addr string, _ bool) (*net.UDPConn, error) {
 	pc, err := (&net.ListenConfig{}).ListenPacket(context.Background(), network, addr)
