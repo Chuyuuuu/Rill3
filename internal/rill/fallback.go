@@ -12,6 +12,7 @@ import (
 const (
 	fallbackSessionCap  = 2048
 	fallbackSessionTTL  = 45 * time.Second
+	fallbackDNSRefresh  = 5 * time.Minute
 	fallbackAmpRatio    = 3        // RFC 9000 Section 8.1 3x pre-validation limit
 	fallbackQueuePkts   = 32       // per-flow FIFO ring capacity while unverified
 	fallbackQueueBytes  = 48 << 10 // 48 KiB byte ceiling for deferred backend packets
@@ -227,11 +228,14 @@ type FallbackStats struct {
 // handshakes) to a backend UDP endpoint while enforcing RFC 9000 Section 8.1 3x anti-amplification
 // until the sender proves address ownership.
 type FallbackRelay struct {
-	target netip.AddrPort
+	targetAddr string
+	isLiteral  bool
 
-	mu     sync.RWMutex
-	closed bool
-	flows  map[netip.AddrPort]*udpFallbackFlow
+	mu         sync.RWMutex
+	target     netip.AddrPort
+	resolvedAt time.Time
+	closed     bool
+	flows      map[netip.AddrPort]*udpFallbackFlow
 
 	flowsTotal     atomic.Uint64
 	sentBytes      atomic.Uint64
@@ -249,10 +253,37 @@ func NewFallbackRelay(addr string) (*FallbackRelay, error) {
 	if !ap.IsValid() {
 		return nil, errWire
 	}
+	isLit := false
+	if host, _, herr := net.SplitHostPort(addr); herr == nil && net.ParseIP(host) != nil {
+		isLit = true
+	}
 	return &FallbackRelay{
-		target: netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()),
-		flows:  make(map[netip.AddrPort]*udpFallbackFlow),
+		targetAddr: addr,
+		isLiteral:  isLit,
+		target:     netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()),
+		resolvedAt: time.Now(),
+		flows:      make(map[netip.AddrPort]*udpFallbackFlow),
 	}, nil
+}
+
+func (f *FallbackRelay) currentTarget() netip.AddrPort {
+	f.mu.RLock()
+	cur := f.target
+	stale := !f.isLiteral && time.Since(f.resolvedAt) >= fallbackDNSRefresh
+	f.mu.RUnlock()
+	if !stale {
+		return cur
+	}
+	uaddr, err := net.ResolveUDPAddr("udp", f.targetAddr)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resolvedAt = time.Now()
+	if err == nil {
+		if ap := uaddr.AddrPort(); ap.IsValid() {
+			f.target = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		}
+	}
+	return f.target
 }
 
 func (f *FallbackRelay) Stats() FallbackStats {
@@ -265,12 +296,13 @@ func (f *FallbackRelay) Stats() FallbackStats {
 	}
 }
 
-// isFallbackSessionStart permits opening a new UDP NAT mapping only for valid
-// QUIC v1/v2 Initial packets (>= 1200B per RFC 9000/9369) or DTLS Handshake records (>= 64B).
+// isFallbackSessionStart permits opening a new UDP NAT mapping for valid QUIC Long Header
+// packets (>= 1200B, including v1/v2 Initial and RFC 9000 §6 Version Negotiation probes with
+// unknown/GREASE non-zero versions) or DTLS Handshake records (>= 64B).
 func isFallbackSessionStart(pkt []byte) bool {
-	if len(pkt) >= quicMinInitialSize && pkt[0]&0xC0 == 0xC0 {
+	if len(pkt) >= quicMinInitialSize && pkt[0]&0x80 != 0 {
 		ver := be.Uint32(pkt[1:5])
-		if ver == 0x00000001 || ver == 0x6b3343cf {
+		if ver != 0 {
 			return true
 		}
 	}
@@ -296,6 +328,8 @@ func (f *FallbackRelay) getOrCreateFlow(sendBack func([]byte, netip.AddrPort), c
 		return nil
 	}
 
+	target := f.currentTarget()
+
 	f.mu.Lock()
 	if f.closed {
 		f.mu.Unlock()
@@ -310,10 +344,10 @@ func (f *FallbackRelay) getOrCreateFlow(sendBack func([]byte, netip.AddrPort), c
 		return nil
 	}
 	netw := "udp4"
-	if f.target.Addr().Is6() {
+	if target.Addr().Is6() {
 		netw = "udp6"
 	}
-	conn, err := net.DialUDP(netw, nil, net.UDPAddrFromAddrPort(f.target))
+	conn, err := net.DialUDP(netw, nil, net.UDPAddrFromAddrPort(target))
 	if err != nil {
 		f.mu.Unlock()
 		return nil

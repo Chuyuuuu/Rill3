@@ -424,14 +424,20 @@ type GroupCC struct {
 	ProvenRandomLoss                      bool
 
 	// Per-group (EntryID, IfaceID, Family) QoS threshold learner & full-IP degradation state.
-	QoSProf          *QoSProfiler
-	PeakCleanGroupBW float64       // Highest clean (!excess && !standing) group delivery rate observed
-	Degraded         bool          // Proven group-wide / full-IP UDP degradation (RotateAllLossy ineffective)
-	DegradedSince    time.Time
-	AllLossyNoGain   int           // Consecutive RotateAllLossy rotations with no meaningful loss improvement
-	AllLossyCooldown time.Duration // Exponential backoff for RotateAllLossy (6s -> 18s -> 36s -> ... -> 180s)
-	pendingAllLossy  bool          // Waiting to score the replacement TrialMode lane after RotateAllLossy
-	preAllLossyLoss  float64       // Loss baseline before RotateAllLossy
+	QoSProf           *QoSProfiler
+	PeakCleanGroupBW  float64       // Highest clean (!excess && !standing) group delivery rate observed
+	Degraded          bool          // Proven group-wide / full-IP UDP degradation (RotateAllLossy/SyncProbe ineffective)
+	DegradedSince     time.Time
+	AllLossyNoGain    int           // Consecutive RotateAllLossy rotations with no meaningful loss improvement
+	AllLossyCooldown  time.Duration // Exponential backoff for RotateAllLossy (6s -> 18s -> 36s -> ... -> 180s)
+	pendingAllLossy   bool          // Waiting to score the replacement TrialMode lane after RotateAllLossy
+	preAllLossyLoss   float64       // Loss baseline before RotateAllLossy
+	SyncProbeCooldown time.Duration // Exponential backoff for synchronized-throttle probe rotation (10s -> 30s -> 90s -> 180s)
+	SyncProbeNoGain   int           // Consecutive synchronized-throttle probe rotations with no gain
+	pendingSyncProbe  bool          // Waiting to score replacement TrialMode lane after RotateSyncProbe
+	preSyncProbeBW    float64       // Group/lane baseline delivery rate before RotateSyncProbe
+	preSyncProbeBytes uint64        // Old lane total bytes when probe triggered
+	preSyncProbeAge   time.Duration // Old lane age when probe triggered
 
 	started, lastSent      time.Time
 	train                  uint16
@@ -521,8 +527,9 @@ func NewGroupCC(id uint32, isV6, isTCP bool, initialMbps, ceilingMbps, targetFlo
 		ID: id, IsV6: isV6, IsTCP: isTCP, State: CCStartup,
 		InitialRate: initBps, CeilingRate: ceilBps, TargetFloor: floorBps,
 		Rate: initBps, CruiseRate: initBps, gain: maxProbeFraction,
-		QoSProf:          NewQoSProfiler(laneByteRotateQuota, 0),
-		AllLossyCooldown: ecmpAllLossyCooldown,
+		QoSProf:           NewQoSProfiler(laneByteRotateQuota, 0),
+		AllLossyCooldown:  ecmpAllLossyCooldown,
+		SyncProbeCooldown: syncProbeInitCooldown,
 	}
 }
 

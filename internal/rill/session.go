@@ -1143,9 +1143,9 @@ func (s *Session) SpawnClientSiblingLanes() {
 		var delay time.Duration
 		if s.opts.Stealth != StealthOff {
 			if i == 1 {
-				delay = jitterDuration(3*time.Millisecond, 12*time.Millisecond)
+				delay = jitterDuration(15*time.Millisecond, 55*time.Millisecond)
 			} else {
-				delay = time.Duration(i-1)*20*time.Millisecond + jitterDuration(8*time.Millisecond, 35*time.Millisecond)
+				delay = time.Duration(i-1)*45*time.Millisecond + jitterDuration(15*time.Millisecond, 85*time.Millisecond)
 			}
 		}
 		go func(p uint16, d time.Duration) {
@@ -2703,11 +2703,13 @@ schedule:
 
 			moreStreamData = false
 			streamStart := len(inner)
+			inPhase1 := pickedStream != nil && pickedStream.inHandshakeSplit(s.opts.HandshakeSplit, s.opts.Stealth)
+			tcpPhase1Slice := !handshakeSplit && isTCPRail && inPhase1 && s.opts.Stealth != StealthOff
 			if pickedStream != nil && !skipPiggyback && !hasDgram && streamStart < avail-24 && s.arqTx.CanAccept() {
 				var dLen int
 				var more, ok bool
 				streamAvail := avail - streamStart
-				if handshakeSplit {
+				if handshakeSplit || tcpPhase1Slice {
 					streamAvail = pickedStream.handshakeSplitCap(streamAvail, s.opts.HandshakeSplit, s.opts.Stealth)
 				}
 				inner, dLen, _, more, ok = pickedStream.popStreamFrameInto(inner, streamAvail, dapsAhead, streamStart == 0)
@@ -2748,8 +2750,9 @@ schedule:
 				break
 			}
 
-			// Stealth padding only on tiny control/open packets or when DropWindow demands Pad-Up.
-			padNeeded := s.computeStealthPad(lane, len(plain)+SymHeaderLen(symID, len(inner), true)+len(inner), hasOpen, hasCtrl)
+			// Stealth padding on control/open packets, TCP Phase-1 inner TLS handshake frames,
+			// or when DropWindow demands Pad-Up.
+			padNeeded := s.computeStealthPad(lane, len(plain)+SymHeaderLen(symID, len(inner), true)+len(inner), hasOpen, hasCtrl, inPhase1)
 			if padNeeded > 0 && len(plain)+SymHeaderLen(symID, len(inner), false)+len(inner)+padNeeded <= laneMTU-overhead {
 				plain = AppendSymLen(plain, symID, inner)
 				plain = AppendPadding(plain, padNeeded)
@@ -3120,11 +3123,16 @@ func (s *Session) sendPendingPings(now time.Time) {
 		if target == nil {
 			continue
 		}
+		padLen := p.padLen
+		if padLen == 0 && s.opts.Stealth != StealthOff {
+			// Randomize idle keepalive/confirm Ping & Pong sizes (avoid fixed 37B signature).
+			padLen = 16 + int(fastRandomUint32()%81)
+		}
 		var plain []byte
 		if p.pong {
-			plain = AppendPong(buf[:0], p.token, p.padLen)
+			plain = AppendPong(buf[:0], p.token, padLen)
 		} else {
-			plain = AppendPing(buf[:0], p.token, p.padLen)
+			plain = AppendPing(buf[:0], p.token, padLen)
 		}
 		// Ping 由 Pong 直接应答，不触发路径 ACK。记入在途环会在空闲时误报 PTO。
 		s.transmitPacket(target, now, plain, 0, false)
@@ -3315,7 +3323,7 @@ func appendItem(dst []byte, it txItem) []byte {
 	}
 }
 
-func (s *Session) computeStealthPad(lane *laneState, curPlainLen int, hasOpen, hasCtrl bool) int {
+func (s *Session) computeStealthPad(lane *laneState, curPlainLen int, hasOpen, hasCtrl, inPhase1 bool) int {
 	wireLen := curPlainLen + s.wireOverhead()
 	laneMTU := int(lane.mtu.Load())
 	if s.dropWin != nil && !lane.isTCP {
@@ -3323,8 +3331,27 @@ func (s *Session) computeStealthPad(lane *laneState, curPlainLen int, hasOpen, h
 			return extraPad
 		}
 	}
-	if s.opts.Stealth == StealthOff || lane.isTCP {
+	if s.opts.Stealth == StealthOff {
 		return 0
+	}
+	maxPad := laneMTU - s.wireOverhead() - curPlainLen - 4
+	if maxPad <= 0 {
+		return 0
+	}
+	// On TCP rails, obscure Phase-1 inner TLS handshake & control record lengths to defeat
+	// USENIX '24 TLS-in-TLS record-size fingerprinting even on single-path TCP fallback.
+	if lane.isTCP {
+		if !inPhase1 && !hasOpen && !hasCtrl {
+			return 0
+		}
+		pad := 48 + int(fastRandomUint32()%209) // 48..256B
+		if s.opts.Stealth == StealthHigh {
+			pad = 96 + int(fastRandomUint32()%289) // 96..384B
+		}
+		if pad > maxPad {
+			pad = maxPad
+		}
+		return pad
 	}
 	if hasOpen && curPlainLen < 240 {
 		// Avoid inflating already-split FastOpen handshake fragments with extra dummy padding.
@@ -3339,7 +3366,17 @@ func (s *Session) computeStealthPad(lane *laneState, curPlainLen int, hasOpen, h
 			return target - curPlainLen
 		}
 	}
-	_ = hasCtrl
+	// Pad tiny control frames (e.g. FrameStreamAccept) so StrictOpen does not emit a fixed ~34B reply.
+	if hasCtrl && !hasOpen && curPlainLen < 96 {
+		pad := 24 + int(fastRandomUint32()%121) // 24..144B
+		if s.opts.Stealth == StealthHigh {
+			pad = 48 + int(fastRandomUint32()%177) // 48..224B
+		}
+		if pad > maxPad {
+			pad = maxPad
+		}
+		return pad
+	}
 	return 0
 }
 
@@ -3803,6 +3840,13 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 				}
 			}
 			s.fabric.RecordAllLossyRotation(dec.RotateGroupID, baseLoss)
+		} else if dec.RotateSyncProbe {
+			for _, l := range s.lanes {
+				if l.id == rotateID && l.cc != nil {
+					s.fabric.RecordSyncProbeRotation(dec.RotateGroupID, l.cc.LastDelivBW, l.txBytes.Load()+l.rxBytes.Load(), now.Sub(l.createdAt))
+					break
+				}
+			}
 		}
 		if s.server {
 			for _, l := range s.lanes {
@@ -3949,17 +3993,21 @@ func (s *Session) evaluateLocalQoSHintLocked(now, lastDataAt time.Time) (byte, b
 		loss := c.EffectiveLoss()
 		highQueue := c.MinRTT > 0 && qDelay >= max(80*time.Millisecond, c.MinRTT*4/5)
 		mildThrottle := false
+		preThrottled := false
 		if g != nil && g.LastDeliveredBps > 0 {
 			if g.PeakCleanGroupBW >= 1500*1024 && g.LastDeliveredBps < min(g.PeakCleanGroupBW*0.25, 1500*1024) &&
 				(loss >= 0.03 || qDelay >= 40*time.Millisecond) {
 				mildThrottle = true
 			} else if g.LastDeliveredBps <= 350*1024 && (loss >= 0.05 || qDelay >= 50*time.Millisecond) {
 				mildThrottle = true
+			} else if g.LastDeliveredBps <= 1200*1024 && (loss >= 0.06 || (qDelay >= 60*time.Millisecond && loss >= 0.03)) {
+				// Sustained pre-throttled UDP band (~3-10 Mbps with sustained loss/queuing from byte 0).
+				preThrottled = true
 			}
 		}
 
 		lanePoliced := l.ptoBlackholes > 0 || c.Quarantined || grpDegraded ||
-			(g != nil && g.State == CCDrain) || loss >= 0.15 || highQueue || mildThrottle
+			(g != nil && g.State == CCDrain) || loss >= 0.15 || highQueue || mildThrottle || preThrottled
 		if !lanePoliced {
 			allPoliced = false
 		}

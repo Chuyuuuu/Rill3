@@ -75,7 +75,7 @@ func main() {
 		fs.StringVar(&caFile, "ca", "", "optional custom root CA PEM file for -cover masque TLS verification")
 		fs.BoolVar(&tlsInsecure, "tls-insecure", false, "skip X.509 CA verification in -cover masque (mutual Ed25519 pinning still enforced)")
 		fs.IntVar(&lanes, "lanes", 4, "concurrent UDP lanes (1..16)")
-		fs.BoolVar(&elastic, "elastic", false, "elastic lazy lane scaling (1-2 lanes idle, scales to -lanes on demand)")
+		fs.BoolVar(&elastic, "elastic", true, "elastic lazy lane scaling (1-2 lanes idle, scales to -lanes on demand)")
 		fs.BoolVar(&fastOpen, "fast-open", false, "optimistically reply SOCKS5 OK before upstream connect confirmation (0-RTT)")
 		fs.BoolVar(&strictOpen, "strict-open", false, "wait for upstream connect confirmation before SOCKS5 reply (default; overrides -fast-open)")
 	} else {

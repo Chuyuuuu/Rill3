@@ -149,7 +149,7 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.StringVar(&b.masquePath, "masque-path", "", "optional explicit HTTP/3 MASQUE / HTTP/2 HTTPT secret URL path")
 	fs.StringVar(&b.caFile, "ca", "", "optional custom root CA PEM file for -cover masque TLS verification")
 	fs.BoolVar(&b.tlsInsecure, "tls-insecure", false, "skip X.509 CA verification in -cover masque (mutual Ed25519 pinning still enforced)")
-	fs.BoolVar(&b.elastic, "elastic", false, "elastic lazy lane scaling (1-2 lanes idle, scales on demand)")
+	fs.BoolVar(&b.elastic, "elastic", true, "elastic lazy lane scaling (1-2 lanes idle, scales on demand)")
 	fs.BoolVar(&b.fastOpen, "fast-open", false, "optimistically reply before upstream connect confirmation (0-RTT)")
 	fs.BoolVar(&b.strictOpen, "strict-open", false, "wait for upstream connect confirmation before proxy reply (default; overrides -fast-open)")
 	fs.DurationVar(&b.rotate, "rotate", 0, "optional proactive staggered lane rotation interval (e.g. 30s)")

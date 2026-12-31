@@ -276,11 +276,16 @@ func (p *certProvider) buildTCPTLSConfig() *stdtls.Config {
 	if p.HasACME() {
 		protos = append(protos, acme.ALPNProto)
 	}
+	curves := []stdtls.CurveID{stdtls.X25519MLKEM768, stdtls.X25519}
+	if !p.HasRealCert() && p.cfg.RealityCertPad > 0 {
+		// Bare-IP REALITY mode: require X25519MLKEM768 so ML-KEM-768 bound knocks can never downgrade.
+		curves = []stdtls.CurveID{stdtls.X25519MLKEM768}
+	}
 	return &stdtls.Config{
 		MinVersion:             stdtls.VersionTLS13,
 		MaxVersion:             stdtls.VersionTLS13,
 		NextProtos:             protos,
-		CurvePreferences:       []stdtls.CurveID{stdtls.X25519MLKEM768, stdtls.X25519},
+		CurvePreferences:       curves,
 		ClientAuth:             stdtls.NoClientCert,
 		SessionTicketsDisabled: true,
 		GetCertificate:         p.GetStdCertificate,
@@ -288,11 +293,16 @@ func (p *certProvider) buildTCPTLSConfig() *stdtls.Config {
 }
 
 func (p *certProvider) buildQUICTLSConfig() *mtls.Config {
+	curves := []mtls.CurveID{mtls.X25519MLKEM768, mtls.X25519}
+	if !p.HasRealCert() && p.cfg.RealityCertPad > 0 {
+		// Bare-IP REALITY mode: require X25519MLKEM768 so ML-KEM-768 bound knocks can never downgrade.
+		curves = []mtls.CurveID{mtls.X25519MLKEM768}
+	}
 	return &mtls.Config{
 		MinVersion:             mtls.VersionTLS13,
 		MaxVersion:             mtls.VersionTLS13,
 		NextProtos:             []string{"h3"},
-		CurvePreferences:       []mtls.CurveID{mtls.X25519MLKEM768, mtls.X25519},
+		CurvePreferences:       curves,
 		ClientAuth:             mtls.NoClientCert,
 		SessionTicketsDisabled: true,
 		GetCertificate:         p.GetMetaCertificate,

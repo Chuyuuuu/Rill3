@@ -15,19 +15,21 @@ const (
 	groupIDV6  uint32 = 2
 	groupIDTCP uint32 = 3
 
-	flowletBurstPkts = 16 // Contiguous flowlet lease per path (maximizes GSO & eliminates single-pkt jitter)
+	flowletBurstPkts      = 16 // Contiguous flowlet lease per path (maximizes GSO & eliminates single-pkt jitter)
+	syncProbeInitCooldown = 10 * time.Second
 )
 
 // FabricDecision reports maintenance actions selected by the Elastic Path Fabric.
 type FabricDecision struct {
-	RotateLaneID   uint32
-	RotateGroupID  uint32
-	RotateCooldown time.Duration
-	RotateDead     bool
-	RotateQoS      bool
-	RotateECMP     bool
-	RotateAllLossy bool
-	WantExpand     bool // True when per-flow QoS gain suggests adding another same-stack path
+	RotateLaneID    uint32
+	RotateGroupID   uint32
+	RotateCooldown  time.Duration
+	RotateDead      bool
+	RotateQoS       bool
+	RotateSyncProbe bool // Single probe rotation when all sibling lanes drop together (distinguishes synced 5-tuple QoS vs full-IP QoS)
+	RotateECMP      bool
+	RotateAllLossy  bool
+	WantExpand      bool // True when per-flow QoS gain suggests adding another same-stack path
 }
 
 // PathFabric owns BottleneckGroups, elastic path lifecycle, and DAPS arrival-time scheduling.
@@ -119,6 +121,23 @@ func (f *PathFabric) RecordAllLossyRotation(groupID uint32, baselineLoss float64
 	}
 	g.pendingAllLossy = true
 	g.preAllLossyLoss = baselineLoss
+}
+
+// RecordSyncProbeRotation arms gain verification on a single probe rotation when all sibling
+// lanes in a group slowed down together. If the fresh 5-tuple recovers cleanly, QoSProfiler
+// learns the synchronized per-5-tuple threshold; if it also throttles, the group escalates to Degraded.
+func (f *PathFabric) RecordSyncProbeRotation(groupID uint32, baselineBW float64, laneBytes uint64, laneAge time.Duration) {
+	if f == nil || groupID == 0 {
+		return
+	}
+	g := f.groups[groupID]
+	if g == nil || g.IsTCP {
+		return
+	}
+	g.pendingSyncProbe = true
+	g.preSyncProbeBW = baselineBW
+	g.preSyncProbeBytes = laneBytes
+	g.preSyncProbeAge = laneAge
 }
 
 // isUDPHealthyForTCPDemotion returns true only when UDP lane l is genuinely healthy enough to
@@ -413,6 +432,46 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 				g.AllLossyCooldown = ecmpAllLossyCooldown
 			}
 		}
+		if g != nil && g.pendingSyncProbe {
+			g.pendingSyncProbe = false
+			// Determine whether the fresh 5-tuple escaped the synchronized group slowdown.
+			sibLoss := 0.0
+			for _, sib := range lanes {
+				if sib != l && sib.phase == laneActive && !sib.isTCP && sib.cc != nil && sib.cc.GroupID == l.cc.GroupID && !sib.cc.TrialMode {
+					if el := sib.cc.EffectiveLoss(); el > sibLoss {
+						sibLoss = el
+					}
+				}
+			}
+			bwImproved := g.preSyncProbeBW > 0 && l.cc.LastDelivBW >= g.preSyncProbeBW*1.8 && l.cc.FastLoss < 0.08
+			cleanEscape := l.cc.FastLoss < 0.04 && l.cc.EffectiveQueueDelay() < 35*time.Millisecond && sibLoss >= 0.06
+			if bwImproved || cleanEscape {
+				// Proven synchronized per-5-tuple QoS! Teach QoSProfiler so proactive rotation kicks in.
+				if g.QoSProf != nil {
+					g.QoSProf.RecordThrottle(g.preSyncProbeBytes, g.preSyncProbeAge)
+				}
+				if qosProf != nil {
+					qosProf.RecordThrottle(g.preSyncProbeBytes, g.preSyncProbeAge)
+				}
+				g.SyncProbeNoGain = 0
+				g.SyncProbeCooldown = syncProbeInitCooldown
+				g.Degraded = false
+				g.DegradedSince = time.Time{}
+			} else {
+				// Fresh 5-tuple also throttled -> full-IP / group-wide UDP policing!
+				g.SyncProbeNoGain++
+				if g.SyncProbeCooldown < syncProbeInitCooldown {
+					g.SyncProbeCooldown = syncProbeInitCooldown
+				}
+				g.SyncProbeCooldown = min(180*time.Second, max(30*time.Second, g.SyncProbeCooldown*3))
+				if g.SyncProbeNoGain >= 2 || l.cc.FastLoss >= 0.12 {
+					if !g.Degraded {
+						g.Degraded = true
+						g.DegradedSince = now
+					}
+				}
+			}
+		}
 		bestSibLoss := 1.0
 		for _, sib := range lanes {
 			if sib != l && sib.phase == laneActive && !sib.isTCP && sib.cc != nil && sib.cc.GroupID == l.cc.GroupID && !sib.cc.TrialMode && sib.cc.FastDecided >= 20 {
@@ -457,6 +516,8 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 			g.DegradedSince = time.Time{}
 			g.AllLossyNoGain = 0
 			g.AllLossyCooldown = ecmpAllLossyCooldown
+			g.SyncProbeNoGain = 0
+			g.SyncProbeCooldown = syncProbeInitCooldown
 		}
 	}
 
@@ -545,7 +606,7 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 		lastAckAge := now.Sub(time.Unix(0, l.lastRxNano.Load()))
 
 		score := 0.0
-		isDead, isQoS, isECMP, isAllLossy := false, false, false, false
+		isDead, isQoS, isSyncProbe, isECMP, isAllLossy := false, false, false, false, false
 		peakClean := c.PeakCleanBW
 		if peakClean == 0 && c.HadCleanHighBw {
 			peakClean = max(famBestBw, 1500*1024)
@@ -571,6 +632,15 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 		case famBestRTT < time.Second && c.SRTT > famBestRTT*22/10+120*time.Millisecond && c.DeliveredBytes >= 128*1024:
 			score = 2.5 + float64(c.SRTT-famBestRTT)/float64(time.Second)
 			isECMP = true
+		case gs.activeCnt >= 2 && peakClean >= 300*1024 && c.DeliveredBytes >= 256*1024 && age >= 4*time.Second &&
+			c.LastDelivBW > 0 && c.LastDelivBW < peakClean*0.40 &&
+			c.Inflight >= c.InflightCap*20/100 && (el >= 0.05 || c.EffectiveQueueDelay() >= 50*time.Millisecond) &&
+			(g == nil || (g.State != CCDrain && !g.Degraded && !g.pendingSyncProbe)):
+			// Synchronized group slowdown (all sibling lanes dropped together under moderate policing):
+			// rotate the oldest/heaviest lane as a single probe WITHOUT prematurely polluting QoSProfiler.
+			// If the fresh 5-tuple recovers, QoSProfiler learns the threshold; else escalate to Degraded!
+			score = 2.0 + min(0.4, age.Seconds()*0.02)
+			isSyncProbe = true
 		case gs.activeCnt >= 2 && (g == nil || g.State != CCDrain) &&
 			age >= 8*time.Second && c.FastDecided >= 40 && el >= 0.48:
 			// Group-wide severe loss: subject to exponential backoff via g.AllLossyCooldown
@@ -589,10 +659,13 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 			dec.RotateGroupID = c.GroupID
 			dec.RotateDead = isDead
 			dec.RotateQoS = isQoS
+			dec.RotateSyncProbe = isSyncProbe
 			dec.RotateECMP = isECMP
 			dec.RotateAllLossy = isAllLossy
 			if isAllLossy && g != nil && g.AllLossyCooldown > 0 {
 				dec.RotateCooldown = g.AllLossyCooldown
+			} else if isSyncProbe && g != nil && g.SyncProbeCooldown > 0 {
+				dec.RotateCooldown = g.SyncProbeCooldown
 			} else if isDead || (isECMP && !isAllLossy) {
 				dec.RotateCooldown = ecmpHuntCooldown
 			} else {

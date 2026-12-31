@@ -69,6 +69,9 @@ func (m *stdQUICMuxConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 	}
 
 	for {
+		if cnt := m.drainRealityQueueToBatch(ms); cnt > 0 {
+			return cnt, nil
+		}
 		n, oobn, _, ap, err := m.UDPConn.ReadMsgUDPAddrPort(st.groBuf, st.groOOB)
 		if err != nil {
 			return 0, err
@@ -106,6 +109,24 @@ func (m *stdQUICMuxConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 			return cnt, nil
 		}
 	}
+}
+
+func (m *stdQUICMuxConn) drainRealityQueueToBatch(ms []ipv4.Message) int {
+	count := 0
+	for count < len(ms) {
+		q, ok := m.popRealityPkt()
+		if !ok {
+			break
+		}
+		if m.isServer && q.localIP.IsValid() {
+			m.rememberPeerLocalIP(q.from, q.localIP)
+		}
+		ms[count].N = copy(ms[count].Buffers[0], q.data)
+		ms[count].Addr = m.cachedUDPAddr(q.from)
+		ms[count].NN = 0
+		count++
+	}
+	return count
 }
 
 func (m *stdQUICMuxConn) drainPendingToQuicGo(ms []ipv4.Message) int {

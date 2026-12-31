@@ -2,6 +2,7 @@ package rill
 
 import (
 	"context"
+	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
 	"crypto/rand"
@@ -25,38 +26,116 @@ import (
 //
 // Security properties:
 //   - Entry Relays hold NO Rill Ed25519 master keys and NO outer TLS private keys.
-//   - Compromising a single Entry Relay exposes only the encrypted subtrace of lanes routed
-//     through that Entry, never user payloads, destination domains, or sibling Entry subtraces.
-//   - Entry <-> Core backhaul frames are authenticated & encrypted with ChaCha20-Poly1305
-//     derived from RelayPSK so unauthenticated Internet scanners cannot spoof Core ingress.
-//   - Core tags every admitted lane with its EntryID so PathFabric isolates congestion control
-//     per Entry ASN and Phase-1 TrafficSliver splitting disperses across distinct Entry ASNs.
-
-var (
-	relayUDPMagic = [4]byte{'R', 'L', '4', 'E'}
-	relayTCPMagic = [4]byte{'R', 'L', '4', 'T'}
-)
+//   - Backhaul uses XChaCha20-Poly1305 (192-bit nonce = 128-bit per-boot CSPRNG bootID || 64-bit seq)
+//     with direction-separated HKDF subkeys, eliminating restart nonce-reuse completely.
+//   - Wire header (24-byte nonce) is masked using AES-128 header protection keyed by the trailing
+//     16-byte Poly1305 tag — zero plaintext magic ("RL4E"/"RL4T") and zero visible monotonic seq.
+//   - Both UDP and TCP Core ingress enforce +/-60s timestamp freshness + per-(entryID, bootID)
+//     16384-bit sliding ReplayFilter, and only update relayAddr[eid] on strictly advancing traffic
+//     so replayed/spoofed packets can never hijack or blackhole an Entry Relay.
 
 const (
-	relayNonceLen     = chacha20poly1305.NonceSize // 12 bytes
-	relayInnerHdrLen  = 22                         // entryID(2) + flags(1) + rsv(1) + ip(16) + port(2)
-	relayUDPPrefixLen = 4 + relayNonceLen          // magic(4) + nonce(12)
-	relayTCPFrameLen  = 4 + relayNonceLen + relayInnerHdrLen + chacha20poly1305.Overhead
-	relayMaxBackhaul  = 2048
+	relayNonceLen      = chacha20poly1305.NonceSizeX // 24 bytes: bootID(16) || seq(8)
+	relayInnerHdrLen   = 38                          // entryID(2) + flags(1) + rsv(1) + ip(16) + port(2) + ts(8) + seq(8)
+	relayTCPFrameLen   = relayNonceLen + relayInnerHdrLen + chacha20poly1305.Overhead
+	relayMaxBackhaul   = 2048
+	relayMaxClockSkew  = 60 * time.Second
+	relayReplayMaxKeys = 4096
+	relayReplayIdleTTL = 5 * time.Minute
 )
 
-func deriveRelayAEAD(psk string) (cipher.AEAD, error) {
+type relayCrypto struct {
+	r2cUDP cipher.AEAD
+	c2rUDP cipher.AEAD
+	r2cTCP cipher.AEAD
+	hp     cipher.Block
+}
+
+func deriveRelayCrypto(psk string) (*relayCrypto, error) {
 	if strings.TrimSpace(psk) == "" {
 		return nil, errors.New("rill relay: non-empty relay PSK is required")
 	}
-	key, err := hkdf.Key(sha256.New, []byte(psk), []byte("rill4-relay-backhaul-v1"), "chacha20poly1305", chacha20poly1305.KeySize)
+	derive := func(info string, n int) ([]byte, error) {
+		return hkdf.Key(sha256.New, []byte(psk), []byte("rill4-relay-backhaul-v2"), info, n)
+	}
+	kR2C, err := derive("xchacha20poly1305-r2c-udp", chacha20poly1305.KeySize)
 	if err != nil {
 		return nil, err
 	}
-	return chacha20poly1305.New(key)
+	kC2R, err := derive("xchacha20poly1305-c2r-udp", chacha20poly1305.KeySize)
+	if err != nil {
+		return nil, err
+	}
+	kTCP, err := derive("xchacha20poly1305-r2c-tcp", chacha20poly1305.KeySize)
+	if err != nil {
+		return nil, err
+	}
+	kHP, err := derive("aes128-hp", 16)
+	if err != nil {
+		return nil, err
+	}
+	aR2C, err := chacha20poly1305.NewX(kR2C)
+	if err != nil {
+		return nil, err
+	}
+	aC2R, err := chacha20poly1305.NewX(kC2R)
+	if err != nil {
+		return nil, err
+	}
+	aTCP, err := chacha20poly1305.NewX(kTCP)
+	if err != nil {
+		return nil, err
+	}
+	hp, err := aes.NewCipher(kHP)
+	if err != nil {
+		return nil, err
+	}
+	return &relayCrypto{
+		r2cUDP: aR2C,
+		c2rUDP: aC2R,
+		r2cTCP: aTCP,
+		hp:     hp,
+	}, nil
 }
 
-func encodeRelayInnerHeader(dst []byte, entryID uint16, clientAP netip.AddrPort) {
+func (rc *relayCrypto) maskNonce(pkt []byte) {
+	if len(pkt) < relayNonceLen+16 {
+		return
+	}
+	tag := pkt[len(pkt)-16:]
+	var m1, m2, t2 [16]byte
+	rc.hp.Encrypt(m1[:], tag)
+	copy(t2[:], tag)
+	t2[0] ^= 0x01
+	rc.hp.Encrypt(m2[:], t2[:])
+	for i := range 16 {
+		pkt[i] ^= m1[i]
+	}
+	for i := range 8 {
+		pkt[16+i] ^= m2[i]
+	}
+}
+
+func (rc *relayCrypto) unmaskNonceInto(pkt []byte, nonce *[relayNonceLen]byte) bool {
+	if len(pkt) < relayNonceLen+16 {
+		return false
+	}
+	tag := pkt[len(pkt)-16:]
+	var m1, m2, t2 [16]byte
+	rc.hp.Encrypt(m1[:], tag)
+	copy(t2[:], tag)
+	t2[0] ^= 0x01
+	rc.hp.Encrypt(m2[:], t2[:])
+	for i := range 16 {
+		nonce[i] = pkt[i] ^ m1[i]
+	}
+	for i := range 8 {
+		nonce[16+i] = pkt[16+i] ^ m2[i]
+	}
+	return true
+}
+
+func encodeRelayInnerHeader(dst []byte, entryID uint16, clientAP netip.AddrPort, unixSec int64, seq uint64) {
 	be.PutUint16(dst[0:2], entryID)
 	addr := clientAP.Addr().Unmap()
 	if addr.Is6() {
@@ -71,15 +150,17 @@ func encodeRelayInnerHeader(dst []byte, entryID uint16, clientAP netip.AddrPort)
 	}
 	dst[3] = 0
 	be.PutUint16(dst[20:22], clientAP.Port())
+	be.PutUint64(dst[22:30], uint64(unixSec))
+	be.PutUint64(dst[30:38], seq)
 }
 
-func decodeRelayInnerHeader(src []byte) (entryID uint16, clientAP netip.AddrPort, ok bool) {
+func decodeRelayInnerHeader(src []byte) (entryID uint16, clientAP netip.AddrPort, unixSec int64, seq uint64, ok bool) {
 	if len(src) < relayInnerHdrLen {
-		return 0, netip.AddrPort{}, false
+		return 0, netip.AddrPort{}, 0, 0, false
 	}
 	entryID = be.Uint16(src[0:2])
 	if entryID == 0 {
-		return 0, netip.AddrPort{}, false
+		return 0, netip.AddrPort{}, 0, 0, false
 	}
 	port := be.Uint16(src[20:22])
 	var addr netip.Addr
@@ -92,56 +173,140 @@ func decodeRelayInnerHeader(src []byte) (entryID uint16, clientAP netip.AddrPort
 		copy(a4[:], src[16:20])
 		addr = netip.AddrFrom4(a4)
 	}
-	return entryID, netip.AddrPortFrom(addr, port), true
+	unixSec = int64(be.Uint64(src[22:30]))
+	seq = be.Uint64(src[30:38])
+	return entryID, netip.AddrPortFrom(addr, port), unixSec, seq, true
 }
 
-func sealRelayUDPPacket(aead cipher.AEAD, dst []byte, entryID uint16, dir byte, bootByte byte, seq uint64, clientAP netip.AddrPort, payload []byte) ([]byte, error) {
-	need := relayUDPPrefixLen + relayInnerHdrLen + len(payload) + aead.Overhead()
+func sealRelayPacket(rc *relayCrypto, aead cipher.AEAD, dst []byte, entryID uint16, bootID [16]byte, seq uint64, clientAP netip.AddrPort, payload []byte, now time.Time) ([]byte, error) {
+	need := relayNonceLen + relayInnerHdrLen + len(payload) + aead.Overhead()
 	if cap(dst) < need {
-		dst = make([]byte, need)
+		dst = make([]byte, relayNonceLen, need)
 	} else {
-		dst = dst[:relayUDPPrefixLen]
+		dst = dst[:relayNonceLen]
 	}
-	copy(dst[0:4], relayUDPMagic[:])
-	be.PutUint16(dst[4:6], entryID)
-	dst[6] = dir
-	dst[7] = bootByte
-	be.PutUint64(dst[8:16], seq)
+	copy(dst[0:16], bootID[:])
+	be.PutUint64(dst[16:24], seq)
 
-	var plainBuf [relayMaxBackhaul]byte
+	var plainBuf [relayMaxBackhaul + relayInnerHdrLen]byte
 	var plain []byte
 	if relayInnerHdrLen+len(payload) <= len(plainBuf) {
 		plain = plainBuf[:relayInnerHdrLen+len(payload)]
 	} else {
 		plain = make([]byte, relayInnerHdrLen+len(payload))
 	}
-	encodeRelayInnerHeader(plain[:relayInnerHdrLen], entryID, clientAP)
+	encodeRelayInnerHeader(plain[:relayInnerHdrLen], entryID, clientAP, now.Unix(), seq)
 	copy(plain[relayInnerHdrLen:], payload)
 
-	out := aead.Seal(dst[:relayUDPPrefixLen], dst[4:16], plain, dst[0:16])
+	out := aead.Seal(dst[:relayNonceLen], dst[:relayNonceLen], plain, dst[:relayNonceLen])
+	rc.maskNonce(out)
 	return out, nil
 }
 
-func openRelayUDPPacket(aead cipher.AEAD, dst, raw []byte) (entryID uint16, clientAP netip.AddrPort, payload []byte, ok bool) {
-	if len(raw) < relayUDPPrefixLen+relayInnerHdrLen+aead.Overhead() {
-		return 0, netip.AddrPort{}, nil, false
+func openRelayPacket(rc *relayCrypto, aead cipher.AEAD, dst, raw []byte, now time.Time) (entryID uint16, bootID [16]byte, seq uint64, clientAP netip.AddrPort, payload []byte, ok bool) {
+	if len(raw) < relayNonceLen+relayInnerHdrLen+aead.Overhead() {
+		return 0, bootID, 0, netip.AddrPort{}, nil, false
 	}
-	if raw[0] != relayUDPMagic[0] || raw[1] != relayUDPMagic[1] || raw[2] != relayUDPMagic[2] || raw[3] != relayUDPMagic[3] {
-		return 0, netip.AddrPort{}, nil, false
+	var nonce [relayNonceLen]byte
+	if !rc.unmaskNonceInto(raw, &nonce) {
+		return 0, bootID, 0, netip.AddrPort{}, nil, false
 	}
-	plain, err := aead.Open(dst[:0], raw[4:16], raw[relayUDPPrefixLen:], raw[0:16])
+	plain, err := aead.Open(dst[:0], nonce[:], raw[relayNonceLen:], nonce[:])
 	if err != nil {
-		return 0, netip.AddrPort{}, nil, false
+		return 0, bootID, 0, netip.AddrPort{}, nil, false
 	}
-	eid, ap, valid := decodeRelayInnerHeader(plain)
-	if !valid {
-		return 0, netip.AddrPort{}, nil, false
+	eid, ap, ts, innerSeq, valid := decodeRelayInnerHeader(plain)
+	if !valid || innerSeq == 0 || innerSeq != be.Uint64(nonce[16:24]) {
+		return 0, bootID, 0, netip.AddrPort{}, nil, false
 	}
-	// Ensure nonce entryID matches authenticated header entryID.
-	if be.Uint16(raw[4:6]) != eid {
-		return 0, netip.AddrPort{}, nil, false
+	skew := now.Unix() - ts
+	maxSkew := int64(relayMaxClockSkew / time.Second)
+	if skew < -maxSkew || skew > maxSkew {
+		return 0, bootID, 0, netip.AddrPort{}, nil, false
 	}
-	return eid, ap, plain[relayInnerHdrLen:], true
+	copy(bootID[:], nonce[0:16])
+	return eid, bootID, innerSeq, ap, plain[relayInnerHdrLen:], true
+}
+
+// --- Per-(EntryID, BootID) ReplayFilter & Anti-Hijack Tracker ---
+
+type relayBootKey struct {
+	entryID uint16
+	bootID  [16]byte
+}
+
+type relayReplayEntry struct {
+	filter   ReplayFilter
+	maxSeq   uint64
+	lastSeen time.Time
+}
+
+type relayReplayTable struct {
+	mu           sync.Mutex
+	entries      map[relayBootKey]*relayReplayEntry
+	latestBoot   map[uint16][16]byte
+	latestBootAt map[uint16]time.Time
+	lastSweep    time.Time
+}
+
+func newRelayReplayTable() *relayReplayTable {
+	return &relayReplayTable{
+		entries:      make(map[relayBootKey]*relayReplayEntry, 16),
+		latestBoot:   make(map[uint16][16]byte, 8),
+		latestBootAt: make(map[uint16]time.Time, 8),
+	}
+}
+
+// Accept checks (entryID, bootID, seq) against the sliding anti-replay window.
+// Returns (accepted, isLatest) where isLatest is true only when this packet strictly advances
+// the active boot session for entryID (preventing replayed/stale traffic from hijacking relayAddr).
+func (t *relayReplayTable) Accept(entryID uint16, bootID [16]byte, seq uint64, now time.Time) (accepted bool, isLatest bool) {
+	if entryID == 0 || seq == 0 {
+		return false, false
+	}
+	key := relayBootKey{entryID: entryID, bootID: bootID}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if now.Sub(t.lastSweep) >= 60*time.Second || len(t.entries) >= relayReplayMaxKeys {
+		t.lastSweep = now
+		for k, e := range t.entries {
+			if now.Sub(e.lastSeen) > relayReplayIdleTTL {
+				delete(t.entries, k)
+			}
+		}
+	}
+
+	ent := t.entries[key]
+	if ent == nil {
+		if len(t.entries) >= relayReplayMaxKeys {
+			return false, false
+		}
+		ent = &relayReplayEntry{}
+		t.entries[key] = ent
+	}
+	if !ent.filter.Accept(seq) {
+		return false, false
+	}
+	ent.lastSeen = now
+	advanced := seq > ent.maxSeq
+	if advanced {
+		ent.maxSeq = seq
+	}
+
+	curBoot, hasBoot := t.latestBoot[entryID]
+	if !hasBoot || curBoot == bootID {
+		t.latestBoot[entryID] = bootID
+		t.latestBootAt[entryID] = now
+		return true, advanced
+	}
+	// A brand-new bootID (relay restart) takes over relayAddr only on a fresh sequence.
+	if advanced && !now.Before(t.latestBootAt[entryID]) {
+		t.latestBoot[entryID] = bootID
+		t.latestBootAt[entryID] = now
+		return true, true
+	}
+	return true, false
 }
 
 // --- Zero-Knowledge Edge Entry Relay ---
@@ -156,13 +321,14 @@ type EntryRelayConfig struct {
 }
 
 // EntryRelay runs on an edge node (distinct ASN/IP) and forwards encrypted client lanes
-// over an AEAD-authenticated backhaul to a shared backend Rill Core.
+// over an XChaCha20-Poly1305 authenticated backhaul to a shared backend Rill Core.
 type EntryRelay struct {
 	cfg      EntryRelayConfig
-	aead     cipher.AEAD
-	bootByte byte
+	rc       *relayCrypto
+	bootID   [16]byte
 	txSeq    atomic.Uint64
 	tcpSeq   atomic.Uint64
+	rxReplay *relayReplayTable
 }
 
 // NewEntryRelay validates cfg and initializes an EntryRelay.
@@ -170,16 +336,19 @@ func NewEntryRelay(cfg EntryRelayConfig) (*EntryRelay, error) {
 	if cfg.EntryID == 0 {
 		return nil, errors.New("rill relay: EntryID must be in 1..65535")
 	}
-	aead, err := deriveRelayAEAD(cfg.RelayPSK)
+	rc, err := deriveRelayCrypto(cfg.RelayPSK)
 	if err != nil {
 		return nil, err
 	}
-	var b [1]byte
-	_, _ = rand.Read(b[:])
+	var bootID [16]byte
+	if _, err := rand.Read(bootID[:]); err != nil {
+		return nil, err
+	}
 	return &EntryRelay{
 		cfg:      cfg,
-		aead:     aead,
-		bootByte: b[0],
+		rc:       rc,
+		bootID:   bootID,
+		rxReplay: newRelayReplayTable(),
 	}, nil
 }
 
@@ -211,7 +380,7 @@ func (r *EntryRelay) ServeUDP(ctx context.Context, publicSock *net.UDPConn) erro
 	// Public client -> Core backhaul.
 	go func() {
 		var rxBuf [relayMaxBackhaul]byte
-		var txBuf [relayMaxBackhaul + 64]byte
+		var txBuf [relayMaxBackhaul + 128]byte
 		for {
 			n, from, rerr := publicSock.ReadFromUDPAddrPort(rxBuf[:])
 			if rerr != nil {
@@ -222,7 +391,7 @@ func (r *EntryRelay) ServeUDP(ctx context.Context, publicSock *net.UDPConn) erro
 				continue
 			}
 			seq := r.txSeq.Add(1)
-			pkt, serr := sealRelayUDPPacket(r.aead, txBuf[:0], r.cfg.EntryID, 0, r.bootByte, seq, from, rxBuf[:n])
+			pkt, serr := sealRelayPacket(r.rc, r.rc.r2cUDP, txBuf[:0], r.cfg.EntryID, r.bootID, seq, from, rxBuf[:n], time.Now())
 			if serr != nil {
 				continue
 			}
@@ -232,16 +401,20 @@ func (r *EntryRelay) ServeUDP(ctx context.Context, publicSock *net.UDPConn) erro
 
 	// Core backhaul -> Public client.
 	go func() {
-		var rxBuf [relayMaxBackhaul + 64]byte
-		var plainBuf [relayMaxBackhaul]byte
+		var rxBuf [relayMaxBackhaul + 128]byte
+		var plainBuf [relayMaxBackhaul + relayInnerHdrLen]byte
 		for {
 			n, rerr := backhaul.Read(rxBuf[:])
 			if rerr != nil {
 				errCh <- rerr
 				return
 			}
-			eid, clientAP, payload, ok := openRelayUDPPacket(r.aead, plainBuf[:0], rxBuf[:n])
+			now := time.Now()
+			eid, bootID, seq, clientAP, payload, ok := openRelayPacket(r.rc, r.rc.c2rUDP, plainBuf[:0], rxBuf[:n], now)
 			if !ok || eid != r.cfg.EntryID || len(payload) == 0 {
+				continue
+			}
+			if accepted, _ := r.rxReplay.Accept(eid, bootID, seq, now); !accepted {
 				continue
 			}
 			_, _ = publicSock.WriteToUDPAddrPort(payload, clientAP)
@@ -260,7 +433,7 @@ func (r *EntryRelay) ServeUDP(ctx context.Context, publicSock *net.UDPConn) erro
 }
 
 // ServeTCP accepts public TLS 1.3 / HTTP/2 client TCP connections on publicLn, prepends an
-// AEAD-authenticated Entry metadata preamble to CoreTCPAddr, and splices raw ciphertext bytes.
+// XChaCha20-Poly1305 authenticated Entry metadata preamble to CoreTCPAddr, and splices raw ciphertext bytes.
 func (r *EntryRelay) ServeTCP(ctx context.Context, publicLn net.Listener) error {
 	if strings.TrimSpace(r.cfg.CoreTCPAddr) == "" {
 		return errors.New("rill relay: CoreTCPAddr is required for TCP forwarding")
@@ -304,18 +477,15 @@ func (r *EntryRelay) handleTCPClient(ctx context.Context, cliConn net.Conn) {
 		clientAP = netip.MustParseAddrPort("0.0.0.0:0")
 	}
 
-	var preamble [relayTCPFrameLen]byte
-	copy(preamble[0:4], relayTCPMagic[:])
-	be.PutUint16(preamble[4:6], r.cfg.EntryID)
-	preamble[6] = 2 // TCP preamble direction tag
-	preamble[7] = r.bootByte
-	be.PutUint64(preamble[8:16], r.tcpSeq.Add(1))
-	var inner [relayInnerHdrLen]byte
-	encodeRelayInnerHeader(inner[:], r.cfg.EntryID, clientAP)
-	r.aead.Seal(preamble[16:16], preamble[4:16], inner[:], preamble[0:16])
+	var preambleBuf [relayTCPFrameLen]byte
+	seq := r.tcpSeq.Add(1)
+	preamble, err := sealRelayPacket(r.rc, r.rc.r2cTCP, preambleBuf[:0], r.cfg.EntryID, r.bootID, seq, clientAP, nil, time.Now())
+	if err != nil {
+		return
+	}
 
 	_ = coreConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if _, err := coreConn.Write(preamble[:]); err != nil {
+	if _, err := coreConn.Write(preamble); err != nil {
 		return
 	}
 	_ = coreConn.SetWriteDeadline(time.Time{})
@@ -354,61 +524,109 @@ func (a coreIngressPeerAddr) String() string {
 func (a coreIngressPeerAddr) EntryID() uint16                { return a.entryID }
 func (a coreIngressPeerAddr) ClientAddrPort() netip.AddrPort { return a.clientAP }
 
+type queuedCoreIngressPkt struct {
+	data []byte
+	peer coreIngressPeerAddr
+}
+
 // coreIngressPacketConn adapts an authenticated multi-entry UDP backhaul socket into a
 // standard net.PacketConn consumed directly by quic.Transport + HTTP/3 MASQUE on Rill Core.
 type coreIngressPacketConn struct {
 	sock        *net.UDPConn
-	aead        cipher.AEAD
-	bootByte    byte
+	rc          *relayCrypto
+	bootID      [16]byte
 	txSeq       atomic.Uint64
+	rxReplay    *relayReplayTable
 	realityGate *quicRealityGate
+
+	queueMu      sync.Mutex
+	realityQueue []queuedCoreIngressPkt
 
 	relayMu   sync.RWMutex
 	relayAddr map[uint16]netip.AddrPort
 }
 
 func newCoreIngressPacketConn(sock *net.UDPConn, relayPSK string) (*coreIngressPacketConn, error) {
-	aead, err := deriveRelayAEAD(relayPSK)
+	rc, err := deriveRelayCrypto(relayPSK)
 	if err != nil {
 		return nil, err
 	}
-	var b [1]byte
-	_, _ = rand.Read(b[:])
+	var bootID [16]byte
+	if _, err := rand.Read(bootID[:]); err != nil {
+		return nil, err
+	}
 	tuneStdQUICSocket(sock)
 	return &coreIngressPacketConn{
 		sock:      sock,
-		aead:      aead,
-		bootByte:  b[0],
+		rc:        rc,
+		bootID:    bootID,
+		rxReplay:  newRelayReplayTable(),
 		relayAddr: make(map[uint16]netip.AddrPort, 8),
 	}, nil
 }
 
+func (c *coreIngressPacketConn) popRealityPkt() (queuedCoreIngressPkt, bool) {
+	c.queueMu.Lock()
+	if len(c.realityQueue) == 0 {
+		c.queueMu.Unlock()
+		return queuedCoreIngressPkt{}, false
+	}
+	q := c.realityQueue[0]
+	copy(c.realityQueue, c.realityQueue[1:])
+	c.realityQueue[len(c.realityQueue)-1] = queuedCoreIngressPkt{}
+	c.realityQueue = c.realityQueue[:len(c.realityQueue)-1]
+	c.queueMu.Unlock()
+	return q, true
+}
+
 func (c *coreIngressPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	var raw [relayMaxBackhaul + 64]byte
-	var plain [relayMaxBackhaul]byte
+	var raw [relayMaxBackhaul + 128]byte
+	var plain [relayMaxBackhaul + relayInnerHdrLen]byte
 	for {
+		if q, ok := c.popRealityPkt(); ok {
+			return copy(p, q.data), q.peer, nil
+		}
 		n, from, err := c.sock.ReadFromUDPAddrPort(raw[:])
 		if err != nil {
 			return 0, nil, err
 		}
-		eid, clientAP, payload, ok := openRelayUDPPacket(c.aead, plain[:0], raw[:n])
+		now := time.Now()
+		eid, bootID, seq, clientAP, payload, ok := openRelayPacket(c.rc, c.rc.r2cUDP, plain[:0], raw[:n], now)
 		if !ok || len(payload) == 0 {
 			continue
 		}
-		c.relayMu.RLock()
-		cur := c.relayAddr[eid]
-		c.relayMu.RUnlock()
-		if cur != from {
-			c.relayMu.Lock()
-			c.relayAddr[eid] = from
-			c.relayMu.Unlock()
+		accepted, isLatest := c.rxReplay.Accept(eid, bootID, seq, now)
+		if !accepted {
+			continue
+		}
+		if isLatest {
+			c.relayMu.RLock()
+			cur := c.relayAddr[eid]
+			c.relayMu.RUnlock()
+			if cur != from {
+				c.relayMu.Lock()
+				c.relayAddr[eid] = from
+				c.relayMu.Unlock()
+			}
 		}
 		if c.realityGate != nil {
 			sendBack := func(out []byte, to netip.AddrPort) {
 				_, _ = c.WriteTo(out, coreIngressPeerAddr{entryID: eid, clientAP: to})
 			}
-			if c.realityGate.InterceptPacketFunc(sendBack, payload, clientAP) {
+			deliver, intercepted := c.realityGate.InspectPacketFunc(sendBack, payload, clientAP)
+			if intercepted {
 				continue
+			}
+			if len(deliver) > 0 {
+				peer := coreIngressPeerAddr{entryID: eid, clientAP: clientAP}
+				if len(deliver) > 1 {
+					c.queueMu.Lock()
+					for _, dp := range deliver[1:] {
+						c.realityQueue = append(c.realityQueue, queuedCoreIngressPkt{data: dp, peer: peer})
+					}
+					c.queueMu.Unlock()
+				}
+				return copy(p, deliver[0]), peer, nil
 			}
 		}
 		copied := copy(p, payload)
@@ -427,9 +645,9 @@ func (c *coreIngressPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if !relayAP.IsValid() {
 		return 0, errors.New("rill core ingress: unknown entry relay address")
 	}
-	var txBuf [relayMaxBackhaul + 64]byte
+	var txBuf [relayMaxBackhaul + 128]byte
 	seq := c.txSeq.Add(1)
-	sealed, err := sealRelayUDPPacket(c.aead, txBuf[:0], peer.entryID, 1, c.bootByte, seq, peer.clientAP, p)
+	sealed, err := sealRelayPacket(c.rc, c.rc.c2rUDP, txBuf[:0], peer.entryID, c.bootID, seq, peer.clientAP, p, time.Now())
 	if err != nil {
 		return 0, err
 	}
@@ -474,8 +692,8 @@ func (s *Server) ServeCoreIngressUDP(sock *net.UDPConn, relayPSK string) error {
 	}
 	tlsConf := cp.buildQUICTLSConfig()
 	quicConf := defaultStdQUICConfig()
-	// Account for 50B backhaul encapsulation overhead so encapsulated packets never fragment on 1500B links.
-	quicConf.InitialPacketSize = 1232
+	// Account for 78B XChaCha20-Poly1305 backhaul encapsulation so packets never fragment on 1492B PPPoE links.
+	quicConf.InitialPacketSize = 1200
 	quicConf.DisablePathMTUDiscovery = true
 
 	tr := &quic.Transport{Conn: ic, ConnectionIDLength: stdQUICServerConnIDLen}
@@ -571,7 +789,7 @@ func (s *Server) handleCoreIngressLegacyQUICConn(ctx context.Context, conn *quic
 		return
 	}
 	pump := newQuicLanePump(conn, nil, nil, sess, nil, cubicMode)
-	lane := sess.AddStdQUICLaneWithEntry(laneID, randomUint64(), remoteAP, isV6, entryID, 0, 1232, pump.send, pump.sendBatch, pump.canSend, pump.close)
+	lane := sess.AddStdQUICLaneWithEntry(laneID, randomUint64(), remoteAP, isV6, entryID, 0, 1200, pump.send, pump.sendBatch, pump.canSend, pump.close)
 	if lane == nil {
 		pump.close()
 		_ = str.Close()
@@ -612,8 +830,9 @@ func (c *coreIngressTCPConn) RemoteAddr() net.Addr {
 }
 
 type coreIngressTCPListener struct {
-	ln   net.Listener
-	aead cipher.AEAD
+	ln       net.Listener
+	rc       *relayCrypto
+	rxReplay *relayReplayTable
 }
 
 func (l *coreIngressTCPListener) Accept() (net.Conn, error) {
@@ -632,18 +851,14 @@ func (l *coreIngressTCPListener) Accept() (net.Conn, error) {
 			continue
 		}
 		_ = raw.SetReadDeadline(time.Time{})
-		if preamble[0] != relayTCPMagic[0] || preamble[1] != relayTCPMagic[1] || preamble[2] != relayTCPMagic[2] || preamble[3] != relayTCPMagic[3] {
-			_ = raw.Close()
-			continue
-		}
+		now := time.Now()
 		var plainBuf [relayInnerHdrLen]byte
-		plain, oerr := l.aead.Open(plainBuf[:0], preamble[4:16], preamble[16:], preamble[0:16])
-		if oerr != nil {
+		eid, bootID, seq, clientAP, _, ok := openRelayPacket(l.rc, l.rc.r2cTCP, plainBuf[:0], preamble[:], now)
+		if !ok {
 			_ = raw.Close()
 			continue
 		}
-		eid, clientAP, valid := decodeRelayInnerHeader(plain)
-		if !valid || be.Uint16(preamble[4:6]) != eid {
+		if accepted, _ := l.rxReplay.Accept(eid, bootID, seq, now); !accepted {
 			_ = raw.Close()
 			continue
 		}
@@ -657,11 +872,15 @@ func (l *coreIngressTCPListener) Addr() net.Addr { return l.ln.Addr() }
 // ServeCoreIngressTCP wraps a TCP listener to authenticate multi-entry Entry Relay preambles
 // and serves them through Rill Core's standard ServeRealityTCP (HTTP/2 HTTPT or legacy TLS).
 func (s *Server) ServeCoreIngressTCP(ln net.Listener, relayPSK, fallbackAddr string) error {
-	aead, err := deriveRelayAEAD(relayPSK)
+	rc, err := deriveRelayCrypto(relayPSK)
 	if err != nil {
 		return err
 	}
-	return s.ServeRealityTCP(&coreIngressTCPListener{ln: ln, aead: aead}, fallbackAddr)
+	return s.ServeRealityTCP(&coreIngressTCPListener{
+		ln:       ln,
+		rc:       rc,
+		rxReplay: newRelayReplayTable(),
+	}, fallbackAddr)
 }
 
 var _ *mtls.Config // keep mtls import explicit if needed

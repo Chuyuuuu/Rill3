@@ -35,6 +35,8 @@ const (
 	PktTypeLaneJoin    byte = 0x30
 	PktTypeData        byte = 0x40
 	PktTypeLaneAck     byte = 0x50
+	PktTypePQClientKey byte = 0x60 // ML-KEM-768 encapsulation key for UPGen UDP hybrid PQ upgrade
+	PktTypePQServerCT  byte = 0x70 // ML-KEM-768 ciphertext reply for UPGen UDP hybrid PQ upgrade
 
 	CipherAuto             byte = 0
 	CipherAES128GCM        byte = 1
@@ -593,22 +595,30 @@ func (id *Identity) OpenServerHello(pkt []byte, hdr *[WireHeaderLen]byte, chSalt
 
 type SessionCrypto struct {
 	id        *Identity
+	server    bool
 	cipherID  byte
 	sessionID uint64
+	salt      [12]byte
 	ctrlAEAD  cipher.AEAD // authenticates LaneJoin / LaneAck
+	txLenAEAD cipher.AEAD // authenticates UPGen-TCP 2-byte length chunks (TX)
+	rxLenAEAD cipher.AEAD // authenticates UPGen-TCP 2-byte length chunks (RX)
 
-	txMu      sync.RWMutex
-	txPhase   byte
-	txSecret  [2][32]byte
-	txAEAD    [2]cipher.AEAD
-	txSince   time.Time
-	txCount   atomic.Uint64
+	txMu     sync.RWMutex
+	txPhase  byte
+	txSecret [2][32]byte
+	txAEAD   [2]cipher.AEAD
+	txSince  time.Time
+	txCount  atomic.Uint64
 
 	rxMu       sync.RWMutex
 	rxPhase    byte
 	rxSecret   [2][32]byte
 	rxAEAD     [2]cipher.AEAD
 	rxHasPhase [2]bool
+
+	pqMu      sync.Mutex
+	pqDone    bool
+	pqReplyCT []byte // Cached encrypted ML-KEM ciphertext on server for idempotent UDP retries
 }
 
 func NewSessionCrypto(id *Identity, server bool, cipherID byte, sessionID uint64, sharedSecret []byte, salt [12]byte) (*SessionCrypto, error) {
@@ -625,13 +635,23 @@ func NewSessionCrypto(id *Identity, server bool, cipherID byte, sessionID uint64
 	if err != nil {
 		return nil, err
 	}
+	c2sLenRaw, err := hkdfExpand(sharedSecret, salt[:], "rill-v2-c2s-len", 32)
+	if err != nil {
+		return nil, err
+	}
+	s2cLenRaw, err := hkdfExpand(sharedSecret, salt[:], "rill-v2-s2c-len", 32)
+	if err != nil {
+		return nil, err
+	}
 	ctrlAEAD, err := chacha20poly1305.New(ctrlRaw)
 	if err != nil {
 		return nil, err
 	}
 	txRaw, rxRaw := c2sRaw, s2cRaw
+	txLenRaw, rxLenRaw := c2sLenRaw, s2cLenRaw
 	if server {
 		txRaw, rxRaw = s2cRaw, c2sRaw
+		txLenRaw, rxLenRaw = s2cLenRaw, c2sLenRaw
 	}
 	txA, err := makeAEAD(cipherID, txRaw)
 	if err != nil {
@@ -641,11 +661,23 @@ func NewSessionCrypto(id *Identity, server bool, cipherID byte, sessionID uint64
 	if err != nil {
 		return nil, err
 	}
+	txLenA, err := makeAEAD(cipherID, txLenRaw)
+	if err != nil {
+		return nil, err
+	}
+	rxLenA, err := makeAEAD(cipherID, rxLenRaw)
+	if err != nil {
+		return nil, err
+	}
 	sc := &SessionCrypto{
 		id:        id,
+		server:    server,
 		cipherID:  cipherID,
 		sessionID: sessionID,
+		salt:      salt,
 		ctrlAEAD:  ctrlAEAD,
+		txLenAEAD: txLenA,
+		rxLenAEAD: rxLenA,
 		txSince:   time.Now(),
 	}
 	copy(sc.txSecret[0][:], txRaw)
@@ -654,6 +686,69 @@ func NewSessionCrypto(id *Identity, server bool, cipherID byte, sessionID uint64
 	sc.rxAEAD[0] = rxA
 	sc.rxHasPhase[0] = true
 	return sc, nil
+}
+
+// UpgradePQ mixes an ML-KEM-768 post-quantum shared secret into both TX/RX data-plane
+// and TCP length-chunk keys before any application payload is sent (used by UPGen-UDP).
+func (sc *SessionCrypto) UpgradePQ(mlkemSS []byte) error {
+	if sc == nil || len(mlkemSS) == 0 {
+		return errCrypto
+	}
+	sc.txMu.Lock()
+	sc.rxMu.Lock()
+	defer sc.rxMu.Unlock()
+	defer sc.txMu.Unlock()
+
+	txMix := make([]byte, 0, 32+len(mlkemSS))
+	txMix = append(txMix, sc.txSecret[sc.txPhase][:]...)
+	txMix = append(txMix, mlkemSS...)
+	rxMix := make([]byte, 0, 32+len(mlkemSS))
+	rxMix = append(rxMix, sc.rxSecret[sc.rxPhase][:]...)
+	rxMix = append(rxMix, mlkemSS...)
+
+	txRaw, err := hkdfExpand(txMix, sc.salt[:], "rill-v2-pq-data", 32)
+	if err != nil {
+		return err
+	}
+	rxRaw, err := hkdfExpand(rxMix, sc.salt[:], "rill-v2-pq-data", 32)
+	if err != nil {
+		return err
+	}
+	txLenRaw, err := hkdfExpand(txMix, sc.salt[:], "rill-v2-pq-len", 32)
+	if err != nil {
+		return err
+	}
+	rxLenRaw, err := hkdfExpand(rxMix, sc.salt[:], "rill-v2-pq-len", 32)
+	if err != nil {
+		return err
+	}
+	txA, err := makeAEAD(sc.cipherID, txRaw)
+	if err != nil {
+		return err
+	}
+	rxA, err := makeAEAD(sc.cipherID, rxRaw)
+	if err != nil {
+		return err
+	}
+	txLenA, err := makeAEAD(sc.cipherID, txLenRaw)
+	if err != nil {
+		return err
+	}
+	rxLenA, err := makeAEAD(sc.cipherID, rxLenRaw)
+	if err != nil {
+		return err
+	}
+	copy(sc.txSecret[0][:], txRaw)
+	copy(sc.rxSecret[0][:], rxRaw)
+	sc.txAEAD[0] = txA
+	sc.rxAEAD[0] = rxA
+	sc.txPhase = 0
+	sc.rxPhase = 0
+	sc.rxHasPhase[0] = true
+	sc.rxHasPhase[1] = false
+	sc.txLenAEAD = txLenA
+	sc.rxLenAEAD = rxLenA
+	return nil
 }
 
 func (sc *SessionCrypto) maybeRotateTX() (byte, cipher.AEAD) {

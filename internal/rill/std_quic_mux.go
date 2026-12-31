@@ -102,6 +102,12 @@ func udpAddrToNormalizedAddrPort(addr *net.UDPAddr) netip.AddrPort {
 	return netip.AddrPort{}
 }
 
+type queuedQUICPkt struct {
+	data    []byte
+	from    netip.AddrPort
+	localIP netip.Addr
+}
+
 // stdQUICMuxConn wraps *net.UDPConn for quic-go's OOBCapablePacketConn (and batchConn on
 // Unix/Linux). It passes all Initial, Handshake, TLS 1.3, Stream 0 auth, probe, and
 // -quic-cc cubic packets straight to quic-go, while intercepting authenticated 1-RTT
@@ -115,21 +121,21 @@ type stdQUICMuxConn struct {
 	caps     SocketCaps
 
 	// Lock-free copy-on-write lookup tables (mutated only on lane join/close).
-	tableMu          sync.Mutex
-	fastTable        *fastQUICTable
-	suppressMap      atomic.Pointer[map[suppressPeerDCID]int]
-	suppressLenMask  atomic.Uint32
-	suppressAll      atomic.Bool
+	tableMu         sync.Mutex
+	fastTable       *fastQUICTable
+	suppressMap     atomic.Pointer[map[suppressPeerDCID]int]
+	suppressLenMask atomic.Uint32
+	suppressAll     atomic.Bool
 
 	// Per-socket single-reader-goroutine scratch arrays so shared fastTable dispatch is 0-alloc & race-free.
 	rxNonce [12]byte
 	rxMask  [16]byte
 
 	// Client-side handshake CID observation (set during quic-go handshake before auth stream).
-	cidMu          sync.Mutex
-	obsClientDCID  cidKey
-	obsServerDCID  [stdFast1RTTCIDLen]byte
-	hasObsCIDs     bool
+	cidMu         sync.Mutex
+	obsClientDCID cidKey
+	obsServerDCID [stdFast1RTTCIDLen]byte
+	hasObsCIDs    bool
 
 	// Server-side per-peer destination IP observation (IP_PKTINFO / IPV6_PKTINFO) so
 	// multi-homed / SLAAC servers reply from the exact IP address the client dialed.
@@ -137,10 +143,41 @@ type stdQUICMuxConn struct {
 	peerLocal   map[netip.AddrPort]netip.Addr
 
 	// Optional QUIC-REALITY pre-handshake knock gate (active when Cover==CoverReality && no real CA cert).
-	realityGate *quicRealityGate
+	realityGate  *quicRealityGate
+	realityQMu   sync.Mutex
+	realityQueue []queuedQUICPkt
 
 	// Platform-specific RX state (e.g., Linux UDP_GRO 64 KiB buffer).
 	rxState muxConnRXState
+}
+
+func (m *stdQUICMuxConn) enqueueRealityPkts(pkts [][]byte, from netip.AddrPort, localIP netip.Addr) {
+	if len(pkts) == 0 {
+		return
+	}
+	m.realityQMu.Lock()
+	for _, p := range pkts {
+		m.realityQueue = append(m.realityQueue, queuedQUICPkt{
+			data:    p,
+			from:    from,
+			localIP: localIP,
+		})
+	}
+	m.realityQMu.Unlock()
+}
+
+func (m *stdQUICMuxConn) popRealityPkt() (queuedQUICPkt, bool) {
+	m.realityQMu.Lock()
+	if len(m.realityQueue) == 0 {
+		m.realityQMu.Unlock()
+		return queuedQUICPkt{}, false
+	}
+	p := m.realityQueue[0]
+	copy(m.realityQueue, m.realityQueue[1:])
+	m.realityQueue[len(m.realityQueue)-1] = queuedQUICPkt{}
+	m.realityQueue = m.realityQueue[:len(m.realityQueue)-1]
+	m.realityQMu.Unlock()
+	return p, true
 }
 
 func (m *stdQUICMuxConn) rememberPeerLocalIP(ap netip.AddrPort, localIP netip.Addr) {
@@ -337,7 +374,14 @@ func (m *stdQUICMuxConn) tryDispatchFast(raw []byte, from netip.AddrPort, localI
 		}
 	}
 	if m.isServer && m.realityGate != nil {
-		return m.realityGate.InterceptPacket(m.UDPConn, raw, from)
+		deliver, intercepted := m.realityGate.InspectPacket(m.UDPConn, raw, from)
+		if intercepted {
+			return true
+		}
+		if len(deliver) > 0 {
+			m.enqueueRealityPkts(deliver, from, localIP)
+			return true
+		}
 	}
 	return false
 }
@@ -393,6 +437,13 @@ func (m *stdQUICMuxConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 
 func (m *stdQUICMuxConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
+		if q, ok := m.popRealityPkt(); ok {
+			if m.isServer && q.localIP.IsValid() {
+				m.rememberPeerLocalIP(q.from, q.localIP)
+			}
+			n := copy(b, q.data)
+			return n, net.UDPAddrFromAddrPort(q.from), nil
+		}
 		n, ap, err := m.UDPConn.ReadFromUDPAddrPort(b)
 		if err != nil {
 			return 0, nil, err
@@ -406,6 +457,13 @@ func (m *stdQUICMuxConn) ReadFrom(b []byte) (int, net.Addr, error) {
 
 func (m *stdQUICMuxConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr, error) {
 	for {
+		if q, ok := m.popRealityPkt(); ok {
+			if m.isServer && q.localIP.IsValid() {
+				m.rememberPeerLocalIP(q.from, q.localIP)
+			}
+			n := copy(b, q.data)
+			return n, 0, 0, net.UDPAddrFromAddrPort(q.from), nil
+		}
 		n, oobn, flags, ap, err := m.UDPConn.ReadMsgUDPAddrPort(b, oob)
 		if err != nil {
 			return 0, 0, 0, nil, err

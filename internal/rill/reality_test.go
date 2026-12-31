@@ -272,8 +272,8 @@ func TestDualStackREALITY_ZeroCert_ActiveProbingAndEndToEnd(t *testing.T) {
 		for _, l := range sess.lanes {
 			if l.phase == laneActive && l.fastQUIC != nil {
 				fastCount++
-				if l.fastQUIC.rxDCIDLen != realityQUICSCIDLen {
-					t.Errorf("expected client RX DCID len=%d (16B knock SCID), got %d", realityQUICSCIDLen, l.fastQUIC.rxDCIDLen)
+				if l.fastQUIC.rxDCIDLen != realityQUICClientCIDLen {
+					t.Errorf("expected client RX DCID len=%d (standard 8B QUIC CID), got %d", realityQUICClientCIDLen, l.fastQUIC.rxDCIDLen)
 				}
 			}
 		}
@@ -404,18 +404,21 @@ func TestDualStackREALITY_ReplayAttackRoutedToDonor(t *testing.T) {
 	cli.Close()
 
 	c2s, _ := proxy.snapshot()
-	var capturedInit []byte
+	// Capture ALL Initial packets of the client's first flight (ML-KEM-768 spans 2 Initials).
+	var capturedInits [][]byte
 	for _, p := range c2s {
-		if len(p.data) >= quicMinInitialSize && p.data[0]&0xF0 == 0xC0 {
-			capturedInit = append([]byte(nil), p.data...)
-			break
+		if len(p.data) >= 24 && p.data[0]&0xF0 == 0xC0 {
+			capturedInits = append(capturedInits, append([]byte(nil), p.data...))
+			if len(capturedInits) >= 2 {
+				break
+			}
 		}
 	}
-	if len(capturedInit) == 0 {
-		t.Fatal("did not capture QUIC-REALITY Initial packet")
+	if len(capturedInits) == 0 {
+		t.Fatal("did not capture QUIC-REALITY Initial packet(s)")
 	}
 
-	// Replay capturedInit from a brand-new probe UDP socket: MUST be routed to Donor (FallbackRelay Flows > 0)!
+	// Replay captured Initial flight from a brand-new probe UDP socket: MUST be routed to Donor (FallbackRelay Flows > 0)!
 	qGate, err := srv.getQuicRealityGate()
 	if err != nil || qGate == nil || qGate.fallback == nil {
 		t.Fatalf("missing quicRealityGate/fallback: %v", err)
@@ -426,7 +429,9 @@ func TestDualStackREALITY_ReplayAttackRoutedToDonor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer probeSock.Close()
-	_, _ = probeSock.Write(capturedInit)
+	for _, pkt := range capturedInits {
+		_, _ = probeSock.Write(pkt)
+	}
 	_ = probeSock.SetReadDeadline(time.Now().Add(2 * time.Second))
 	var replyBuf [2048]byte
 	n, rerr := probeSock.Read(replyBuf[:])
@@ -478,7 +483,7 @@ func TestDualStackREALITY_ReplayAttackRoutedToDonor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legitTLS := stdtls.Client(rawDial, tlsConf)
+	legitTLS := mtls.Client(rawDial, tlsConf)
 	if err := legitTLS.Handshake(); err != nil {
 		t.Fatalf("legitimate TCP-REALITY handshake failed: %v", err)
 	}
@@ -526,7 +531,7 @@ func TestDualStackREALITY_ReplayAttackRoutedToDonor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer wc.Close()
-	wtc := stdtls.Client(wc, wrongConf)
+	wtc := mtls.Client(wc, wrongConf)
 	if err := wtc.Handshake(); err == nil {
 		t.Fatal("wrong-PSK REALITY client accepted Donor's CA certificate instead of aborting on Ed25519 pin!")
 	}

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
-	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
@@ -19,30 +18,32 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/metacubex/mlkem"
 )
 
 // UPGen / Proteus-inspired Unidentified Protocol Generation (USENIX Security '25)
 // combined with structural byte-distribution envelope rules (Ex1–Ex4).
 //
-// Each Rill/4 deployment deterministically derives a unique Protocol Specification File (PSF)
-// from HKDF-SHA256(serverPub, PSK, "rill4-upgen-psf-v1"):
-//   - Strategy 0 (Ex2): 7..12 byte deployment-unique printable ASCII protocol prefix.
-//   - Strategy 1 (Ex1): 2..5 byte sparse binary header + low-popcount trailing padding
-//                       guaranteeing average popcount(pkt)/len(pkt) <= 3.15 (<= 3.4 threshold).
-//   - Strategy 2 (Ex3): 100% printable ASCII base64url-framed handshake envelope (>50% ASCII).
-//   - Strategy 3 (Ex4): 3..7 byte opaque binary header + 24..36 byte contiguous printable ASCII
-//                       session tag (>20 contiguous ASCII bytes).
-//   - Data plane: deployment-unique 2..6 byte binary prefix + masked flags/phase + XOR-masked
-//                 64-bit laneToken + XOR-masked 32-bit pktNum + AEAD ciphertext/tag.
-//
-// Every envelope is self-delimiting (usable verbatim on both UDP datagrams and byte-0 TCP streams)
-// and authenticated with a keyed 8-byte HMAC-SHA256 MAC BEFORE entering Rill's ECDH/Ed25519
-// handshake, ensuring silent-drop probe resistance with zero cross-deployment static signature.
+// Security hardening:
+//   - Per-peer Protocol Specification File (PSF) derived via HKDF-SHA256 from id.ObfsKey
+//     (Static-Static X25519 DH + serverPub + clientPub + PSK) — NEVER from public serverPub
+//     alone, and with full MultiIdentity isolation across co-tenants.
+//   - Hybrid Post-Quantum X25519 + ML-KEM-768 key exchange on BOTH UPGen-UDP and UPGen-TCP.
+//   - UPGen-UDP data plane applies AES-128 tag-based header protection across ALL 13 header
+//     bytes (flags, laneToken, pktNum) after the short deployment-unique prefix — zero
+//     constant laneToken, zero constant FlagsBase, zero visible XOR-counter.
+//   - UPGen-TCP data plane authenticates EVERY 2-byte length header with a dedicated AEAD
+//     16-byte tag (18B encrypted+authenticated length chunk) BEFORE reading payload bytes —
+//     eliminating repeating XOR masks and NDSS '20 TCP length-field active-probing oracles.
+//   - Full UPGen-TCP lane join support so -tcp-rail auto/always seamlessly rescues degraded
+//     UPGen-UDP sessions.
 
 const (
 	upgenMaxWireOverhead = 40 // Up to 6B prefix + 1B flags + 8B token + 4B pktNum + 16B AEAD tag (+5B margin)
 	upgenMACLen          = 8
 	upgenMaxCtrlPayload  = 1100
+	upgenTCPLenChunkSize = 2 + WireTagLen // 18B: AEAD-authenticated 2B (len | phase<<15) + 16B tag
 )
 
 type upgenStrategy uint8
@@ -70,23 +71,13 @@ type upgenProfile struct {
 	PadMin        int
 	PadSpan       int
 
-	// Steady-state UDP data-plane framing unique to this deployment.
+	// Steady-state UDP data-plane framing unique to this peer/deployment.
 	DataPrefix    [6]byte
 	DataPrefixLen int // 2..6
 	DataHdrLen    int // DataPrefixLen + 1(flags) + 8(token) + 4(pktNum) = 15..19
 	FlagsBase     byte
 	TokenMask     uint64
 	PktNumXOR     uint32
-}
-
-func (id *Identity) upgenServerPub() ed25519.PublicKey {
-	if id == nil {
-		return nil
-	}
-	if id.Server {
-		return id.LocalPub
-	}
-	return id.PeerPub
 }
 
 func (id *Identity) upgenProfile() *upgenProfile {
@@ -96,15 +87,16 @@ func (id *Identity) upgenProfile() *upgenProfile {
 	if p := id.upgenProf.Load(); p != nil {
 		return p
 	}
-	p := deriveUPGenProfile(id.upgenServerPub(), id.PSK)
+	p := deriveUPGenProfileFromObfsKey(id.ObfsKey)
 	id.upgenProf.Store(p)
 	return p
 }
 
-func deriveUPGenProfile(serverPub ed25519.PublicKey, psk string) *upgenProfile {
-	seed, err := hkdf.Key(sha256.New, serverPub, []byte(psk), "rill4-upgen-psf-v1", 96)
+// deriveUPGenProfileFromObfsKey derives a unique PSF strictly from Static-Static DH ObfsKey.
+func deriveUPGenProfileFromObfsKey(obfsKey [32]byte) *upgenProfile {
+	seed, err := hkdf.Key(sha256.New, obfsKey[:], nil, "rill4-upgen-psf-v2", 96)
 	if err != nil {
-		sum := sha256.Sum256(append(append([]byte(nil), serverPub...), []byte(psk)...))
+		sum := sha256.Sum256(obfsKey[:])
 		seed = make([]byte, 96)
 		copy(seed, sum[:])
 	}
@@ -147,7 +139,6 @@ func deriveUPGenProfile(serverPub ed25519.PublicKey, psk string) *upgenProfile {
 
 	p.DataPrefixLen = 2 + int(seed[16]%5) // 2..6 bytes
 	copy(p.DataPrefix[:p.DataPrefixLen], seed[17:17+p.DataPrefixLen])
-	// Ensure DataPrefix never accidentally starts with DTLS 1.2 (0x16 0xFE) or QUIC Long Header bit clash concerns.
 	if p.DataPrefix[0] == 0x16 && p.DataPrefix[1] == 0xFE {
 		p.DataPrefix[1] ^= 0x55
 	}
@@ -189,7 +180,7 @@ func totalPopcount(b []byte) int {
 	return total
 }
 
-// WrapUPGenControl encodes rawCtrl into this deployment's unique self-delimiting UPGen
+// WrapUPGenControl encodes rawCtrl into this peer's unique self-delimiting UPGen
 // handshake/control envelope satisfying Ex1–Ex4 envelope rules.
 func (id *Identity) WrapUPGenControl(rawCtrl []byte) ([]byte, error) {
 	if len(rawCtrl) < WireOverhead || len(rawCtrl) > upgenMaxCtrlPayload {
@@ -209,7 +200,6 @@ func (id *Identity) WrapUPGenControl(rawCtrl []byte) ([]byte, error) {
 
 	switch p.Strategy {
 	case upgenStratASCIIPrefix:
-		// Wire: [ASCIIPrefix (7..12B) | rawLen (2B) | padLen (1B) | mac (8B) | rawCtrl | pad]
 		hdrLen := p.CtrlPrefixLen + 3
 		out := make([]byte, hdrLen+upgenMACLen+len(rawCtrl)+padLen)
 		copy(out[:p.CtrlPrefixLen], p.CtrlPrefix[:p.CtrlPrefixLen])
@@ -222,17 +212,12 @@ func (id *Identity) WrapUPGenControl(rawCtrl []byte) ([]byte, error) {
 		return out, nil
 
 	case upgenStratLowPopcount:
-		// Wire: [SparseBinPrefix (2..5B) | rawLen (2B) | padLen (2B) | mac (8B) | rawCtrl | sparsePad]
-		// Compute sparsePad length so total popcount / total len <= 3.15 (safely below Ex1 <= 3.4).
 		hdrLen := p.CtrlPrefixLen + 4
 		baseLen := hdrLen + upgenMACLen + len(rawCtrl)
 		tmp := make([]byte, baseLen)
 		copy(tmp[:p.CtrlPrefixLen], p.CtrlPrefix[:p.CtrlPrefixLen])
 		be.PutUint16(tmp[p.CtrlPrefixLen:p.CtrlPrefixLen+2], uint16(len(rawCtrl)))
-		// Estimate bits in base payload (reserve 2B for padLen after calculating).
 		baseBits := totalPopcount(tmp[:p.CtrlPrefixLen+2]) + 16 + totalPopcount(rawCtrl) + upgenMACLen*5
-		// Each sparse pad byte has <=1 bit set (avg 8/9 ≈ 0.89). Solve: (baseBits + 1.0*P) / (baseLen + P) <= 3.10
-		// => P >= (baseBits - 3.10*baseLen) / 2.10
 		needPad := int(float64(baseBits-3*baseLen)/2.0) + 12 + padLen
 		if needPad < 16 {
 			needPad = 16
@@ -248,10 +233,8 @@ func (id *Identity) WrapUPGenControl(rawCtrl []byte) ([]byte, error) {
 		copy(out[hdrLen:hdrLen+upgenMACLen], mac[:])
 		copy(out[hdrLen+upgenMACLen:], rawCtrl)
 		randomLowPopBytes(out[baseLen:])
-		// Guarantee strict Ex1 bound (<= 3.25) even on worst-case random rawCtrl bit-weight.
 		for float64(totalPopcount(out))/float64(len(out)) > 3.25 && len(out) < MaxWireDatagram-16 {
 			var extra [16]byte
-			// Zero bytes pull popcount down rapidly while preserving padLen accuracy.
 			out = append(out, extra[:]...)
 			be.PutUint16(out[p.CtrlPrefixLen+2:p.CtrlPrefixLen+4], uint16(len(out)-baseLen))
 			mac = p.computeCtrlMAC(out[:hdrLen], rawCtrl)
@@ -260,7 +243,6 @@ func (id *Identity) WrapUPGenControl(rawCtrl []byte) ([]byte, error) {
 		return out, nil
 
 	case upgenStratHighASCII:
-		// Wire (100% printable ASCII): [ASCIIPrefix | delim | base64url(len2|mac8|rawCtrl) | delim | asciiPad | '\n']
 		inner := make([]byte, 2+upgenMACLen+len(rawCtrl))
 		be.PutUint16(inner[0:2], uint16(len(rawCtrl)))
 		mac := p.computeCtrlMAC(p.CtrlPrefix[:p.CtrlPrefixLen], rawCtrl)
@@ -281,7 +263,6 @@ func (id *Identity) WrapUPGenControl(rawCtrl []byte) ([]byte, error) {
 		return out, nil
 
 	case upgenStratContigASCII:
-		// Wire: [BinPrefix (3..7B) | tagLen (1B) | rawLen (2B) | padLen (1B) | asciiTag (24..36B) | mac (8B) | rawCtrl | pad]
 		hdrLen := p.CtrlPrefixLen + 4 + p.TagLen
 		out := make([]byte, hdrLen+upgenMACLen+len(rawCtrl)+padLen)
 		copy(out[:p.CtrlPrefixLen], p.CtrlPrefix[:p.CtrlPrefixLen])
@@ -298,7 +279,7 @@ func (id *Identity) WrapUPGenControl(rawCtrl []byte) ([]byte, error) {
 	return nil, errWire
 }
 
-// UnwrapUPGenControl verifies the deployment's unique UPGen prefix + keyed MAC and extracts rawCtrl.
+// UnwrapUPGenControl verifies the peer's unique UPGen prefix + keyed MAC and extracts rawCtrl.
 func (id *Identity) UnwrapUPGenControl(pkt []byte) ([]byte, bool) {
 	p := id.upgenProfile()
 	if p == nil || len(pkt) < p.CtrlPrefixLen+upgenMACLen+WireOverhead {
@@ -473,11 +454,12 @@ func (id *Identity) readUPGenControlFromStream(br *bufio.Reader) ([]byte, bool) 
 	return nil, false
 }
 
-// --- UPGen UDP Data-Plane Seal, O(1) Token Parse & Open ---
+// --- UPGen UDP Data-Plane Seal, O(1) Tag-Masked Token Parse & Open ---
 
-// sealDataUPGen seals a data-plane UDP datagram with this deployment's unique binary header layout:
+// sealDataUPGen seals a data-plane UDP datagram with full AES-128 tag-based header protection
+// across all 13 metadata bytes (flags, laneToken, pktNumLow):
 //
-//	[DataPrefix (2..6B) | flags+maskedPhase (1B) | maskedToken (8B) | maskedPktNumLow (4B) | AEAD(plain) + 16B tag]
+//	[DataPrefix (2..6B) | AES_HP_Mask(flags(1B) || laneToken(8B) || pktNumLow(4B)) | AEAD(plain) + 16B tag]
 func (sc *SessionCrypto) sealDataUPGen(dst []byte, laneToken uint64, laneID uint32, pktNum uint64, plain []byte) ([]byte, error) {
 	p := sc.id.upgenProfile()
 	if p == nil || len(plain) > MaxPlaintext || len(dst) < p.DataHdrLen+len(plain)+WireTagLen {
@@ -496,14 +478,17 @@ func (sc *SessionCrypto) sealDataUPGen(dst []byte, laneToken uint64, laneID uint
 
 	pkt := aead.Seal(hdr, nonce[:], plain, hdr)
 
-	// Mask the 1-bit keyPhase using trailing AEAD tag so key rotation never leaks.
+	// Full AES-128 header protection over all 13 bytes (flags + laneToken + pktNumLow)
+	// keyed by the trailing 16-byte AEAD tag: zero constant token or monotonic counter on wire!
 	var mask [16]byte
 	sc.id.HPBlock.Encrypt(mask[:], pkt[len(pkt)-WireTagLen:])
-	pkt[p.DataPrefixLen] ^= mask[0] & 1
+	for i := range 13 {
+		pkt[p.DataPrefixLen+i] ^= mask[i]
+	}
 	return pkt, nil
 }
 
-// ParseUPGenDataToken extracts the 64-bit laneToken in O(1) for this deployment's UPGen profile.
+// ParseUPGenDataToken unmasks the 13-byte header via AES-128 HP and extracts laneToken in O(1).
 func (id *Identity) ParseUPGenDataToken(pkt []byte) (uint64, bool) {
 	p := id.upgenProfile()
 	if p == nil || len(pkt) < p.DataHdrLen+WireTagLen {
@@ -512,14 +497,21 @@ func (id *Identity) ParseUPGenDataToken(pkt []byte) (uint64, bool) {
 	if !bytes.Equal(pkt[:p.DataPrefixLen], p.DataPrefix[:p.DataPrefixLen]) {
 		return 0, false
 	}
-	if pkt[p.DataPrefixLen]&0xFE != p.FlagsBase {
+	var mask [16]byte
+	id.HPBlock.Encrypt(mask[:], pkt[len(pkt)-WireTagLen:])
+	flags := pkt[p.DataPrefixLen] ^ mask[0]
+	if flags&0xFE != p.FlagsBase {
 		return 0, false
 	}
-	tok := be.Uint64(pkt[p.DataPrefixLen+1:p.DataPrefixLen+9]) ^ p.TokenMask
+	var tokBuf [8]byte
+	for i := range 8 {
+		tokBuf[i] = pkt[p.DataPrefixLen+1+i] ^ mask[1+i]
+	}
+	tok := be.Uint64(tokBuf[:]) ^ p.TokenMask
 	return tok, true
 }
 
-// OpenDataUPGen unmasks keyPhase and decrypts a UPGen-framed UDP data datagram.
+// OpenDataUPGen unmasks all 13 metadata bytes and decrypts a UPGen-framed UDP data datagram.
 func (sc *SessionCrypto) OpenDataUPGen(dst, pkt []byte, laneToken uint64, laneID uint32, largest uint64) ([]byte, uint64, error) {
 	p := sc.id.upgenProfile()
 	if p == nil || len(pkt) < p.DataHdrLen+WireTagLen {
@@ -531,8 +523,10 @@ func (sc *SessionCrypto) OpenDataUPGen(dst, pkt []byte, laneToken uint64, laneID
 	var mask [16]byte
 	sc.id.HPBlock.Encrypt(mask[:], pkt[len(pkt)-WireTagLen:])
 	var hdr [20]byte
-	copy(hdr[:p.DataHdrLen], pkt[:p.DataHdrLen])
-	hdr[p.DataPrefixLen] ^= mask[0] & 1
+	copy(hdr[:p.DataPrefixLen], pkt[:p.DataPrefixLen])
+	for i := range 13 {
+		hdr[p.DataPrefixLen+i] = pkt[p.DataPrefixLen+i] ^ mask[i]
+	}
 	if hdr[p.DataPrefixLen]&0xFE != p.FlagsBase {
 		return nil, 0, errCrypto
 	}
@@ -546,7 +540,42 @@ func (sc *SessionCrypto) OpenDataUPGen(dst, pkt []byte, laneToken uint64, laneID
 	return plain, pktNum, err
 }
 
-// --- UPGen-TCP Rail (First TCP packet strictly satisfies Ex1–Ex4 rules!) ---
+// --- UPGen UDP Hybrid Post-Quantum ML-KEM-768 Upgrade Packets ---
+
+// SealUPGenPQPacket seals a masked PktTypePQClientKey (0x60) or PktTypePQServerCT (0x70)
+// UDP packet carrying the 1184B ML-KEM-768 encapsulation key or 1088B ciphertext.
+func (sc *SessionCrypto) SealUPGenPQPacket(dst []byte, pktType byte, nonceSalt uint32, body []byte) ([]byte, error) {
+	if len(dst) < WireHeaderLen+len(body)+WireTagLen {
+		return nil, errWire
+	}
+	hdr := dst[:WireHeaderLen]
+	be.PutUint64(hdr[0:8], sc.sessionID)
+	hdr[8] = pktType
+	be.PutUint32(hdr[9:13], nonceSalt)
+
+	var nonce [12]byte
+	copy(nonce[0:7], hdr[0:7])
+	nonce[7] = pktType
+	copy(nonce[8:12], hdr[9:13])
+
+	pkt := sc.ctrlAEAD.Seal(hdr, nonce[:], body, hdr)
+	sc.id.MaskHeader(pkt)
+	return pkt, nil
+}
+
+// OpenUPGenPQPacket decrypts and authenticates a masked PktTypePQClientKey or PktTypePQServerCT packet.
+func (sc *SessionCrypto) OpenUPGenPQPacket(pkt []byte, hdr *[WireHeaderLen]byte) ([]byte, error) {
+	if len(pkt) < WireHeaderLen+WireTagLen {
+		return nil, errCrypto
+	}
+	var nonce [12]byte
+	copy(nonce[0:7], hdr[0:7])
+	nonce[7] = hdr[8]
+	copy(nonce[8:12], hdr[9:13])
+	return sc.ctrlAEAD.Open(nil, nonce[:], pkt[WireHeaderLen:], hdr[:])
+}
+
+// --- UPGen-TCP Rail (AEAD-Authenticated Length Chunks + Hybrid ML-KEM-768 KEX + Multi-User) ---
 
 type upgenTCPRailPump struct {
 	conn      net.Conn
@@ -554,6 +583,7 @@ type upgenTCPRailPump struct {
 	sc        *SessionCrypto
 	lane      *laneState
 	sess      *Session
+	laneID    uint32
 	txSeq     uint64
 	rxSeq     uint64
 	txCh      chan quicTxBuf
@@ -561,15 +591,16 @@ type upgenTCPRailPump struct {
 	closeOnce sync.Once
 }
 
-func newUPGenTCPRailPump(conn net.Conn, br *bufio.Reader, sc *SessionCrypto, sess *Session, lane *laneState) *upgenTCPRailPump {
+func newUPGenTCPRailPump(conn net.Conn, br *bufio.Reader, sc *SessionCrypto, sess *Session, lane *laneState, laneID uint32) *upgenTCPRailPump {
 	return &upgenTCPRailPump{
-		conn: conn,
-		br:   br,
-		sc:   sc,
-		lane: lane,
-		sess: sess,
-		txCh: make(chan quicTxBuf, stdTLSTxQueueCap),
-		done: make(chan struct{}),
+		conn:   conn,
+		br:     br,
+		sc:     sc,
+		lane:   lane,
+		sess:   sess,
+		laneID: laneID,
+		txCh:   make(chan quicTxBuf, stdTLSTxQueueCap),
+		done:   make(chan struct{}),
 	}
 }
 
@@ -610,10 +641,17 @@ func (p *upgenTCPRailPump) send(pkt []byte) error {
 	}
 }
 
+func (p *upgenTCPRailPump) tcpNonceDomain() uint32 {
+	// Per-lane domain ensures a TCP rail joined onto an existing UDP SessionCrypto never
+	// collides with any UDP laneID nonce (high bit 0x80000000 reserved for TCP rails).
+	return 0x80000000 | (p.laneID & 0x7FFFFFFF)
+}
+
 func (p *upgenTCPRailPump) txLoop() {
 	bw := bufio.NewWriterSize(p.conn, stdTLSWriteBufSize)
-	prof := p.sc.id.upgenProfile()
-	var lenHdr [2]byte
+	domain := p.tcpNonceDomain()
+	var plainLen [2]byte
+	var encLenBuf [upgenTCPLenChunkSize]byte
 	var ctBuf [MaxWireDatagram + 64]byte
 	for {
 		var first quicTxBuf
@@ -625,17 +663,23 @@ func (p *upgenTCPRailPump) txLoop() {
 		}
 		writeOne := func(item quicTxBuf) error {
 			p.txSeq++
-			phase, aead := p.sc.maybeRotateTX()
-			var nonce [12]byte
-			be.PutUint32(nonce[0:4], 0x55504754) // "UPGT" TCP stream nonce domain
-			be.PutUint64(nonce[4:12], p.txSeq)
-			// Mask frame length + 1-bit keyPhase (bit 15) with per-deployment key + sequence.
-			mask := uint16(prof.TokenMask>>uint((p.txSeq%4)*16)) ^ uint16(p.txSeq*2654435761)
-			rawLen := uint16(item.n) | (uint16(phase&1) << 15)
-			be.PutUint16(lenHdr[:], rawLen^mask)
-			ct := aead.Seal(ctBuf[:0], nonce[:], item.buf[:item.n], lenHdr[:])
+			phase, dataAEAD := p.sc.maybeRotateTX()
+
+			// 1. AEAD-authenticated 2-byte length + phase header (18B on wire -> zero length oracle!).
+			var lenNonce [12]byte
+			be.PutUint32(lenNonce[0:4], domain^0x5550474C) // "UPGL" ^ laneDomain
+			be.PutUint64(lenNonce[4:12], p.txSeq)
+			be.PutUint16(plainLen[:], uint16(item.n)|(uint16(phase&1)<<15))
+			encLen := p.sc.txLenAEAD.Seal(encLenBuf[:0], lenNonce[:], plainLen[:], nil)
+
+			// 2. AEAD-authenticated payload bound to encLen as AAD.
+			var dataNonce [12]byte
+			be.PutUint32(dataNonce[0:4], domain)
+			be.PutUint64(dataNonce[4:12], p.txSeq)
+			ct := dataAEAD.Seal(ctBuf[:0], dataNonce[:], item.buf[:item.n], encLen)
 			putWireBuf(item.buf)
-			if _, err := bw.Write(lenHdr[:]); err != nil {
+
+			if _, err := bw.Write(encLen); err != nil {
 				return err
 			}
 			_, err := bw.Write(ct)
@@ -648,7 +692,7 @@ func (p *upgenTCPRailPump) txLoop() {
 			return
 		}
 	drainLoop:
-		for bw.Buffered() < stdTLSWriteBufSize-MaxWireDatagram-32 {
+		for bw.Buffered() < stdTLSWriteBufSize-MaxWireDatagram-64 {
 			select {
 			case next := <-p.txCh:
 				if err := writeOne(next); err != nil {
@@ -689,20 +733,28 @@ func (p *upgenTCPRailPump) rxLoop() {
 			p.sess.onRailClosed(p.lane.id)
 		}
 	}()
-	prof := p.sc.id.upgenProfile()
-	var lenHdr [2]byte
+	domain := p.tcpNonceDomain()
+	var encLen [upgenTCPLenChunkSize]byte
+	var plainLenBuf [2]byte
 	var ctBuf [MaxWireDatagram + 64]byte
 	var plainBuf [MaxWireDatagram + 16]byte
 	for {
 		if p.sess.Context().Err() != nil {
 			return
 		}
-		if _, err := io.ReadFull(p.br, lenHdr[:]); err != nil {
+		// Read & cryptographically authenticate the 18B length chunk BEFORE trusting payload length!
+		if _, err := io.ReadFull(p.br, encLen[:]); err != nil {
 			return
 		}
 		p.rxSeq++
-		mask := uint16(prof.TokenMask>>uint((p.rxSeq%4)*16)) ^ uint16(p.rxSeq*2654435761)
-		rawLen := be.Uint16(lenHdr[:]) ^ mask
+		var lenNonce [12]byte
+		be.PutUint32(lenNonce[0:4], domain^0x5550474C)
+		be.PutUint64(lenNonce[4:12], p.rxSeq)
+		decLen, err := p.sc.rxLenAEAD.Open(plainLenBuf[:0], lenNonce[:], encLen[:], nil)
+		if err != nil || len(decLen) != 2 {
+			return
+		}
+		rawLen := be.Uint16(decLen)
 		phase := byte(rawLen >> 15)
 		n := int(rawLen & 0x7FFF)
 		if n < StdPlainHdrLen || n > MaxWireDatagram {
@@ -712,7 +764,7 @@ func (p *upgenTCPRailPump) rxLoop() {
 		if _, err := io.ReadFull(p.br, ctBuf[:ctLen]); err != nil {
 			return
 		}
-		plain, err := p.sc.openDataWithAAD(plainBuf[:0], ctBuf[:ctLen], lenHdr[:], phase, 0x55504754, p.rxSeq)
+		plain, err := p.sc.openDataWithAAD(plainBuf[:0], ctBuf[:ctLen], encLen[:], phase, domain, p.rxSeq)
 		if err != nil {
 			return
 		}
@@ -729,13 +781,13 @@ func (p *upgenTCPRailPump) close() {
 	})
 }
 
-// serveUPGenTCP accepts UPGen-TCP connections whose first TCP packet uses this deployment's
-// unique UPGen Ex1–Ex4 envelope (zero TLS / zero certificate).
+// serveUPGenTCP accepts UPGen-TCP connections across ALL authorized MultiIdentity peers.
+// First TCP packet satisfies Ex1–Ex4 envelope rules via each peer's ObfsKey-derived PSF,
+// followed by ML-KEM-768 hybrid key exchange (standalone) or LaneJoin onto an existing session.
 // Unauthorized or replayed probes are silently dropped (zero bytes replied).
 func (s *Server) serveUPGenTCP(ln net.Listener) error {
-	id := s.primaryIdentity()
-	if id == nil {
-		return errors.New("rill upgen tcp server requires Identity")
+	if s.primaryIdentity() == nil {
+		return errors.New("rill upgen tcp server requires Identity or Peers")
 	}
 	go func() {
 		<-s.ctx.Done()
@@ -749,51 +801,62 @@ func (s *Server) serveUPGenTCP(ln net.Listener) error {
 			}
 			return err
 		}
-		go s.handleUPGenTCPConn(rc, id)
+		go s.handleUPGenTCPConn(rc)
 	}
 }
 
-func (s *Server) handleUPGenTCPConn(rc net.Conn, id *Identity) {
+func (s *Server) matchUPGenPeerTCP(br *bufio.Reader) *Identity {
+	peers := s.peerRegistry().Peers()
+	if len(peers) == 0 {
+		return nil
+	}
+	maxPref := 0
+	for _, pe := range peers {
+		if pe == nil || pe.ID == nil {
+			continue
+		}
+		if prof := pe.ID.upgenProfile(); prof != nil && prof.CtrlPrefixLen > maxPref {
+			maxPref = prof.CtrlPrefixLen
+		}
+	}
+	if maxPref == 0 {
+		return nil
+	}
+	// Read fixed maxPref bytes before checking any prefix so probes cannot measure individual prefix lengths.
+	head, err := br.Peek(maxPref)
+	if err != nil {
+		return nil
+	}
+	for _, pe := range peers {
+		if pe == nil || pe.ID == nil {
+			continue
+		}
+		prof := pe.ID.upgenProfile()
+		if prof != nil && bytes.Equal(head[:prof.CtrlPrefixLen], prof.CtrlPrefix[:prof.CtrlPrefixLen]) {
+			return pe.ID
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleUPGenTCPConn(rc net.Conn) {
 	if tc, ok := rc.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
 	_ = rc.SetDeadline(time.Now().Add(6 * time.Second))
 	br := bufio.NewReaderSize(rc, 32<<10)
-	rawCtrl, ok := id.readUPGenControlFromStream(br)
-	if !ok {
+	id := s.matchUPGenPeerTCP(br)
+	if id == nil {
 		_ = rc.Close() // Silent drop: 0 bytes sent to prober
 		return
 	}
+	rawCtrl, ok := id.readUPGenControlFromStream(br)
+	if !ok {
+		_ = rc.Close()
+		return
+	}
 	var hdr [WireHeaderLen]byte
-	if !id.UnmaskHeaderInto(rawCtrl, &hdr) || hdr[8]&0xF0 != PktTypeClientHello {
-		_ = rc.Close()
-		return
-	}
-	ch, err := id.OpenClientHello(rawCtrl, &hdr)
-	if err != nil || !s.acceptSalt(ch.Salt) {
-		_ = rc.Close()
-		return
-	}
-	cliPub, err := ecdh.X25519().NewPublicKey(ch.ClientPub[:])
-	if err != nil {
-		_ = rc.Close()
-		return
-	}
-	srvEphem, err := ecdh.X25519().GenerateKey(randReader)
-	if err != nil {
-		_ = rc.Close()
-		return
-	}
-	shared, err := srvEphem.ECDH(cliPub)
-	if err != nil {
-		_ = rc.Close()
-		return
-	}
-	cipherID := PreferredCipher(ch.Cipher)
-	sessionID := randomUint64()
-	laneToken := randomUint64()
-	sc, err := NewSessionCrypto(id, true, cipherID, sessionID, shared, ch.Salt)
-	if err != nil {
+	if !id.UnmaskHeaderInto(rawCtrl, &hdr) {
 		_ = rc.Close()
 		return
 	}
@@ -807,48 +870,182 @@ func (s *Server) handleUPGenTCPConn(rc net.Conn, id *Identity) {
 		isV6 = true
 	}
 
-	sess := s.spawnSession(sessionID, nil, clientPublicKey(id.PeerPub), CoverUPGen, int(ch.Lanes))
-	if sess == nil {
-		_ = rc.Close()
-		return
-	}
-	sess.Start()
+	switch hdr[8] & 0xF0 {
+	case PktTypeLaneJoin:
+		// Attach a UPGen-TCP rescue rail to an existing UPGen-UDP Session!
+		sessionID := be.Uint64(hdr[0:8])
+		v, exists := s.sessions.Load(sessionID)
+		if !exists {
+			_ = rc.Close()
+			return
+		}
+		sess := v.(*Session)
+		if sess.opts.Cover != CoverUPGen || sess.crypto == nil || sess.owner != clientPublicKey(id.PeerPub) {
+			_ = rc.Close()
+			return
+		}
+		laneID, laneToken, joinSeq, err := sess.crypto.OpenLaneCtrl(rawCtrl, &hdr)
+		if err != nil || laneID == 0 || laneToken == 0 {
+			_ = rc.Close()
+			return
+		}
+		sess.joinReplayMu.Lock()
+		live := sess.ctx.Err() == nil && sess.joinReplay.Accept(joinSeq)
+		sess.joinReplayMu.Unlock()
+		if !live {
+			_ = rc.Close()
+			return
+		}
 
-	wire := getWireBuf()
-	shPkt, err := id.SealServerHello(wire[:], ch, srvEphem, cipherID, sessionID, laneToken)
-	if err != nil {
+		wire := getWireBuf()
+		ackPkt, err := sess.crypto.SealLaneCtrl(wire[:], PktTypeLaneAck, laneID, laneToken, joinSeq, randomUint32())
+		if err != nil {
+			putWireBuf(wire)
+			_ = rc.Close()
+			return
+		}
+		outPkt, err := id.WrapUPGenControl(ackPkt)
 		putWireBuf(wire)
-		sess.Close()
-		_ = rc.Close()
-		return
-	}
-	outPkt, err := id.WrapUPGenControl(shPkt)
-	putWireBuf(wire)
-	if err != nil {
-		sess.Close()
-		_ = rc.Close()
-		return
-	}
-	if _, err := rc.Write(outPkt); err != nil {
-		sess.Close()
-		_ = rc.Close()
-		return
-	}
-	_ = rc.SetDeadline(time.Time{})
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+		if _, err := rc.Write(outPkt); err != nil {
+			_ = rc.Close()
+			return
+		}
+		_ = rc.SetDeadline(time.Time{})
 
-	pump := newUPGenTCPRailPump(rc, br, sc, sess, nil)
-	lane := sess.AddPlainRailWithEntry(1, laneToken, isV6, entryID, 0, WideProbeDatagram, pump.send, pump.canSend, pump.close)
-	if lane == nil {
-		pump.close()
-		sess.Close()
+		pump := newUPGenTCPRailPump(rc, br, sess.crypto, sess, nil, laneID)
+		lane := sess.AddPlainRailWithEntry(laneID, laneToken, isV6, entryID, 0, WideProbeDatagram, pump.send, pump.canSend, pump.close)
+		if lane == nil {
+			pump.close()
+			return
+		}
+		pump.lane = lane
+		pump.start()
 		return
+
+	case PktTypeClientHello:
+		ch, err := id.OpenClientHello(rawCtrl, &hdr)
+		if err != nil || !s.acceptSalt(ch.Salt) {
+			_ = rc.Close()
+			return
+		}
+		// Read AEAD-encrypted 1184B ML-KEM-768 encapsulation key immediately following ClientHello.
+		var encEK [mlkem.EncapsulationKeySize768 + WireTagLen]byte
+		if _, err := io.ReadFull(br, encEK[:]); err != nil {
+			_ = rc.Close()
+			return
+		}
+		ekAEAD, err := id.handshakeAEAD(ch.Salt[:], "rill-v2-pq-ek")
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+		ekBytes, err := ekAEAD.Open(nil, ch.Salt[:], encEK[:], ch.ClientPub[:])
+		if err != nil || len(ekBytes) != mlkem.EncapsulationKeySize768 {
+			_ = rc.Close()
+			return
+		}
+		encapKey, err := mlkem.NewEncapsulationKey768(ekBytes)
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+
+		cliPub, err := ecdh.X25519().NewPublicKey(ch.ClientPub[:])
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+		srvEphem, err := ecdh.X25519().GenerateKey(randReader)
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+		x25519SS, err := srvEphem.ECDH(cliPub)
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+		mlkemSS, mlkemCT := encapKey.Encapsulate()
+		hybridIKM := make([]byte, 0, len(mlkemSS)+len(x25519SS))
+		hybridIKM = append(hybridIKM, mlkemSS...)
+		hybridIKM = append(hybridIKM, x25519SS...)
+		hybridSS, err := hkdfExpand(hybridIKM, ch.Salt[:], "rill-v2-pq-hybrid", 32)
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+
+		cipherID := PreferredCipher(ch.Cipher)
+		sessionID := randomUint64()
+		laneToken := randomUint64()
+		sc, err := NewSessionCrypto(id, true, cipherID, sessionID, hybridSS, ch.Salt)
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+
+		sess := s.spawnSession(sessionID, sc, clientPublicKey(id.PeerPub), CoverUPGen, int(ch.Lanes))
+		if sess == nil {
+			_ = rc.Close()
+			return
+		}
+		sess.Start()
+
+		wire := getWireBuf()
+		shPkt, err := id.SealServerHello(wire[:], ch, srvEphem, cipherID, sessionID, laneToken)
+		if err != nil {
+			putWireBuf(wire)
+			sess.Close()
+			_ = rc.Close()
+			return
+		}
+		outPkt, err := id.WrapUPGenControl(shPkt)
+		putWireBuf(wire)
+		if err != nil {
+			sess.Close()
+			_ = rc.Close()
+			return
+		}
+		ctAEAD, err := id.handshakeAEAD(ch.Salt[:], "rill-v2-pq-ct")
+		if err != nil {
+			sess.Close()
+			_ = rc.Close()
+			return
+		}
+		encCT := ctAEAD.Seal(nil, ch.Salt[:], mlkemCT, srvEphem.PublicKey().Bytes())
+
+		if _, err := rc.Write(outPkt); err != nil {
+			sess.Close()
+			_ = rc.Close()
+			return
+		}
+		if _, err := rc.Write(encCT); err != nil {
+			sess.Close()
+			_ = rc.Close()
+			return
+		}
+		_ = rc.SetDeadline(time.Time{})
+
+		pump := newUPGenTCPRailPump(rc, br, sc, sess, nil, 1)
+		lane := sess.AddPlainRailWithEntry(1, laneToken, isV6, entryID, 0, WideProbeDatagram, pump.send, pump.canSend, pump.close)
+		if lane == nil {
+			pump.close()
+			sess.Close()
+			return
+		}
+		pump.lane = lane
+		pump.start()
+	default:
+		_ = rc.Close()
 	}
-	pump.lane = lane
-	pump.start()
 }
 
-// dialUPGenTCPSession establishes a standalone UPGen-TCP session whose very first TCP packet
-// satisfies Ex1–Ex4 envelope rules via this deployment's unique UPGen PSF.
+// dialUPGenTCPSession establishes a standalone post-quantum (X25519 + ML-KEM-768) UPGen-TCP
+// session whose very first TCP packet satisfies Ex1–Ex4 envelope rules.
 func (c *Client) dialUPGenTCPSession(addr string) (*Session, error) {
 	cands := c.buildTCPDialCandidates(addr, 0)
 	if len(cands) == 0 {
@@ -871,6 +1068,18 @@ func (c *Client) dialUPGenTCPSession(addr string) (*Session, error) {
 		_ = rc.Close()
 		return nil, err
 	}
+	var mlkemSeed [mlkem.SeedSize]byte
+	if _, err := io.ReadFull(randReader, mlkemSeed[:]); err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	dk, err := mlkem.NewDecapsulationKey768(mlkemSeed[:])
+	if err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	ekBytes := dk.Encapsulator().Bytes()
+
 	cipherID := PreferredCipher(c.Options.Cipher)
 	var chBuf [MaxWireDatagram]byte
 	rawCH, salt, err := c.Identity.SealClientHelloMin(chBuf[:], ephem, cipherID, byte(c.Options.Lanes), 0)
@@ -883,7 +1092,19 @@ func (c *Client) dialUPGenTCPSession(addr string) (*Session, error) {
 		_ = rc.Close()
 		return nil, err
 	}
+	ekAEAD, err := c.Identity.handshakeAEAD(salt[:], "rill-v2-pq-ek")
+	if err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	encEK := ekAEAD.Seal(nil, salt[:], ekBytes, ephem.PublicKey().Bytes())
+
+	// Write wrappedCH first so packet #1 strictly satisfies Ex1–Ex4 rules, then send encrypted ML-KEM key.
 	if _, err := rc.Write(wrappedCH); err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	if _, err := rc.Write(encEK); err != nil {
 		_ = rc.Close()
 		return nil, err
 	}
@@ -904,17 +1125,48 @@ func (c *Client) dialUPGenTCPSession(addr string) (*Session, error) {
 		_ = rc.Close()
 		return nil, err
 	}
+
+	var encCT [mlkem.CiphertextSize768 + WireTagLen]byte
+	if _, err := io.ReadFull(br, encCT[:]); err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	ctAEAD, err := c.Identity.handshakeAEAD(salt[:], "rill-v2-pq-ct")
+	if err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	mlkemCT, err := ctAEAD.Open(nil, salt[:], encCT[:], sh.ServerPub[:])
+	if err != nil || len(mlkemCT) != mlkem.CiphertextSize768 {
+		_ = rc.Close()
+		return nil, errCrypto
+	}
+	mlkemSS, err := dk.Decapsulate(mlkemCT)
+	if err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+
 	srvPub, err := ecdh.X25519().NewPublicKey(sh.ServerPub[:])
 	if err != nil {
 		_ = rc.Close()
 		return nil, err
 	}
-	shared, err := ephem.ECDH(srvPub)
+	x25519SS, err := ephem.ECDH(srvPub)
 	if err != nil {
 		_ = rc.Close()
 		return nil, err
 	}
-	sc, err := NewSessionCrypto(c.Identity, false, sh.Cipher, sh.SessionID, shared, salt)
+	hybridIKM := make([]byte, 0, len(mlkemSS)+len(x25519SS))
+	hybridIKM = append(hybridIKM, mlkemSS...)
+	hybridIKM = append(hybridIKM, x25519SS...)
+	hybridSS, err := hkdfExpand(hybridIKM, salt[:], "rill-v2-pq-hybrid", 32)
+	if err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+
+	sc, err := NewSessionCrypto(c.Identity, false, sh.Cipher, sh.SessionID, hybridSS, salt)
 	if err != nil {
 		_ = rc.Close()
 		return nil, err
@@ -927,9 +1179,9 @@ func (c *Client) dialUPGenTCPSession(addr string) (*Session, error) {
 	}
 	opts := c.Options
 	opts.Cover = CoverUPGen
-	sess := NewPlainSession(c.ctx, false, sh.SessionID, opts)
+	sess := NewSession(c.ctx, false, sc, opts)
 	sess.onDatagram = c.dispatchServerDatagram
-	pump := newUPGenTCPRailPump(rc, br, sc, sess, nil)
+	pump := newUPGenTCPRailPump(rc, br, sc, sess, nil, 1)
 	lane := sess.AddPlainRailWithEntry(1, sh.LaneToken, isV6, target.entryID, target.ifaceID, WideProbeDatagram, pump.send, pump.canSend, pump.close)
 	if lane == nil {
 		pump.close()
@@ -940,4 +1192,84 @@ func (c *Client) dialUPGenTCPSession(addr string) (*Session, error) {
 	pump.start()
 	sess.Start()
 	return sess, nil
+}
+
+// attachUPGenTCPRail joins a UPGen-TCP rail onto an active UPGen-UDP Session so -tcp-rail auto/always
+// cleanly rescues degraded or blackholed UPGen-UDP sessions.
+func (c *Client) attachUPGenTCPRail(sess *Session, addr string) (*laneState, error) {
+	if sess == nil || sess.crypto == nil || sess.Context().Err() != nil {
+		return nil, errSessionClosed
+	}
+	cands := c.buildTCPDialCandidates(addr, -1)
+	if len(cands) == 0 {
+		return nil, errors.New("rill upgen tcp: no TCP endpoint configured")
+	}
+	target := cands[0]
+	dialCtx, cancel := context.WithTimeout(sess.Context(), 8*time.Second)
+	defer cancel()
+	rc, err := c.dialTCPBoundToIface(dialCtx, target.endpoint, target.ifaceName)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := rc.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	_ = rc.SetDeadline(time.Now().Add(6 * time.Second))
+
+	sess.stateMu.Lock()
+	laneID := sess.nextLaneID
+	sess.nextLaneID++
+	sess.stateMu.Unlock()
+	laneToken := randomUint64()
+	joinSeq := sess.nextJoinSeq.Add(1)
+
+	wire := getWireBuf()
+	rawJoin, err := sess.crypto.SealLaneCtrl(wire[:], PktTypeLaneJoin, laneID, laneToken, joinSeq, randomUint32())
+	if err != nil {
+		putWireBuf(wire)
+		_ = rc.Close()
+		return nil, err
+	}
+	wrappedJoin, err := c.Identity.WrapUPGenControl(rawJoin)
+	putWireBuf(wire)
+	if err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	if _, err := rc.Write(wrappedJoin); err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+
+	br := bufio.NewReaderSize(rc, 32<<10)
+	rawAck, ok := c.Identity.readUPGenControlFromStream(br)
+	if !ok {
+		_ = rc.Close()
+		return nil, errCrypto
+	}
+	var hdr [WireHeaderLen]byte
+	if !c.Identity.UnmaskHeaderInto(rawAck, &hdr) || hdr[8]&0xF0 != PktTypeLaneAck {
+		_ = rc.Close()
+		return nil, errCrypto
+	}
+	ackLaneID, ackToken, ackSeq, err := sess.crypto.OpenLaneCtrl(rawAck, &hdr)
+	if err != nil || ackLaneID != laneID || ackToken != laneToken || ackSeq != joinSeq {
+		_ = rc.Close()
+		return nil, errCrypto
+	}
+	_ = rc.SetDeadline(time.Time{})
+
+	isV6 := false
+	if ta, ok := rc.RemoteAddr().(*net.TCPAddr); ok && ta.IP.To4() == nil {
+		isV6 = true
+	}
+	pump := newUPGenTCPRailPump(rc, br, sess.crypto, sess, nil, laneID)
+	lane := sess.AddPlainRailWithEntry(laneID, laneToken, isV6, target.entryID, target.ifaceID, WideProbeDatagram, pump.send, pump.canSend, pump.close)
+	if lane == nil {
+		pump.close()
+		return nil, errSessionClosed
+	}
+	pump.lane = lane
+	pump.start()
+	return lane, nil
 }

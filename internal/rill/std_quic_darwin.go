@@ -39,6 +39,9 @@ func (m *stdQUICMuxConn) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
 	}
 	st := &m.rxState
 	for {
+		if cnt := m.drainRealityQueueToBatch(ms); cnt > 0 {
+			return cnt, nil
+		}
 		n, oobn, _, ap, err := m.UDPConn.ReadMsgUDPAddrPort(st.buf, st.oob)
 		if err != nil {
 			return 0, err
@@ -59,6 +62,21 @@ func (m *stdQUICMuxConn) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
 		}
 		return 1, nil
 	}
+}
+
+func (m *stdQUICMuxConn) drainRealityQueueToBatch(ms []ipv4.Message) int {
+	count := 0
+	for count < len(ms) {
+		q, ok := m.popRealityPkt()
+		if !ok {
+			break
+		}
+		ms[count].N = copy(ms[count].Buffers[0], q.data)
+		ms[count].Addr = m.cachedUDPAddr(q.from)
+		ms[count].NN = 0
+		count++
+	}
+	return count
 }
 
 func clearClientExtraSockOpts(*net.UDPConn, bool) {}

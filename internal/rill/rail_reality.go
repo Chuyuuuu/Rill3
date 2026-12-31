@@ -518,6 +518,9 @@ func (c *Client) AttachRealityRail(sess *Session, addr string) (*laneState, erro
 	if sess == nil || sess.Context().Err() != nil {
 		return nil, errSessionClosed
 	}
+	if c.Options.Cover.IsUPGen() {
+		return c.attachUPGenTCPRail(sess, addr)
+	}
 	cands := c.buildTCPDialCandidates(addr, -1)
 	if len(cands) == 0 {
 		return nil, errors.New("rill: no TCP endpoint configured")

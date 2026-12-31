@@ -188,33 +188,43 @@ func TestMimicQUICE2EChromeInitialAndActiveProbeFallback(t *testing.T) {
 
 	// Wire conformance inspection: decrypt captured Client Initial flights using ONLY the public RFC 9001 Initial salt!
 	// RFC 9001 §5.2: all Initial packets of a QUIC connection derive keys from the FIRST Client Initial DCID.
-	proxy.mu.Lock()
-	c2s := append([]capturedPkt(nil), proxy.c2sPkts...)
-	proxy.mu.Unlock()
-
+	// Note: under StealthStd, sibling lane joins are intentionally staggered (15..55ms+) to avoid
+	// synchronized N-way startup QUIC bursts, so allow a brief window after loopback transfer completes.
 	origDCID := make(map[netip.AddrPort][]byte)
 	decryptedInitials := 0
-	for _, cp := range c2s {
-		pkt := cp.data
-		if len(pkt) >= 16 && pkt[0]&0xF0 == 0xC0 {
-			hdr, perr := testParseQUICv1InitialHeader(pkt)
-			if perr != nil {
-				continue
-			}
-			keyDCID, seen := origDCID[cp.from]
-			if !seen {
-				if len(pkt) < quicMinInitialSize {
-					t.Fatalf("RFC 9000 violation: first QUIC Initial len=%d < 1200", len(pkt))
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		origDCID = make(map[netip.AddrPort][]byte)
+		decryptedInitials = 0
+		proxy.mu.Lock()
+		c2s := append([]capturedPkt(nil), proxy.c2sPkts...)
+		proxy.mu.Unlock()
+		for _, cp := range c2s {
+			pkt := cp.data
+			if len(pkt) >= 16 && pkt[0]&0xF0 == 0xC0 {
+				hdr, perr := testParseQUICv1InitialHeader(pkt)
+				if perr != nil {
+					continue
 				}
-				keyDCID = append([]byte(nil), hdr.dcid...)
-				origDCID[cp.from] = keyDCID
+				keyDCID, seen := origDCID[cp.from]
+				if !seen {
+					if len(pkt) < quicMinInitialSize {
+						t.Fatalf("RFC 9000 violation: first QUIC Initial len=%d < 1200", len(pkt))
+					}
+					keyDCID = append([]byte(nil), hdr.dcid...)
+					origDCID[cp.from] = keyDCID
+				}
+				plain, oerr := testOpenQUICv1ClientInitial(pkt, keyDCID)
+				if oerr != nil || len(plain) == 0 {
+					t.Fatalf("wire inspection could not decrypt standard QUIC v1 Initial with public RFC 9001 salt: %v", oerr)
+				}
+				decryptedInitials++
 			}
-			plain, oerr := testOpenQUICv1ClientInitial(pkt, keyDCID)
-			if oerr != nil || len(plain) == 0 {
-				t.Fatalf("wire inspection could not decrypt standard QUIC v1 Initial with public RFC 9001 salt: %v", oerr)
-			}
-			decryptedInitials++
 		}
+		if (len(origDCID) >= 2 && decryptedInitials >= 2) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if len(origDCID) < 2 || decryptedInitials < 2 {
 		t.Fatalf("expected >=2 distinct standard QUIC v1 Initial connections (primary + sibling joins), got tuples=%d initials=%d", len(origDCID), decryptedInitials)

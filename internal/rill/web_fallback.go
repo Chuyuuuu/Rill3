@@ -35,26 +35,17 @@ const (
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Welcome</title>
-<style>
-body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #222; background: #fafafa; margin: 0; padding: 12vh 2rem; text-align: center; }
-main { max-width: 480px; margin: 0 auto; }
-h1 { font-weight: 500; font-size: 1.5rem; margin-bottom: 0.75rem; }
-p { color: #555; line-height: 1.6; font-size: 0.95rem; }
-</style>
+<title>Index</title>
 </head>
 <body>
-<main>
-<h1>Service Online</h1>
-<p>This endpoint is operating normally. Please check the URL or contact the site administrator if you expected specific content.</p>
-</main>
+<p>OK</p>
 </body>
 </html>
 `
 	defaultCoverNotFoundHTML = `<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><title>404 Not Found</title></head>
-<body><center><h1>404 Not Found</h1></center><hr><center>nginx</center></body>
+<body><h1>404 Not Found</h1></body>
 </html>
 `
 	defaultCoverRobotsTxt = "User-agent: *\nDisallow:\n"
@@ -135,9 +126,8 @@ func newStdWebFallbackHandler(cfg WebFallbackConfig) stdhttp.Handler {
 		}
 		rp.ErrorHandler = func(w stdhttp.ResponseWriter, _ *stdhttp.Request, _ error) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Server", "nginx")
 			w.WriteHeader(stdhttp.StatusBadGateway)
-			_, _ = io.WriteString(w, "<html><head><title>502 Bad Gateway</title></head><body><center><h1>502 Bad Gateway</h1></center><hr><center>nginx</center></body></html>\n")
+			_, _ = io.WriteString(w, "<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>\n")
 		}
 		return wrap(rp)
 	}
@@ -145,7 +135,6 @@ func newStdWebFallbackHandler(cfg WebFallbackConfig) stdhttp.Handler {
 	if root := strings.TrimSpace(cfg.RootDir); root != "" {
 		fs := stdhttp.FileServer(stdhttp.Dir(root))
 		return wrap(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-			w.Header().Set("Server", "nginx")
 			fs.ServeHTTP(w, r)
 		}))
 	}
@@ -154,7 +143,6 @@ func newStdWebFallbackHandler(cfg WebFallbackConfig) stdhttp.Handler {
 }
 
 func serveStdDefaultCoverSite(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-	w.Header().Set("Server", "nginx")
 	if r.Method != stdhttp.MethodGet && r.Method != stdhttp.MethodHead {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(stdhttp.StatusNotFound)
@@ -271,13 +259,11 @@ func newMetaWebFallbackHandler(cfg WebFallbackConfig) mhttp.Handler {
 
 func writeMetaBadGateway(w mhttp.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Server", "nginx")
 	w.WriteHeader(mhttp.StatusBadGateway)
-	_, _ = io.WriteString(w, "<html><head><title>502 Bad Gateway</title></head><body><center><h1>502 Bad Gateway</h1></center><hr><center>nginx</center></body></html>\n")
+	_, _ = io.WriteString(w, "<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>\n")
 }
 
 func serveMetaStaticFile(w mhttp.ResponseWriter, r *mhttp.Request, absRoot string) {
-	w.Header().Set("Server", "nginx")
 	if r.Method != mhttp.MethodGet && r.Method != mhttp.MethodHead {
 		writeMetaNotFound(w, r.Method == mhttp.MethodHead)
 		return
@@ -343,7 +329,6 @@ func writeMetaNotFound(w mhttp.ResponseWriter, headOnly bool) {
 }
 
 func serveMetaDefaultCoverSite(w mhttp.ResponseWriter, r *mhttp.Request) {
-	w.Header().Set("Server", "nginx")
 	if r.Method != mhttp.MethodGet && r.Method != mhttp.MethodHead {
 		writeMetaNotFound(w, r.Method == mhttp.MethodHead)
 		return

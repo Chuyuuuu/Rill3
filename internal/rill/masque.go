@@ -32,12 +32,20 @@ import (
 )
 
 const (
-	masquePathDomainSep  = "rill4-masque-path-v1:"
+	masquePathDomainSep  = "rill4-masque-path-v2:"
 	masqueSrvRespLbl     = "RILL4-MASQUE-RESP"
 	masqueProtocolName   = "connect-udp"
 	masqueRespTokenBytes = stdAuthRespLen + ed25519.SignatureSize // 20B resp + 64B server Ed25519 sig
 	masqueRespHeader     = "X-Capsule-Token"
 )
+
+// noOpMetaSessionCache causes metacubex/tls ClientHello to include standard browser
+// extensions (session_ticket + psk_key_exchange_modes) while NEVER storing or resuming
+// any TLS session ticket (preserving strict forward secrecy & no-resumption guarantees).
+type noOpMetaSessionCache struct{}
+
+func (noOpMetaSessionCache) Get(string) (*mtls.ClientSessionState, bool) { return nil, false }
+func (noOpMetaSessionCache) Put(string, *mtls.ClientSessionState)        {}
 
 // h3DatagramIO abstracts RFC 9297 HTTP/3 datagram send/receive on both server (*http3.Stream)
 // and client (*http3.RequestStream) streams when running non-Fast1RTT HTTP/3 MASQUE.
@@ -47,12 +55,14 @@ type h3DatagramIO interface {
 }
 
 // deriveMasquePath deterministically derives a high-entropy (128-bit) unguessable URL path
-// from the server Ed25519 public key and optional PSK so zero extra secret configuration is
-// required while preventing active probers from enumerating the tunnel endpoint.
-func deriveMasquePath(serverPub ed25519.PublicKey, psk string) string {
-	mac := hmac.New(sha256.New, serverPub)
+// from the peer's Static-Static X25519 DH ObfsKey (never public serverPub alone), so leaking
+// server.crt never exposes the endpoint path and each tenant gets an isolated path.
+func deriveMasquePath(id *Identity) string {
+	if id == nil {
+		return "/.well-known/masque/udp"
+	}
+	mac := hmac.New(sha256.New, id.ObfsKey[:])
 	mac.Write([]byte(masquePathDomainSep))
-	mac.Write([]byte(psk))
 	sum := mac.Sum(nil)
 	return "/api/v1/s/" + base64.RawURLEncoding.EncodeToString(sum[:16])
 }
@@ -73,7 +83,7 @@ func resolveClientMasquePath(explicit string, id *Identity) string {
 		return p
 	}
 	if id != nil && len(id.PeerPub) == ed25519.PublicKeySize {
-		return deriveMasquePath(id.PeerPub, id.PSK)
+		return deriveMasquePath(id)
 	}
 	return "/.well-known/masque/udp"
 }
@@ -102,7 +112,7 @@ func (s *Server) matchMasquePath(reqPath string) bool {
 		if p == nil || p.ID == nil || len(p.ID.LocalPub) != ed25519.PublicKeySize {
 			continue
 		}
-		want := deriveMasquePath(p.ID.LocalPub, p.ID.PSK)
+		want := deriveMasquePath(p.ID)
 		if len(reqPath) == len(want) && subtle.ConstantTimeCompare([]byte(reqPath), []byte(want)) == 1 {
 			matched = 1
 		}
@@ -204,22 +214,27 @@ func buildMasqueQUICClientTLSConfig(id *Identity, sni string, opts SessionOption
 		MinVersion:             mtls.VersionTLS13,
 		MaxVersion:             mtls.VersionTLS13,
 		NextProtos:             []string{"h3"},
-		CurvePreferences:       []mtls.CurveID{mtls.X25519MLKEM768, mtls.X25519},
-		SessionTicketsDisabled: true,
+		CurvePreferences:       []mtls.CurveID{mtls.X25519MLKEM768, mtls.X25519, mtls.CurveP256, mtls.CurveP384},
+		SessionTicketsDisabled: false,
+		ClientSessionCache:     noOpMetaSessionCache{},
 	}
-	// In bare-IP REALITY mode (no custom CA provided), pin the server's Ed25519 certificate
-	// during TLS 1.3 handshake so bearer auth tokens are NEVER leaked if redirected to a donor site.
-	if opts.Cover.IsReality() && opts.CAFile == "" && len(opts.CAPEM) == 0 && !opts.TLSInsecure && id != nil && len(id.PeerPub) == ed25519.PublicKeySize {
-		peerPub := id.PeerPub
-		cfg.InsecureSkipVerify = true
-		cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			return verifyPinnedEd25519Cert(peerPub, rawCerts)
+	if opts.Cover.IsReality() && id != nil && len(id.PeerPub) == ed25519.PublicKeySize {
+		// Embed ML-KEM-768 key_share-bound knock in ClientHello.Random (standard 8B QUIC CID!).
+		cfg.Rand = newQUICRealityRand(deriveRealityKnockKey(id))
+		// In bare-IP REALITY mode (no custom CA provided), pin the server's Ed25519 certificate
+		// during TLS 1.3 handshake so bearer auth tokens are NEVER leaked if redirected to a donor site.
+		if opts.CAFile == "" && len(opts.CAPEM) == 0 && !opts.TLSInsecure {
+			peerPub := id.PeerPub
+			cfg.InsecureSkipVerify = true
+			cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				return verifyPinnedEd25519Cert(peerPub, rawCerts)
+			}
 		}
 	}
 	return cfg, nil
 }
 
-func buildMasqueTCPClientTLSConfig(id *Identity, sni string, opts SessionOptions) (*stdtls.Config, error) {
+func buildMasqueTCPClientTLSConfig(id *Identity, sni string, opts SessionOptions) (*mtls.Config, error) {
 	if sni == "" {
 		sni = "www.apple.com"
 	}
@@ -227,20 +242,21 @@ func buildMasqueTCPClientTLSConfig(id *Identity, sni string, opts SessionOptions
 	if err != nil {
 		return nil, err
 	}
-	cfg := &stdtls.Config{
+	cfg := &mtls.Config{
 		ServerName:             sni,
 		RootCAs:                roots,
 		InsecureSkipVerify:     opts.TLSInsecure,
-		MinVersion:             stdtls.VersionTLS13,
-		MaxVersion:             stdtls.VersionTLS13,
-		NextProtos:             []string{"h2"},
-		CurvePreferences:       []stdtls.CurveID{stdtls.X25519MLKEM768, stdtls.X25519},
-		SessionTicketsDisabled: true,
+		MinVersion:             mtls.VersionTLS12, // Browser-aligned ClientHello; dialMasqueTCP enforces VersionTLS13 post-handshake
+		MaxVersion:             mtls.VersionTLS13,
+		NextProtos:             []string{"h2", "http/1.1"}, // Browser-aligned ALPN; dialMasqueTCP enforces h2 post-handshake
+		CurvePreferences:       []mtls.CurveID{mtls.X25519MLKEM768, mtls.X25519, mtls.CurveP256, mtls.CurveP384},
+		SessionTicketsDisabled: false,
+		ClientSessionCache:     noOpMetaSessionCache{},
 	}
 	if opts.Cover.IsReality() && id != nil && len(id.PeerPub) == ed25519.PublicKeySize {
-		// Embed time-bound replay-resistant knock into TLS 1.3 ClientHello.SessionID (via stdlib Rand)
-		// while keeping ClientRandom 100% unmodified crypto/rand.
-		cfg.Rand = newTCPRealityRand(deriveRealityKnockKey(id.PeerPub, id.PSK))
+		// Embed time-bound replay-resistant ML-KEM-768 key_share-bound knock into TLS 1.3
+		// ClientHello.SessionID while keeping ClientRandom 100% unmodified crypto/rand.
+		cfg.Rand = newTCPRealityRand(deriveRealityKnockKey(id))
 		if opts.CAFile == "" && len(opts.CAPEM) == 0 && !opts.TLSInsecure {
 			peerPub := id.PeerPub
 			cfg.InsecureSkipVerify = true
@@ -665,18 +681,13 @@ func (c *Client) dialMasqueQUICConn(
 		return
 	}
 	mux := newStdQUICMuxConn(sock, false, isV6)
-	if c.Options.Cover.IsReality() && c.Identity != nil && len(c.Identity.PeerPub) == ed25519.PublicKeySize {
-		tr = &quic.Transport{
-			Conn:                  mux,
-			ConnectionIDGenerator: newQuicRealityCIDGen(deriveRealityKnockKey(c.Identity.PeerPub, c.Identity.PSK)),
-		}
-	} else {
-		cidLen := stdQUICClientConnIDLen
-		if !cubicMode {
-			cidLen = stdFast1RTTCIDLen
-		}
-		tr = &quic.Transport{Conn: mux, ConnectionIDLength: cidLen}
+	cidLen := stdQUICClientConnIDLen
+	if c.Options.Cover.IsReality() {
+		cidLen = realityQUICClientCIDLen
+	} else if !cubicMode {
+		cidLen = stdFast1RTTCIDLen
 	}
+	tr = &quic.Transport{Conn: mux, ConnectionIDLength: cidLen}
 
 	sni := strings.TrimSpace(sniOverride)
 	if sni == "" {
@@ -1219,7 +1230,9 @@ func (s *Server) serveMasqueTCP(ln net.Listener, fallbackAddr string) error {
 				if ec, ok := rc.(interface{ EntryID() uint16 }); ok {
 					entryID = ec.EntryID()
 				}
-				br := bufio.NewReaderSize(rc, 4096)
+				// Buffer full TLS 1.3 PQ ClientHello record (up to 16 KiB + 5B record header)
+				// so tcpGate verifies the ML-KEM-768 key_share binding without consuming stream bytes.
+				br := bufio.NewReaderSize(rc, 16384+16)
 				_ = rc.SetReadDeadline(time.Now().Add(6 * time.Second))
 				authed := tcpGate.AuthorizeClientHello(br)
 				_ = rc.SetReadDeadline(time.Time{})
@@ -1429,7 +1442,7 @@ func (c *Client) dialMasqueTCP(
 		return stdAuthResp{}, nil, false, terr
 	}
 
-	tlsConn := stdtls.Client(rawConn, tlsConf)
+	tlsConn := mtls.Client(rawConn, tlsConf)
 	_ = tlsConn.SetDeadline(time.Now().Add(6 * time.Second))
 	if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 		_ = tlsConn.Close()
@@ -1438,7 +1451,7 @@ func (c *Client) dialMasqueTCP(
 	_ = tlsConn.SetDeadline(time.Time{})
 
 	state := tlsConn.ConnectionState()
-	if state.DidResume {
+	if state.Version != mtls.VersionTLS13 || state.DidResume || state.NegotiatedProtocol != "h2" {
 		_ = tlsConn.Close()
 		return stdAuthResp{}, nil, false, errCrypto
 	}

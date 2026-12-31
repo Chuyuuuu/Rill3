@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mlkem"
 	"github.com/metacubex/quic-go"
 )
 
@@ -366,13 +367,20 @@ func (s *Server) Close() {
 }
 
 func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from netip.AddrPort) {
-	// 0. Hot-path O(1) UPGen data packets (per-deployment unique prefix + XOR-masked laneToken).
-	if s.Identity != nil && s.Options.Cover == CoverUPGen {
-		if tok, ok := s.Identity.ParseUPGenDataToken(pkt); ok {
-			if v, exists := s.laneTokens.Load(tok); exists {
-				b := v.(laneBinding)
-				b.session.HandleDataDatagramCovered(b.lane, CoverUPGen, pkt, nil, from)
-				return
+	peers := s.peerRegistry().Peers()
+
+	// 0. Hot-path O(1) UPGen data packets (per-peer ObfsKey-derived prefix + tag-masked header).
+	if s.Options.Cover == CoverUPGen {
+		for _, pe := range peers {
+			if pe == nil || pe.ID == nil {
+				continue
+			}
+			if tok, ok := pe.ID.ParseUPGenDataToken(pkt); ok {
+				if v, exists := s.laneTokens.Load(tok); exists {
+					b := v.(laneBinding)
+					b.session.HandleDataDatagramCovered(b.lane, CoverUPGen, pkt, nil, from)
+					return
+				}
 			}
 		}
 	}
@@ -386,18 +394,21 @@ func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from n
 		}
 	}
 
-	// 2. Covered control / handshake packets (DTLS 1.2 Record for CoverWebRTC).
-	if s.Identity != nil {
-		if raw, coverMode, ok := s.Identity.UnwrapControlCover(pkt); ok {
+	// 2. Covered control / handshake packets (UPGen PSF or DTLS 1.2 Record for CoverWebRTC).
+	for _, pe := range peers {
+		if pe == nil || pe.ID == nil {
+			continue
+		}
+		if raw, coverMode, ok := pe.ID.UnwrapControlCover(pkt); ok {
 			var hdr [WireHeaderLen]byte
-			if s.Identity.UnmaskHeaderInto(raw, &hdr) {
+			if pe.ID.UnmaskHeaderInto(raw, &hdr) {
 				switch hdr[8] & 0xF0 {
 				case PktTypeClientHello:
-					if s.handleClientHello(sock, caps, raw, &hdr, from, coverMode) {
+					if s.handleClientHelloForID(pe.ID, sock, caps, raw, &hdr, from, coverMode) {
 						return
 					}
 				case PktTypeLaneJoin:
-					if s.handleLaneJoin(sock, caps, raw, &hdr, from, coverMode) {
+					if s.handleLaneJoinForID(pe.ID, sock, caps, raw, &hdr, from, coverMode) {
 						return
 					}
 				}
@@ -409,9 +420,12 @@ func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from n
 		}
 	}
 
-	// 3. Raw masked Rill v2 packets (CoverRaw).
+	// 3. Masked raw Rill v2 packets (CoverRaw & UPGen UDP ML-KEM-768 upgrade).
 	var hdr [WireHeaderLen]byte
-	if s.Identity != nil && s.Identity.UnmaskHeaderInto(pkt, &hdr) {
+	for _, pe := range peers {
+		if pe == nil || pe.ID == nil || !pe.ID.UnmaskHeaderInto(pkt, &hdr) {
+			continue
+		}
 		switch hdr[8] & 0xF0 {
 		case PktTypeData:
 			token := be.Uint64(hdr[0:8])
@@ -420,12 +434,16 @@ func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from n
 				b.session.HandleDataDatagramCovered(b.lane, CoverRaw, pkt, &hdr, from)
 				return
 			}
+		case PktTypePQClientKey:
+			if s.handleUPGenUDPPQUpgrade(pe.ID, sock, pkt, &hdr, from) {
+				return
+			}
 		case PktTypeClientHello:
-			if s.handleClientHello(sock, caps, pkt, &hdr, from, CoverRaw) {
+			if s.handleClientHelloForID(pe.ID, sock, caps, pkt, &hdr, from, CoverRaw) {
 				return
 			}
 		case PktTypeLaneJoin:
-			if s.handleLaneJoin(sock, caps, pkt, &hdr, from, CoverRaw) {
+			if s.handleLaneJoinForID(pe.ID, sock, caps, pkt, &hdr, from, CoverRaw) {
 				return
 			}
 		}
@@ -435,6 +453,48 @@ func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from n
 	if fb := s.fallback.Load(); fb != nil {
 		fb.HandlePacket(sock, from, pkt)
 	}
+}
+
+func (s *Server) handleUPGenUDPPQUpgrade(id *Identity, sock *net.UDPConn, pkt []byte, hdr *[WireHeaderLen]byte, from netip.AddrPort) bool {
+	sessionID := be.Uint64(hdr[0:8])
+	v, ok := s.sessions.Load(sessionID)
+	if !ok {
+		return false
+	}
+	sess := v.(*Session)
+	if sess.opts.Cover != CoverUPGen || sess.crypto == nil || sess.crypto.id != id {
+		return false
+	}
+	ekBytes, err := sess.crypto.OpenUPGenPQPacket(pkt, hdr)
+	if err != nil || len(ekBytes) != mlkem.EncapsulationKeySize768 {
+		return false
+	}
+
+	sess.crypto.pqMu.Lock()
+	defer sess.crypto.pqMu.Unlock()
+	if sess.crypto.pqDone {
+		if len(sess.crypto.pqReplyCT) > 0 {
+			_, _ = sock.WriteToUDPAddrPort(sess.crypto.pqReplyCT, from)
+		}
+		return true
+	}
+	encapKey, err := mlkem.NewEncapsulationKey768(ekBytes)
+	if err != nil {
+		return false
+	}
+	mlkemSS, mlkemCT := encapKey.Encapsulate()
+	var replyBuf [WireHeaderLen + mlkem.CiphertextSize768 + WireTagLen]byte
+	replyPkt, err := sess.crypto.SealUPGenPQPacket(replyBuf[:], PktTypePQServerCT, randomUint32(), mlkemCT)
+	if err != nil {
+		return false
+	}
+	if err := sess.crypto.UpgradePQ(mlkemSS); err != nil {
+		return false
+	}
+	sess.crypto.pqReplyCT = append([]byte(nil), replyPkt...)
+	sess.crypto.pqDone = true
+	_, _ = sock.WriteToUDPAddrPort(sess.crypto.pqReplyCT, from)
+	return true
 }
 
 func (s *Server) acceptSalt(salt [12]byte) bool {
@@ -458,8 +518,8 @@ func (s *Server) acceptSalt(salt [12]byte) bool {
 	return true
 }
 
-func (s *Server) handleClientHello(sock *net.UDPConn, caps SocketCaps, pkt []byte, hdr *[WireHeaderLen]byte, from netip.AddrPort, coverMode CoverMode) bool {
-	ch, err := s.Identity.OpenClientHello(pkt, hdr)
+func (s *Server) handleClientHelloForID(id *Identity, sock *net.UDPConn, caps SocketCaps, pkt []byte, hdr *[WireHeaderLen]byte, from netip.AddrPort, coverMode CoverMode) bool {
+	ch, err := id.OpenClientHello(pkt, hdr)
 	if err != nil {
 		return false // Silent drop / fallback!
 	}
@@ -482,12 +542,12 @@ func (s *Server) handleClientHello(sock *net.UDPConn, caps SocketCaps, pkt []byt
 	sessionID := randomUint64()
 	laneToken := randomUint64()
 
-	sc, err := NewSessionCrypto(s.Identity, true, cipherID, sessionID, shared, ch.Salt)
+	sc, err := NewSessionCrypto(id, true, cipherID, sessionID, shared, ch.Salt)
 	if err != nil {
 		return false
 	}
 
-	sess := s.spawnSession(sessionID, sc, clientPublicKey(s.Identity.PeerPub), coverMode, int(ch.Lanes))
+	sess := s.spawnSession(sessionID, sc, clientPublicKey(id.PeerPub), coverMode, int(ch.Lanes))
 	if sess == nil {
 		return false
 	}
@@ -498,12 +558,12 @@ func (s *Server) handleClientHello(sock *net.UDPConn, caps SocketCaps, pkt []byt
 
 	wire := getWireBuf()
 	defer putWireBuf(wire)
-	shPkt, err := s.Identity.SealServerHello(wire[:], ch, srvEphem, cipherID, sessionID, laneToken)
+	shPkt, err := id.SealServerHello(wire[:], ch, srvEphem, cipherID, sessionID, laneToken)
 	if err != nil {
 		sess.Close()
 		return false
 	}
-	outPkt, err := s.Identity.WrapControlCover(coverMode, shPkt, true)
+	outPkt, err := id.WrapControlCover(coverMode, shPkt, true)
 	if err != nil {
 		sess.Close()
 		return false
@@ -512,14 +572,14 @@ func (s *Server) handleClientHello(sock *net.UDPConn, caps SocketCaps, pkt []byt
 	return true
 }
 
-func (s *Server) handleLaneJoin(sock *net.UDPConn, caps SocketCaps, pkt []byte, hdr *[WireHeaderLen]byte, from netip.AddrPort, coverMode CoverMode) bool {
+func (s *Server) handleLaneJoinForID(id *Identity, sock *net.UDPConn, caps SocketCaps, pkt []byte, hdr *[WireHeaderLen]byte, from netip.AddrPort, coverMode CoverMode) bool {
 	sessionID := be.Uint64(hdr[0:8])
 	v, ok := s.sessions.Load(sessionID)
 	if !ok {
 		return false // Silent drop / fallback
 	}
 	sess := v.(*Session)
-	if sess.opts.Cover != coverMode {
+	if sess.opts.Cover != coverMode || sess.crypto == nil || sess.crypto.id != id {
 		return false
 	}
 	laneID, laneToken, joinSeq, err := sess.crypto.OpenLaneCtrl(pkt, hdr)
@@ -538,7 +598,7 @@ func (s *Server) handleLaneJoin(sock *net.UDPConn, caps SocketCaps, pkt []byte, 
 	if err != nil {
 		return false
 	}
-	outPkt, err := s.Identity.WrapControlCover(coverMode, ackPkt, false)
+	outPkt, err := id.WrapControlCover(coverMode, ackPkt, false)
 	if err != nil {
 		return false
 	}

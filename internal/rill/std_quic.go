@@ -187,19 +187,29 @@ func buildQUICClientTLSConfig(id *Identity, sni string) *mtls.Config {
 }
 
 func defaultStdQUICConfig() *quic.Config {
+	// Vary QUIC Transport Parameters within realistic browser/H3 ranges per connection so
+	// passive observers cannot match a single static Transport Parameters fingerprint.
+	r := fastRandomUint32()
+	idleSec := 30 + int(r%31) // 30..60s (Chrome uses 30s, Firefox 30s, Safari 60s)
+	maxBidi := int64(64 + (r>>6)%65)
+	maxUni := int64(64 + (r>>12)%65)
+	initStrWin := uint64(512<<10) + uint64((r>>18)&0x7)*(128<<10) // 512 KiB .. 1.375 MiB
+	initConnWin := uint64(2<<20) + uint64((r>>21)&0x7)*(512<<10)  // 2 MiB .. 5.5 MiB
+	dgramMaxChoices := [4]int64{16384, 32768, 65535, 65536}
+	dgramMax := dgramMaxChoices[(r>>24)&3]
 	return &quic.Config{
 		EnableDatagrams:                true,
-		MaxDatagramFrameSize:           65536,
+		MaxDatagramFrameSize:           dgramMax,
 		InitialPacketSize:              stdQUICInitialMTU,
 		DisablePathMTUDiscovery:        false,
-		MaxIdleTimeout:                 60 * time.Second,
+		MaxIdleTimeout:                 time.Duration(idleSec) * time.Second,
 		HandshakeIdleTimeout:           6 * time.Second,
-		MaxIncomingStreams:             32,
-		MaxIncomingUniStreams:          32,
-		InitialStreamReceiveWindow:     512 << 10,
-		MaxStreamReceiveWindow:         4 << 20,
-		InitialConnectionReceiveWindow: 2 << 20,
-		MaxConnectionReceiveWindow:     16 << 20,
+		MaxIncomingStreams:             maxBidi,
+		MaxIncomingUniStreams:          maxUni,
+		InitialStreamReceiveWindow:     initStrWin,
+		MaxStreamReceiveWindow:         6 << 20,
+		InitialConnectionReceiveWindow: initConnWin,
+		MaxConnectionReceiveWindow:     15 << 20,
 	}
 }
 

@@ -288,11 +288,11 @@ func TestMultiEntry_TrafficSliverNet_ThreeRelaysToSharedCore(t *testing.T) {
 // TestMultiEntry_SpoofedBackhaulRejected verifies that forged UDP/TCP packets targeting
 // Core's backhaul ingress ports without the valid RelayPSK are silently rejected.
 func TestMultiEntry_SpoofedBackhaulRejected(t *testing.T) {
-	aeadGood, err := deriveRelayAEAD("good-psk")
+	rcGood, err := deriveRelayCrypto("good-psk")
 	if err != nil {
 		t.Fatal(err)
 	}
-	aeadBad, err := deriveRelayAEAD("wrong-psk")
+	rcBad, err := deriveRelayCrypto("wrong-psk")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,9 +314,12 @@ func TestMultiEntry_SpoofedBackhaulRejected(t *testing.T) {
 	defer sender.Close()
 
 	// Send spoofed packet with wrong PSK, then valid packet with right PSK.
+	var bootID [16]byte
+	_, _ = rand.Read(bootID[:])
+	now := time.Now()
 	peer := coreIngressPeerAddr{entryID: 7, clientAP: netip.MustParseAddrPort("198.51.100.10:5555")}
-	badPkt, _ := sealRelayUDPPacket(aeadBad, nil, 7, 0, 1, 1, peer.clientAP, []byte("spoofed"))
-	goodPkt, _ := sealRelayUDPPacket(aeadGood, nil, 7, 0, 1, 2, peer.clientAP, []byte("authentic"))
+	badPkt, _ := sealRelayPacket(rcBad, rcBad.r2cUDP, nil, 7, bootID, 1, peer.clientAP, []byte("spoofed"), now)
+	goodPkt, _ := sealRelayPacket(rcGood, rcGood.r2cUDP, nil, 7, bootID, 2, peer.clientAP, []byte("authentic"), now)
 	_, _ = sender.Write(badPkt)
 	_, _ = sender.Write(goodPkt)
 

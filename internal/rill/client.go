@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/mlkem"
 )
 
 // ParsePortSpec parses port lists like "2053", "2053,2054,2055", or "20000-20031".
@@ -487,6 +490,18 @@ func (c *Client) handshakeSession() (*Session, error) {
 		return nil, err
 	}
 
+	// UPGen UDP: upgrade session keys with ephemeral ML-KEM-768 hybrid post-quantum exchange
+	// BEFORE transmitting any user payload (fits in single <1252B UDP packet per direction).
+	if matchedCover == CoverUPGen {
+		if err := c.performUPGenUDPPQUpgrade(sock, sc); err != nil {
+			_ = sock.Close()
+			if c.RealityAddr != "" && !strings.EqualFold(c.TCPMode, "off") {
+				return c.DialRealitySession(c.RealityAddr)
+			}
+			return nil, err
+		}
+	}
+
 	opts := c.Options
 	opts.Cover = matchedCover
 	opts.HasAlternate = c.Alternate != ""
@@ -505,6 +520,60 @@ func (c *Client) handshakeSession() (*Session, error) {
 	sess.SpawnClientSiblingLanes()
 	c.maybeStartRealityRail(sess)
 	return sess, nil
+}
+
+func (c *Client) performUPGenUDPPQUpgrade(sock *net.UDPConn, sc *SessionCrypto) error {
+	var mlkemSeed [mlkem.SeedSize]byte
+	if _, err := io.ReadFull(randReader, mlkemSeed[:]); err != nil {
+		return err
+	}
+	dk, err := mlkem.NewDecapsulationKey768(mlkemSeed[:])
+	if err != nil {
+		return err
+	}
+	ekBytes := dk.Encapsulator().Bytes()
+
+	var txBuf [WireHeaderLen + mlkem.EncapsulationKeySize768 + WireTagLen]byte
+	var rxBuf [MaxWireDatagram]byte
+	for attempt := range 5 {
+		if c.ctx.Err() != nil {
+			return c.ctx.Err()
+		}
+		pkt, serr := sc.SealUPGenPQPacket(txBuf[:], PktTypePQClientKey, randomUint32(), ekBytes)
+		if serr != nil {
+			return serr
+		}
+		if _, werr := sock.Write(pkt); werr != nil {
+			return werr
+		}
+		wait := time.Duration(300+attempt*120) * time.Millisecond
+		_ = sock.SetReadDeadline(time.Now().Add(wait))
+		for {
+			n, rerr := sock.Read(rxBuf[:])
+			if rerr != nil {
+				break
+			}
+			var hdr [WireHeaderLen]byte
+			if !sc.id.UnmaskHeaderInto(rxBuf[:n], &hdr) {
+				continue
+			}
+			if hdr[8]&0xF0 != PktTypePQServerCT || be.Uint64(hdr[0:8]) != sc.sessionID {
+				continue
+			}
+			ct, oerr := sc.OpenUPGenPQPacket(rxBuf[:n], &hdr)
+			if oerr != nil || len(ct) != mlkem.CiphertextSize768 {
+				continue
+			}
+			mlkemSS, derr := dk.Decapsulate(ct)
+			if derr != nil {
+				return derr
+			}
+			_ = sock.SetReadDeadline(time.Time{})
+			return sc.UpgradePQ(mlkemSS)
+		}
+	}
+	_ = sock.SetReadDeadline(time.Time{})
+	return errHandshakeTimeout
 }
 
 const (
@@ -700,6 +769,7 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 				blackholeCnt := 0
 				lossyCnt := 0
 				queuedCnt := 0
+				preThrottledCnt := 0
 				loadedHealthy := false
 				anyMildEvidence := false
 				var deadUDP []*laneState
@@ -762,6 +832,9 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 						if l.cc.MinRTT > 0 && qDelay >= max(80*time.Millisecond, l.cc.MinRTT*4/5) {
 							queuedCnt++
 						}
+						if biLoss >= 0.06 || (qDelay >= 60*time.Millisecond && biLoss >= 0.03) {
+							preThrottledCnt++
+						}
 					}
 					if biLoss >= 0.03 || qDelay >= 40*time.Millisecond {
 						anyMildEvidence = true
@@ -801,6 +874,9 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 				mildThrottled := false
 				if hasActiveStreams && udpActive > 0 && anyMildEvidence && udpDeltaBytes > 0 {
 					if ctrl.peakUDPRateBps >= 1500*1024 && udpRateBps < min(ctrl.peakUDPRateBps*0.25, 1500*1024) {
+						mildThrottled = true
+					} else if udpObserved > 0 && preThrottledCnt == udpObserved && udpRateBps <= 1200*1024 {
+						// Pre-throttled UDP from session start (~3-10 Mbps with sustained loss/queuing).
 						mildThrottled = true
 					}
 				}
