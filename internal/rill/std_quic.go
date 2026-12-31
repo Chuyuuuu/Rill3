@@ -63,7 +63,7 @@ func (id *Identity) serverCertDERWithPad(sni string, targetBytes int) ([]byte, e
 		return nil, errCrypto
 	}
 	if sni == "" {
-		sni = "www.apple.com"
+		sni = DefaultRealitySNI
 	}
 	if targetBytes > realityCertLenCap {
 		targetBytes = realityCertLenCap
@@ -169,7 +169,7 @@ func buildQUICServerTLSConfig(id *Identity, sni string) (*mtls.Config, error) {
 
 func buildQUICClientTLSConfig(id *Identity, sni string) *mtls.Config {
 	if sni == "" {
-		sni = "www.apple.com"
+		sni = DefaultRealitySNI
 	}
 	peerPub := id.PeerPub
 	return &mtls.Config{
@@ -736,7 +736,7 @@ type stdQUICConnMeta struct {
 
 	mu              sync.Mutex
 	clientDCIDs     map[cidKey]struct{}
-	serverDCIDs     map[[stdFast1RTTCIDLen]byte]struct{}
+	serverDCIDs     map[cidKey]struct{}
 	max1RTTTxPN     uint64
 	has1RTTTxPN     bool
 	max1RTTRxPN     uint64
@@ -749,7 +749,7 @@ func newStdQUICConnMeta(isServer bool) *stdQUICConnMeta {
 		isServer:    isServer,
 		keyLog:      newTLSKeyLogStore(),
 		clientDCIDs: make(map[cidKey]struct{}, 4),
-		serverDCIDs: make(map[[stdFast1RTTCIDLen]byte]struct{}, 4),
+		serverDCIDs: make(map[cidKey]struct{}, 4),
 	}
 }
 
@@ -798,12 +798,10 @@ func (m *stdQUICConnMeta) recordHeader(sent bool, hdr qlog.PacketHeader) {
 		m.clientDCIDs[makeCIDKey(raw)] = struct{}{}
 	}
 	addServerCID := func(raw []byte) {
-		if len(raw) != stdFast1RTTCIDLen || len(m.serverDCIDs) >= 16 {
+		if len(raw) < 4 || len(raw) > 20 || len(m.serverDCIDs) >= 16 {
 			return
 		}
-		var cid [stdFast1RTTCIDLen]byte
-		copy(cid[:], raw)
-		m.serverDCIDs[cid] = struct{}{}
+		m.serverDCIDs[makeCIDKey(raw)] = struct{}{}
 	}
 	dest := hdr.DestConnectionID.Bytes()
 	src := hdr.SrcConnectionID.Bytes()
@@ -827,11 +825,11 @@ func (m *stdQUICConnMeta) recordHeader(sent bool, hdr qlog.PacketHeader) {
 }
 
 func (m *stdQUICConnMeta) verifyFastMeta(clientDCID, serverDCID [stdFast1RTTCIDLen]byte) bool {
-	return m.verifyFastMetaVar(clientDCID[:], serverDCID)
+	return m.verifyFastMetaVar(clientDCID[:], serverDCID[:])
 }
 
-func (m *stdQUICConnMeta) verifyFastMetaVar(clientDCID []byte, serverDCID [stdFast1RTTCIDLen]byte) bool {
-	if m == nil || len(clientDCID) < 4 || len(clientDCID) > 20 {
+func (m *stdQUICConnMeta) verifyFastMetaVar(clientDCID, serverDCID []byte) bool {
+	if m == nil || len(clientDCID) < 4 || len(clientDCID) > 20 || len(serverDCID) < 4 || len(serverDCID) > 20 {
 		return false
 	}
 	m.mu.Lock()
@@ -846,7 +844,7 @@ func (m *stdQUICConnMeta) verifyFastMetaVar(clientDCID []byte, serverDCID [stdFa
 		return false
 	}
 	_, okC := m.clientDCIDs[makeCIDKey(clientDCID)]
-	_, okS := m.serverDCIDs[serverDCID]
+	_, okS := m.serverDCIDs[makeCIDKey(serverDCID)]
 	return okC && okS
 }
 
@@ -921,14 +919,31 @@ func (s *Server) serveStdQUIC(sockets ...*net.UDPConn) error {
 	baseTLSConf := cp.buildQUICTLSConfig()
 	tlsConf := baseTLSConf.Clone()
 	quicConf := defaultStdQUICConfig()
-	if !cubicMode {
+	var donorProf *realityDonorProfile
+	srvCIDLen := stdQUICServerConnIDLen
+	if s.useRealityGate() {
+		donorProf = s.getRealityDonorProfile()
+		srvCIDLen = donorProf.effectiveQUICServerCIDLen()
+	}
+	if !cubicMode || donorProf != nil {
 		tlsConf.GetConfigForClient = func(chi *mtls.ClientHelloInfo) (*mtls.Config, error) {
+			if donorProf != nil {
+				ctx := chi.Context()
+				if ctx == nil {
+					ctx = s.ctx
+				}
+				sleepWithContext(ctx, donorProf.quicPaceDelay())
+			}
 			cfg := baseTLSConf.Clone()
-			if meta := stdQUICConnMetaFromContext(chi.Context()); meta != nil {
-				cfg.KeyLogWriter = meta.keyLog
+			if !cubicMode {
+				if meta := stdQUICConnMetaFromContext(chi.Context()); meta != nil {
+					cfg.KeyLogWriter = meta.keyLog
+				}
 			}
 			return cfg, nil
 		}
+	}
+	if !cubicMode {
 		quicConf.Tracer = func(ctx context.Context, _ bool, _ quic.ConnectionID) qlogwriter.Trace {
 			if meta := stdQUICConnMetaFromContext(ctx); meta != nil {
 				return meta.newTrace()
@@ -976,7 +991,7 @@ func (s *Server) serveStdQUIC(sockets ...*net.UDPConn) error {
 		}
 		mux := newStdQUICMuxConnWithTable(u, true, isV6, ft)
 		mux.realityGate = qGate
-		tr := &quic.Transport{Conn: mux, ConnectionIDLength: stdQUICServerConnIDLen}
+		tr := &quic.Transport{Conn: mux, ConnectionIDLength: srvCIDLen}
 		if !cubicMode {
 			tr.ConnContext = func(connCtx context.Context, _ *quic.ClientInfo) (context.Context, error) {
 				return withStdQUICConnMeta(connCtx, newStdQUICConnMeta(true)), nil

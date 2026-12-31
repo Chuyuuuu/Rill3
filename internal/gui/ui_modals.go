@@ -83,7 +83,7 @@ func (g *guiApp) openEditModal(name string, cfg *rill.ClientConfig) {
 		g.edClientKey.SetText("")
 		g.edServerPub.SetText("")
 		g.edListen.SetText("127.0.0.1:18785")
-		g.edSNI.SetText("www.apple.com")
+		g.edSNI.SetText(rill.DefaultRealitySNI)
 		g.edCover.SetText("reality")
 		g.edTcpRail.SetText("auto")
 		g.edStealth.SetText("standard")
@@ -452,7 +452,7 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 			targetMbps, _ := strconv.ParseFloat(strings.TrimSpace(g.edTarget.Text()), 64)
 			sni := strings.TrimSpace(g.edSNI.Text())
 			if sni == "" {
-				sni = "www.apple.com"
+				sni = rill.DefaultRealitySNI
 			}
 			cover := strings.TrimSpace(g.edCover.Text())
 			if cover == "" {

@@ -48,7 +48,7 @@ func buildStdTCPServerTLSConfig(id *Identity, sni string) (*stdtls.Config, error
 
 func buildStdTCPClientTLSConfig(id *Identity, sni string) *stdtls.Config {
 	if sni == "" {
-		sni = "www.apple.com"
+		sni = DefaultRealitySNI
 	}
 	peerPub := id.PeerPub
 	return &stdtls.Config{

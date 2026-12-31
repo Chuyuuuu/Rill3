@@ -273,7 +273,7 @@ fun NodeEditorDialog(
                         reality = reality.trim(),
                         entries = cleanedEntries,
                         tcpRail = tcpRail.trim().ifBlank { "auto" },
-                        sni = sni.trim().ifBlank { "www.apple.com" },
+                        sni = sni.trim().ifBlank { "www.cloudflare.com" },
                         masquePath = masquePath.trim(),
                         tlsInsecure = tlsInsecure,
                         noRacing = noRacing,

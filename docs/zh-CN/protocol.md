@@ -8,11 +8,11 @@ Rill/4 当前的 Go 实现使用**认证版本 4**。本文说明标准 QUIC、T
 
 ## 1. 传输与认证
 
-每条通道独立建立 TLS 1.3 连接，**严禁会话恢复**（服务端设置 `SessionTicketsDisabled: true`，客户端在 `quic` 兼容模式禁用票据，在 `reality`/`masque` 模式使用零存储 `noOpMetaSessionCache` 以保持标准浏览器 `psk_key_exchange_modes` 扩展形态，且两端均显式拒绝 `DidResume`）。`reality`/`masque` 客户端提供浏览器对齐的密码套件、密钥组（`X25519MLKEM768`、`X25519`、`P-256`、`P-384`）与 TCP ALPN（`h2`、`http/1.1`），并在握手后强制校验 `TLS 1.3` 与 `h2`/`h3`。在裸 IP 模式每次完整握手期间，客户端将叶证书中的 Ed25519 公钥与配置的服务端公钥比对；服务端不请求 TLS 客户端证书，客户端在首条应用消息中完成身份认证。
+每条通道独立建立 TLS 1.3 连接，**严禁会话恢复**（常规模式服务端设置 `SessionTicketsDisabled: true`；裸 IP REALITY 模式在回落目标站下发会话票据时可发送诱饵 `NewSessionTicket` 记录以对齐握手形态，但通过返回 `nil` 的 `UnwrapSession` 回调彻底禁止任何 PSK 票据恢复；客户端在 `quic` 兼容模式禁用票据，在 `reality`/`masque` 模式使用零存储 `noOpMetaSessionCache` 以保持标准浏览器 `psk_key_exchange_modes` 扩展形态，且两端均显式拒绝 `DidResume`）。`reality`/`masque` 客户端提供浏览器对齐的密码套件、密钥组（`X25519MLKEM768`、`X25519`、`P-256`、`P-384`）与 TCP ALPN（`h2`、`http/1.1`），并在握手后强制校验 `TLS 1.3` 与 `h2`/`h3`。在裸 IP 模式每次完整握手期间，客户端将叶证书中的 Ed25519 公钥与配置的服务端公钥比对；服务端不请求 TLS 客户端证书，客户端在首条应用消息中完成身份认证。
 
 | 传输 | ALPN | 请求和响应的位置 |
 | --- | --- | --- |
-| [双栈 REALITY](../../internal/rill/reality_knock.go)（`-cover reality`，默认） | `h3` / `h2` | 预握手门禁：密钥由每对端 Static-Static X25519 DH `ObfsKey` 派生（`HMAC-SHA256(ObfsKey, "rill4-reality-knock-key-v2:")`，绝不依赖公开 `serverPub`），并将敲门标签密码学绑定至 `ClientHello` 中的 `X25519MLKEM768` 封装公钥摘要 `ekHash`。QUIC 使用标准 8B 客户端 CID，将 32B 敲门（`salt16 \|\| HMAC16`）嵌入 `ClientHello.Random`（服务端在进入 `quic-go` 前按 RFC 9001 公开盐重组多包 Initial CRYPTO 帧，重传宽限严格绑定 `(from, DCID, ekHash)`）；TCP 将 `salt16 \|\| HMAC16` 嵌入 `ClientHello.SessionID`（绑定 `ClientRandom \|\| ekHash`）。未授权、重放或替换 `key_share` 的探针在 TLS 握手前直接 L4 转发至回落目标站；授权后走 HTTP/3 MASQUE / HTTP/2 HTTPT + Fast1RTT（支持 4–20B 变长 `ClientDCID` 扩展元数据 `32B ClientRandom \|\| 1B cidLen \|\| ClientDCID \|\| 4B ServerDCID`）。 |
+| [双栈 REALITY](../../internal/rill/reality_knock.go)（`-cover reality`，默认） | `h3` / `h2` | 预握手门禁：密钥由每对端 Static-Static X25519 DH `ObfsKey` 派生（`HMAC-SHA256(ObfsKey, "rill4-reality-knock-key-v2:")`，绝不依赖公开 `serverPub`），并将敲门标签密码学绑定至 `ClientHello` 中的 `X25519MLKEM768` 封装公钥摘要 `ekHash`。默认回落目标为同时支持 HTTP/3 与 `X25519MLKEM768` 的双栈站（`www.cloudflare.com:443`）；服务端启动时并行探测目标站的 TCP/QUIC 特征，自动镜像其 QUIC `ServerDCID` 长度（4–20B，未测得时回落至 8B）、证书链长度、`NewSessionTicket` 行为及 `VPS↔Donor` 握手 RTT（若目标站不支持 QUIC/HTTP3 或后量子曲线将打印告警，并建议有域名时优先使用 `-cover masque`）。QUIC 使用标准 8B 客户端 CID，将 32B 敲门（`salt16 \|\| HMAC16`）嵌入 `ClientHello.Random`（服务端在进入 `quic-go` 前按 RFC 9001 公开盐重组多包 Initial CRYPTO 帧，支持 `750ms` 高时延抖动缓冲与重复 Initial 去重，重传宽限严格绑定 `(from, DCID, ekHash)`）；TCP 将 `salt16 \|\| HMAC16` 嵌入 `ClientHello.SessionID`（绑定 `ClientRandom \|\| ekHash`）。未授权、重放或替换 `key_share` 的探针在 TLS 握手前直接 L4 转发至回落目标站；授权后走 HTTP/3 MASQUE / HTTP/2 HTTPT + Fast1RTT（支持 4–20B 变长 `ClientDCID` 与 `ServerDCID` 扩展元数据）。 |
 | [HTTP/3 MASQUE](../../internal/rill/masque.go)（`-cover masque`） | `h3` | RFC 9298 `Extended CONNECT`（`:protocol=connect-udp`），秘密路径由 `-masque-path` 指定或由 `HMAC-SHA256(ObfsKey, "rill4-masque-path-v2:")` 按租户独立派生。请求携带 `Proxy-Authorization: Bearer <base64url(authReq92 \|\| optionalFastMeta)>`，服务端返回 `200 OK`、`Capsule-Protocol: ?1` 与 `X-Capsule-Token: <base64url(resp20 \|\| serverSig64)>`。未认证请求交由真实 HTTP/3 回落站处理。 |
 | [HTTP/2 HTTPT](../../internal/rill/masque.go)（`-cover masque`） | `h2` | 全双工 `POST` 至秘密路径，请求头携带 `Authorization: Bearer <base64url(authReq92)>`，服务端返回 `200 OK` + `X-Capsule-Token` 后复用请求/响应流双向传输带长度前缀的 Rill 帧。未认证请求交由真实 HTTP/2 回落站处理。 |
 | [UPGen](../../internal/rill/upgen.go)（`-cover upgen`） | 无（自定义） | 按每对端 `ObfsKey` 通过 HKDF 派生隔离的 PSF（完整支持 `MultiIdentity` 多用户）：首包从 `Ex1`–`Ex4` 结构封装中择一承载 `X25519 + ML-KEM-768` 混合后量子握手（UDP/TCP 零字节静默丢弃非法探针）；UDP 数据面使用 AES-128 标签头部保护掩盖短前缀后的全部 13B 元数据；TCP 数据面为每个 2B 长度头附加独立 16B AEAD 认证标签（18B 长度块），并支持向活跃 UDP 会话动态挂接 UPGen-TCP 轨道。 |
@@ -49,15 +49,19 @@ signature = Ed25519.Sign(clientPrivateKey, ekm || request[0:28])
 
 服务端先检查固定长度、传输魔数和版本，再依次使用已登记对端的 PSK 上下文和 Ed25519 公钥验签，直至匹配。签名输入共 60 字节，其中包括保留字节。发送端将未使用的标志位置零，验签函数不单独检查保留字节和未知标志位。
 
-### 可选 QUIC 元数据 · 40 字节
+### 可选 QUIC 元数据 · 40–74 字节
 
-若请求设置了 Fast1RTT 标志位，下列字段在同一条流中紧跟签名。这段扩展由 QUIC 保护。签名覆盖标志位，不覆盖扩展本身。
+若请求设置了 Fast1RTT 标志位，下列字段在同一条流或 `Proxy-Authorization` 载荷中紧跟签名。这段扩展由 QUIC 保护。签名覆盖标志位，不覆盖扩展本身。服务端兼容三种格式：
 
-| 请求字节范围 | 值 | 用途 |
-| --- | --- | --- |
-| `[92,124)` | TLS ClientRandom | 与当前连接独占的 `KeyLogWriter` 条目比对，取得本连接两个方向的应用流量密钥材料 |
-| `[124,128)` | ClientDCID | 服务端 → 客户端的目的连接 ID（须与本连接 QUIC 追踪器观测到的 4 字节 CID 集合一致） |
-| `[128,132)` | ServerDCID | 客户端 → 服务端的目的连接 ID（须与本连接 QUIC 追踪器观测到的 4 字节 CID 集合一致） |
+1. **紧凑 40 字节（4B + 4B）**：`ClientRandom[32] || ClientDCID[4] || ServerDCID[4]`
+2. **变长客户端 CID（`meta[32] & 0x80 == 0`）**：`ClientRandom[32] || cLen(1B, 4..20) || ClientDCID[cLen] || ServerDCID[4]`
+3. **双端变长 CID（`meta[32] & 0x80 != 0`，用于 REALITY 镜像回落目标站 4–20B ServerDCID）**：`ClientRandom[32] || (0x80|cLen)(1B) || ClientDCID[cLen] || sLen(1B, 4..20) || ServerDCID[sLen]`
+
+| 字段 | 用途 |
+| --- | --- |
+| TLS ClientRandom（32B） | 与当前连接独占的 `KeyLogWriter` 条目比对，取得本连接两个方向的应用流量密钥材料 |
+| ClientDCID（4–20B） | 服务端 → 客户端的目的连接 ID（须与本连接 QUIC 追踪器观测到的 CID 集合一致） |
+| ServerDCID（4–20B） | 客户端 → 服务端的目的连接 ID（须与本连接 QUIC 追踪器观测到的 CID 集合一致） |
 
 ### 服务端响应 · 20 字节
 
@@ -92,9 +96,9 @@ signature = Ed25519.Sign(clientPrivateKey, ekm || request[0:28])
 | TLS over TCP | 连续读取 `length_u16 \|\| PN_low32 \|\| frames`。长度只计算前缀之后的字节，与 TLS 记录边界无关。读取器接受 4–1500 字节，仅含包号的数据包会被忽略。 |
 | Fast1RTT | 可选的 QUIC ACK 后接 `0x30 \|\| frames`。该 DATAGRAM 占据 QUIC 载荷的剩余部分。Rill 包号为 `QUIC_PN - 4096`，无需内层包号字段。 |
 
-非 Cubic 客户端在当前连接取得两个方向的 TLS 应用流量密钥材料、QUIC 追踪器观测到本连接协商的四字节连接 ID、引导阶段收发 1-RTT 包号均严格小于 `3840`（`4096 - 256`）且未发生 `KeyPhase` 密钥轮换时，才请求 Fast1RTT。服务端在当前连接独立校验上述元数据与包号上界，且能以非覆盖方式（`TryRegisterFast`）注册四字节 `ServerDCID` 时才接受请求；任一条件不满足则清除对应标志位，继续使用普通 QUIC DATAGRAM 传输。客户端只有在已发起请求、收到带该标志位的成功响应且成功初始化本地包保护状态后，才会切换。TCP 不切换。
+非 Cubic 客户端在当前连接取得两个方向的 TLS 应用流量密钥材料、QUIC 追踪器观测到本连接协商的连接 ID（4–20 字节）、引导阶段收发 1-RTT 包号均严格小于 `3840`（`4096 - 256`）且未发生 `KeyPhase` 密钥轮换时，才请求 Fast1RTT。服务端在当前连接独立校验上述元数据与包号上界，且能以非覆盖方式（`TryRegisterFastKey`）注册 `ServerDCID`（4–20 字节）时才接受请求；任一条件不满足则清除对应标志位，继续使用普通 QUIC DATAGRAM 传输。客户端只有在已发起请求、收到带该标志位的成功响应且成功初始化本地包保护状态后，才会切换。TCP 不切换。
 
-[Fast1RTT](../../internal/rill/std_quic_fast1rtt.go) 使用当前连接各方向的 TLS 应用流量密钥材料和协商出的密码套件保护 QUIC 包及包头，并支持 RFC 9001 §6 `KeyPhase` 密钥更新（每 64–192 MiB 基于 `"quic ku"` HKDF 派生下一相位密钥，包头保护密钥按规范保持不变）。发送端采用短包头（保护前首字节依 KeyPhase 为 `0x43` / `0x47`）、四字节目的连接 ID、四字节截断 QUIC 包号和 16 字节认证标签。首个数据包的 QUIC 包号为 4097。[服务端分发器](../../internal/rill/std_quic_mux.go)按 DCID 路由，表项注册禁止覆盖且注销时核对指针归属，引导阶段出站包抑制按 `(对端地址, ClientDCID)` 作用域与引用计数隔离。识别快速路径时，分发器要求包号采用四字节编码，且还原后的包号 ≥ 4096。接收端也接受带长度的 DATAGRAM（`0x31`），并识别 CONNECTION_CLOSE（`0x1c` 或 `0x1d`）。
+[Fast1RTT](../../internal/rill/std_quic_fast1rtt.go) 使用当前连接各方向的 TLS 应用流量密钥材料和协商出的密码套件保护 QUIC 包及包头，并支持 RFC 9001 §6 `KeyPhase` 密钥更新（每 64–192 MiB 基于 `"quic ku"` HKDF 派生下一相位密钥，包头保护密钥按规范保持不变）。发送端采用短包头（保护前首字节依 KeyPhase 为 `0x43` / `0x47`）、协商长度（4–20 字节）的目的连接 ID、四字节截断 QUIC 包号和 16 字节认证标签。首个数据包的 QUIC 包号为 4097。[服务端分发器](../../internal/rill/std_quic_mux.go)按变长 DCID 位掩码表路由，表项注册禁止覆盖且注销时核对指针归属，引导阶段出站包抑制按 `(对端地址, ClientDCID)` 作用域与引用计数隔离。识别快速路径时，分发器要求包号采用四字节编码，且还原后的包号 ≥ 4096。接收端也接受带长度的 DATAGRAM（`0x31`），并识别 CONNECTION_CLOSE（`0x1c` 或 `0x1d`）。
 
 ## 4. Rill 帧
 

@@ -31,8 +31,9 @@ type TLSServerConfig struct {
 	ACMEEmail      string              // Optional contact email for ACME registration
 	ACMECache      string              // Persistent ACME cert cache directory (defaults to ./rill-acme-cache)
 	ACMEHTTP       string              // Optional HTTP-01 challenge listen address (e.g. ":80")
-	StaticCert     *stdtls.Certificate // Optional in-memory certificate (tests & embedded servers)
-	RealityCertPad int                 // Optional target leaf DER length (bytes) to align encrypted REALITY handshake size
+	StaticCert               *stdtls.Certificate // Optional in-memory certificate (tests & embedded servers)
+	RealityCertPad           int                 // Optional target leaf DER length (bytes) to align encrypted REALITY handshake size
+	RealityEmitSessionTicket bool                // Emit decoy TLS 1.3 NewSessionTicket (matched to donor) while UnwrapSession strictly forbids resumption
 }
 
 // HasRealCert reports whether the server is configured with a non-self-signed certificate source.
@@ -63,7 +64,7 @@ type certProvider struct {
 
 func newCertProvider(cfg TLSServerConfig, id *Identity, fallbackSNI string) (*certProvider, error) {
 	if fallbackSNI == "" {
-		fallbackSNI = "www.apple.com"
+		fallbackSNI = DefaultRealitySNI
 	}
 	p := &certProvider{
 		cfg:         cfg,
@@ -277,11 +278,12 @@ func (p *certProvider) buildTCPTLSConfig() *stdtls.Config {
 		protos = append(protos, acme.ALPNProto)
 	}
 	curves := []stdtls.CurveID{stdtls.X25519MLKEM768, stdtls.X25519}
-	if !p.HasRealCert() && p.cfg.RealityCertPad > 0 {
+	isBareReality := !p.HasRealCert() && p.cfg.RealityCertPad > 0
+	if isBareReality {
 		// Bare-IP REALITY mode: require X25519MLKEM768 so ML-KEM-768 bound knocks can never downgrade.
 		curves = []stdtls.CurveID{stdtls.X25519MLKEM768}
 	}
-	return &stdtls.Config{
+	cfg := &stdtls.Config{
 		MinVersion:             stdtls.VersionTLS13,
 		MaxVersion:             stdtls.VersionTLS13,
 		NextProtos:             protos,
@@ -290,15 +292,25 @@ func (p *certProvider) buildTCPTLSConfig() *stdtls.Config {
 		SessionTicketsDisabled: true,
 		GetCertificate:         p.GetStdCertificate,
 	}
+	if isBareReality && p.cfg.RealityEmitSessionTicket {
+		// Align post-handshake NewSessionTicket record presence with real TLS 1.3 donors
+		// while UnwrapSession unconditionally rejects every ticket so DidResume is ALWAYS false.
+		cfg.SessionTicketsDisabled = false
+		cfg.UnwrapSession = func([]byte, stdtls.ConnectionState) (*stdtls.SessionState, error) {
+			return nil, nil
+		}
+	}
+	return cfg
 }
 
 func (p *certProvider) buildQUICTLSConfig() *mtls.Config {
 	curves := []mtls.CurveID{mtls.X25519MLKEM768, mtls.X25519}
-	if !p.HasRealCert() && p.cfg.RealityCertPad > 0 {
+	isBareReality := !p.HasRealCert() && p.cfg.RealityCertPad > 0
+	if isBareReality {
 		// Bare-IP REALITY mode: require X25519MLKEM768 so ML-KEM-768 bound knocks can never downgrade.
 		curves = []mtls.CurveID{mtls.X25519MLKEM768}
 	}
-	return &mtls.Config{
+	cfg := &mtls.Config{
 		MinVersion:             mtls.VersionTLS13,
 		MaxVersion:             mtls.VersionTLS13,
 		NextProtos:             []string{"h3"},
@@ -307,6 +319,15 @@ func (p *certProvider) buildQUICTLSConfig() *mtls.Config {
 		SessionTicketsDisabled: true,
 		GetCertificate:         p.GetMetaCertificate,
 	}
+	if isBareReality && p.cfg.RealityEmitSessionTicket {
+		// Align post-handshake QUIC NewSessionTicket presence with real HTTP/3 donors while
+		// UnwrapSession strictly forbids resumption (preserving forward secrecy & DidResume==false).
+		cfg.SessionTicketsDisabled = false
+		cfg.UnwrapSession = func([]byte, mtls.ConnectionState) (*mtls.SessionState, error) {
+			return nil, nil
+		}
+	}
+	return cfg
 }
 
 func cloneStdCert(in *stdtls.Certificate) *stdtls.Certificate {

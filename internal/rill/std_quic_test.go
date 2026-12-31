@@ -884,7 +884,7 @@ func TestStdQUIC_Fast1RTT_BootstrapPNBoundAndClosedSessionAttach(t *testing.T) {
 	meta := newStdQUICConnMeta(true)
 	meta.mu.Lock()
 	meta.clientDCIDs[makeCIDKey(cDCID[:])] = struct{}{}
-	meta.serverDCIDs[sDCID] = struct{}{}
+	meta.serverDCIDs[makeCIDKey(sDCID[:])] = struct{}{}
 	meta.max1RTTTxPN, meta.has1RTTTxPN = stdFast1RTTBootstrapMaxPN-1, true
 	meta.max1RTTRxPN, meta.has1RTTRxPN = stdFast1RTTBootstrapMaxPN-1, true
 	meta.mu.Unlock()

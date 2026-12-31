@@ -2,6 +2,7 @@ package rill
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -16,13 +17,17 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mlkem"
+	"github.com/metacubex/quic-go"
+	mtls "github.com/metacubex/tls"
 )
 
 // Dual-Stack REALITY Pre-Handshake Knock & Replay Defense (default bare-IP mode).
@@ -47,7 +52,10 @@ import (
 //     L4-forwarded to the genuine donor HTTP/3 / HTTPS site.
 
 const (
-	realityQUICClientCIDLen = 8 // Standard 8-byte QUIC CID (matches Safari/Firefox/Cloudflare)
+	DefaultRealitySNI       = "www.cloudflare.com"     // Globally serves HTTP/3 + HTTP/2 + X25519MLKEM768 + TLS_AES_128_GCM_SHA256
+	DefaultRealityDest      = "www.cloudflare.com:443" // Dual-stack H3+H2 donor default (unlike TCP-only www.apple.com)
+	realityQUICClientCIDLen = 8                        // Standard 8-byte QUIC client CID (matches Safari/Firefox/Cloudflare)
+	realityQUICServerCIDLen = 8                        // Fallback REALITY server CID length when donor SCID length is unavailable
 	realitySaltLen          = 16
 	realityTimeBucketSec    = 30
 	realityReplayTTL        = 120 * time.Second
@@ -56,8 +64,15 @@ const (
 	realityMaxReplays       = 16384
 	realityMaxAuthPeers     = 8192
 	realityMaxPendingInit   = 1024
+	realityMaxPendingPkts   = 8
 	realityMaxPendingBytes  = 4096
-	realityPendingFlushWait = 120 * time.Millisecond
+	// Covers high-RTT inter-packet jitter + 1st QUIC Initial PTO retransmit (~333-666ms)
+	// without delaying normal complete 1-packet or 2-packet probers (which flush in 0ms).
+	realityPendingFlushWait = 750 * time.Millisecond
+	realityFlushedCacheTTL  = 5 * time.Second
+	realityMaxDonorPace     = 80 * time.Millisecond
+	realityMinDonorPace     = 2 * time.Millisecond
+	realityDonorProbeWait   = 1500 * time.Millisecond
 
 	realityDefaultCertLenMin = 3200
 	realityDefaultCertLenMax = 3800
@@ -663,30 +678,48 @@ type quicPeerDCIDKey struct {
 	dcid cidKey
 }
 
+type quicPeerODCIDEntry struct {
+	odcid cidKey
+	exp   time.Time
+}
+
 type quicRealityGate struct {
 	knockKeys [][32]byte
 	fallback  *FallbackRelay
 	nowFn     func() time.Time
+	flushWait time.Duration
 
-	mu        sync.Mutex
-	closed    bool
-	replays   map[[realitySaltLen]byte]quicRealityReplay
-	authDCIDs map[quicPeerDCIDKey]time.Time
-	authPeers map[netip.AddrPort]time.Time
-	pending   map[quicPeerDCIDKey]*quicCryptoAssembler
-	lastSweep time.Time
+	mu              sync.Mutex
+	closed          bool
+	replays         map[[realitySaltLen]byte]quicRealityReplay
+	authDCIDs       map[quicPeerDCIDKey]time.Time
+	authPeerODCIDs  map[netip.AddrPort][]quicPeerODCIDEntry
+	authPeers       map[netip.AddrPort]time.Time
+	pending         map[quicPeerDCIDKey]*quicCryptoAssembler
+	flushedFallback map[quicPeerDCIDKey]time.Time
+	lastSweep       time.Time
 }
 
 func newQuicRealityGate(knockKeys [][32]byte, fallback *FallbackRelay) *quicRealityGate {
 	return &quicRealityGate{
-		knockKeys: knockKeys,
-		fallback:  fallback,
-		nowFn:     time.Now,
-		replays:   make(map[[realitySaltLen]byte]quicRealityReplay, 256),
-		authDCIDs: make(map[quicPeerDCIDKey]time.Time, 256),
-		authPeers: make(map[netip.AddrPort]time.Time, 256),
-		pending:   make(map[quicPeerDCIDKey]*quicCryptoAssembler, 64),
+		knockKeys:       knockKeys,
+		fallback:        fallback,
+		nowFn:           time.Now,
+		flushWait:       realityPendingFlushWait,
+		replays:         make(map[[realitySaltLen]byte]quicRealityReplay, 256),
+		authDCIDs:       make(map[quicPeerDCIDKey]time.Time, 256),
+		authPeerODCIDs:  make(map[netip.AddrPort][]quicPeerODCIDEntry, 256),
+		authPeers:       make(map[netip.AddrPort]time.Time, 256),
+		pending:         make(map[quicPeerDCIDKey]*quicCryptoAssembler, 64),
+		flushedFallback: make(map[quicPeerDCIDKey]time.Time, 64),
 	}
+}
+
+func (g *quicRealityGate) pendingFlushWait() time.Duration {
+	if g != nil && g.flushWait > 0 {
+		return g.flushWait
+	}
+	return realityPendingFlushWait
 }
 
 func (g *quicRealityGate) Close() {
@@ -705,6 +738,32 @@ func (g *quicRealityGate) Close() {
 	if g.fallback != nil {
 		g.fallback.Close()
 	}
+}
+
+// ObserveServerOutbound records the server's chosen QUIC v1 SCID from outbound Server Initial /
+// Handshake packets to an already-authorized peer. Per RFC 9000 §7.2, the client switches its
+// Initial ACK DCID from the random ODCID to the server's chosen SCID; recording (peer, SCID)
+// in authDCIDs ensures coalesced [Initial(ACK) | Handshake(Finished)] packets pass straight to
+// quic-go without leaking to the donor FallbackRelay or stalling for PTO.
+func (g *quicRealityGate) ObserveServerOutbound(peer netip.AddrPort, raw []byte) {
+	if g == nil || len(raw) < 7 || raw[0]&0x80 == 0 {
+		return
+	}
+	peer = normalizePeerAddrPort(peer)
+	if !peer.IsValid() {
+		return
+	}
+	ver, _, scid, ok := parseQUICLongHeaderCIDs(raw)
+	if !ok || ver != 1 || len(scid) < 4 || len(scid) > 20 {
+		return
+	}
+	now := g.nowFn()
+	key := quicPeerDCIDKey{peer: peer, dcid: makeCIDKey(scid)}
+	g.mu.Lock()
+	if exp, authed := g.authPeers[peer]; authed && now.Before(exp) {
+		g.authDCIDs[key] = now.Add(realitySamePeerTTL)
+	}
+	g.mu.Unlock()
 }
 
 // InspectPacket inspects an incoming UDP packet BEFORE quic-go sees it.
@@ -733,6 +792,9 @@ func (g *quicRealityGate) flushPendingToFallback(key quicPeerDCIDKey, asm *quicC
 		return
 	}
 	delete(g.pending, key)
+	if len(g.flushedFallback) < realityMaxPendingInit {
+		g.flushedFallback[key] = g.nowFn().Add(realityFlushedCacheTTL)
+	}
 	pkts := asm.rawPkts
 	sendBack := asm.sendBack
 	g.mu.Unlock()
@@ -774,10 +836,38 @@ func (g *quicRealityGate) InspectPacketFunc(sendBack func([]byte, netip.AddrPort
 			g.mu.Unlock()
 			return nil, false
 		}
+		if exp, flushed := g.flushedFallback[pdKey]; flushed && now.Before(exp) {
+			g.mu.Unlock()
+			if g.fallback != nil {
+				g.fallback.HandlePacketFunc(sendBack, from, raw)
+			}
+			return nil, true
+		}
+		var savedODCIDs []cidKey
+		if entries := g.authPeerODCIDs[from]; len(entries) > 0 {
+			for _, e := range entries {
+				if now.Before(e.exp) {
+					savedODCIDs = append(savedODCIDs, e.odcid)
+				}
+			}
+		}
 		g.mu.Unlock()
 
 		plain, oerr := openQUICv1ClientInitial(raw, hdr.dcid)
 		if oerr != nil {
+			// Per RFC 9000 §7.2 & RFC 9001 §5.2, after receiving Server Initial or 1-RTT
+			// NEW_CONNECTION_ID, a legitimate client switches its Initial packet DCID to a
+			// server-issued CID while continuing to encrypt Initial frames under its original
+			// ODCID. Verify AES-128-GCM integrity under any active authorized ODCID for this peer.
+			for _, od := range savedODCIDs {
+				if _, derr := openQUICv1ClientInitial(raw, od.raw[:od.n]); derr == nil {
+					g.mu.Lock()
+					g.authDCIDs[pdKey] = now.Add(realitySamePeerTTL)
+					g.authPeers[from] = now.Add(realityPeerAuthTTL)
+					g.mu.Unlock()
+					return nil, false
+				}
+			}
 			if g.fallback != nil {
 				g.fallback.HandlePacketFunc(sendBack, from, raw)
 			}
@@ -840,7 +930,8 @@ func (g *quicRealityGate) InspectPacketFunc(sendBack func([]byte, netip.AddrPort
 			cp := make([]byte, len(raw))
 			copy(cp, raw)
 			heapAsm.rawPkts = [][]byte{cp}
-			heapAsm.timer = time.AfterFunc(realityPendingFlushWait, func() {
+			wait := g.pendingFlushWait()
+			heapAsm.timer = time.AfterFunc(wait, func() {
 				g.flushPendingToFallback(pdKey, heapAsm)
 			})
 			g.pending[pdKey] = heapAsm
@@ -856,7 +947,14 @@ func (g *quicRealityGate) InspectPacketFunc(sendBack func([]byte, netip.AddrPort
 				break
 			}
 		}
-		if !validChunks || len(asm.rawPkts) >= 4 {
+		dupPkt := false
+		for _, existing := range asm.rawPkts {
+			if bytes.Equal(existing, raw) {
+				dupPkt = true
+				break
+			}
+		}
+		if !validChunks || (!dupPkt && len(asm.rawPkts) >= realityMaxPendingPkts) {
 			if asm.timer != nil {
 				asm.timer.Stop()
 			}
@@ -871,9 +969,11 @@ func (g *quicRealityGate) InspectPacketFunc(sendBack func([]byte, netip.AddrPort
 			}
 			return nil, true
 		}
-		cp := make([]byte, len(raw))
-		copy(cp, raw)
-		asm.rawPkts = append(asm.rawPkts, cp)
+		if !dupPkt {
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			asm.rawPkts = append(asm.rawPkts, cp)
+		}
 
 		chBytes, complete := asm.completeClientHello()
 		if !complete {
@@ -939,6 +1039,7 @@ func (g *quicRealityGate) authorizeCompleteClientHelloLocked(from netip.AddrPort
 			ekHash:    parsed.ekHash,
 			seenAt:    now,
 		}
+		g.recordAuthorizedPeerODCIDLocked(from, dcidKey, now)
 		g.authDCIDs[quicPeerDCIDKey{peer: from, dcid: dcidKey}] = now.Add(realitySamePeerTTL)
 		g.authPeers[from] = now.Add(realityPeerAuthTTL)
 		return true
@@ -946,11 +1047,36 @@ func (g *quicRealityGate) authorizeCompleteClientHelloLocked(from netip.AddrPort
 	// Strictly require identical (peer, DCID, ML-KEM key) for UDP retransmission within grace window.
 	// A spoofed packet with a new DCID or swapped key_share is unconditionally rejected!
 	if rep.firstPeer == from && rep.dcid == dcidKey && rep.ekHash == parsed.ekHash && now.Sub(rep.seenAt) <= realitySamePeerTTL {
+		g.recordAuthorizedPeerODCIDLocked(from, dcidKey, now)
 		g.authDCIDs[quicPeerDCIDKey{peer: from, dcid: dcidKey}] = now.Add(realitySamePeerTTL)
 		g.authPeers[from] = now.Add(realityPeerAuthTTL)
 		return true
 	}
 	return false
+}
+
+func (g *quicRealityGate) recordAuthorizedPeerODCIDLocked(from netip.AddrPort, dcidKey cidKey, now time.Time) {
+	exp := now.Add(realitySamePeerTTL)
+	cur := g.authPeerODCIDs[from]
+	kept := cur[:0]
+	found := false
+	for _, e := range cur {
+		if !now.Before(e.exp) {
+			continue
+		}
+		if e.odcid == dcidKey {
+			e.exp = exp
+			found = true
+		}
+		kept = append(kept, e)
+	}
+	if !found {
+		if len(kept) >= 8 {
+			kept = kept[len(kept)-7:]
+		}
+		kept = append(kept, quicPeerODCIDEntry{odcid: dcidKey, exp: exp})
+	}
+	g.authPeerODCIDs[from] = kept
 }
 
 func (g *quicRealityGate) maybeSweepLocked(now time.Time) {
@@ -972,6 +1098,19 @@ func (g *quicRealityGate) sweepLocked(now time.Time) {
 			delete(g.authDCIDs, k)
 		}
 	}
+	for peer, entries := range g.authPeerODCIDs {
+		kept := entries[:0]
+		for _, e := range entries {
+			if now.Before(e.exp) {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			delete(g.authPeerODCIDs, peer)
+		} else {
+			g.authPeerODCIDs[peer] = kept
+		}
+	}
 	for peer, exp := range g.authPeers {
 		if !now.Before(exp) {
 			delete(g.authPeers, peer)
@@ -983,6 +1122,11 @@ func (g *quicRealityGate) sweepLocked(now time.Time) {
 				p.timer.Stop()
 			}
 			delete(g.pending, k)
+		}
+	}
+	for k, exp := range g.flushedFallback {
+		if !now.Before(exp) {
+			delete(g.flushedFallback, k)
 		}
 	}
 }
@@ -1052,7 +1196,117 @@ func (g *tcpRealityGate) AuthorizeClientHello(br *bufio.Reader) bool {
 	return true
 }
 
-// --- Passive TLS 1.3 Server Handshake Certificate-Chain Length Alignment ---
+// --- Dual-Stack REALITY Donor Profiling & Wire-Fingerprint Alignment ---
+
+// realityDonorProfile captures the live TCP (HTTPS/HTTP2) and UDP (QUIC/HTTP3) handshake
+// properties of the configured REALITY donor so Rill mirrors the donor's SCID length,
+// encrypted certificate chain length, post-handshake NewSessionTicket emission, and
+// handshake RTT — eliminating split-brain active-probing discrepancies.
+type realityDonorProfile struct {
+	TCPProbed       bool
+	TCPCertChainLen int
+	TCPCurveID      stdtls.CurveID
+	TCPCipherSuite  uint16
+	TCPSendsTicket  bool
+	TCPRTT          time.Duration
+
+	QUICProbed       bool
+	QUICSupported    bool
+	QUICServerCIDLen int
+	QUICCertChainLen int
+	QUICCurveID      mtls.CurveID
+	QUICCipherSuite  uint16
+	QUICRTT          time.Duration
+}
+
+func (p *realityDonorProfile) effectiveQUICServerCIDLen() int {
+	if p != nil && p.QUICServerCIDLen >= 4 && p.QUICServerCIDLen <= 20 {
+		return p.QUICServerCIDLen
+	}
+	return realityQUICServerCIDLen
+}
+
+func (p *realityDonorProfile) effectiveCertLen(pub ed25519.PublicKey) int {
+	if p != nil {
+		if p.QUICCertChainLen >= 800 && p.QUICCertChainLen <= realityCertLenCap {
+			return p.QUICCertChainLen
+		}
+		if p.TCPCertChainLen >= 800 && p.TCPCertChainLen <= realityCertLenCap {
+			return p.TCPCertChainLen
+		}
+	}
+	return defaultRealityCertTargetLen(pub)
+}
+
+func (p *realityDonorProfile) effectiveEmitSessionTickets() bool {
+	if p == nil || !p.TCPProbed {
+		return true
+	}
+	return p.TCPSendsTicket
+}
+
+func paceDelayFromRTT(rtt time.Duration) time.Duration {
+	if rtt < realityMinDonorPace {
+		return 0
+	}
+	if rtt > realityMaxDonorPace {
+		rtt = realityMaxDonorPace
+	}
+	// +/-15% jitter around the measured VPS <-> Donor handshake RTT.
+	factor := 0.85 + float64(fastRandomUint32()%3001)/10000.0
+	return time.Duration(float64(rtt) * factor)
+}
+
+func (p *realityDonorProfile) tcpPaceDelay() time.Duration {
+	if p == nil || !p.TCPProbed {
+		return 0
+	}
+	return paceDelayFromRTT(p.TCPRTT)
+}
+
+func (p *realityDonorProfile) quicPaceDelay() time.Duration {
+	if p == nil {
+		return 0
+	}
+	if p.QUICSupported && p.QUICRTT >= realityMinDonorPace {
+		return paceDelayFromRTT(p.QUICRTT)
+	}
+	if p.TCPProbed && p.TCPRTT >= realityMinDonorPace {
+		return paceDelayFromRTT(p.TCPRTT)
+	}
+	return 0
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	if ctx == nil {
+		time.Sleep(d)
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
+
+func (p *realityDonorProfile) logCompatibilityWarnings(donorAddr string) {
+	if p == nil || strings.TrimSpace(donorAddr) == "" {
+		return
+	}
+	if p.QUICProbed && !p.QUICSupported {
+		log.Printf("[WARNING] REALITY donor %q did NOT respond to QUIC/HTTP3 on UDP; active UDP/443 probes will blackhole while Rill speaks QUIC! Use a dual-stack H3+H2+PQ donor (e.g. %s) or switch to -cover masque with a real domain.", donorAddr, DefaultRealityDest)
+	}
+	if p.TCPProbed && p.TCPCurveID != 0 && p.TCPCurveID != stdtls.X25519MLKEM768 {
+		log.Printf("[WARNING] REALITY donor %q negotiated TCP curve 0x%04x instead of X25519MLKEM768 (0x11ec); plaintext ServerHello will differ from Rill's PQ-bound REALITY handshake. Recommend a PQ-capable H3+H2 donor (e.g. %s) or -cover masque.", donorAddr, uint16(p.TCPCurveID), DefaultRealityDest)
+	}
+	if p.QUICSupported && p.QUICCurveID != 0 && p.QUICCurveID != mtls.X25519MLKEM768 {
+		log.Printf("[WARNING] REALITY donor %q negotiated QUIC curve 0x%04x instead of X25519MLKEM768 (0x11ec); QUIC Server Initial ServerHello will differ from Rill. Recommend a PQ-capable H3+H2 donor (e.g. %s) or -cover masque.", donorAddr, uint16(p.QUICCurveID), DefaultRealityDest)
+	}
+}
 
 // defaultRealityCertTargetLen deterministically chooses a realistic 3200..3800 byte certificate
 // length per server public key so bare-IP REALITY handshakes match typical CA certificate chains
@@ -1066,43 +1320,177 @@ func defaultRealityCertTargetLen(pub ed25519.PublicKey) int {
 	return realityDefaultCertLenMin + int(binary.BigEndian.Uint16(sum[:2]))%span
 }
 
-// probeDonorCertChainLen performs a fast TLS 1.3 handshake against donorAddr to measure the
-// real donor server's X.509 certificate chain byte length for passive Server Handshake alignment.
-func probeDonorCertChainLen(ctx context.Context, donorAddr, sni string) int {
+type ticketProbeCache struct {
+	seen atomic.Bool
+	onPut func()
+}
+
+func (c *ticketProbeCache) Get(string) (*stdtls.ClientSessionState, bool) { return nil, false }
+func (c *ticketProbeCache) Put(_ string, cs *stdtls.ClientSessionState) {
+	if cs != nil {
+		if !c.seen.Swap(true) && c.onPut != nil {
+			c.onPut()
+		}
+	}
+}
+
+type donorQUICSniffConn struct {
+	net.PacketConn
+	scidLen atomic.Int32
+}
+
+func (c *donorQUICSniffConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if n >= 7 && c.scidLen.Load() == 0 {
+		if ver, _, scid, ok := parseQUICLongHeaderCIDs(p[:n]); ok && ver == 1 && len(scid) >= 4 && len(scid) <= 20 {
+			c.scidLen.CompareAndSwap(0, int32(len(scid)))
+		}
+	}
+	return n, addr, err
+}
+
+// probeDonorProfile probes donorAddr over BOTH TCP (TLS 1.3) and UDP (QUIC v1 / HTTP/3) in
+// parallel (bounded by realityDonorProbeWait) to measure cert chain length, negotiated PQ curve,
+// cipher suite, NewSessionTicket emission, QUIC Server CID length, and handshake RTT.
+func probeDonorProfile(ctx context.Context, donorAddr, sni string) *realityDonorProfile {
+	prof := &realityDonorProfile{}
 	donorAddr = strings.TrimSpace(donorAddr)
 	if donorAddr == "" {
-		return 0
+		return prof
 	}
 	if sni == "" {
 		if h, _, err := net.SplitHostPort(donorAddr); err == nil && net.ParseIP(h) == nil {
 			sni = h
 		}
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	if sni == "" {
+		sni = DefaultRealitySNI
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, realityDonorProbeWait)
 	defer cancel()
-	d := &net.Dialer{Timeout: 2 * time.Second}
-	raw, err := d.DialContext(dialCtx, "tcp", donorAddr)
-	if err != nil {
-		return 0
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// 1. TCP TLS 1.3 probe (cert chain len, curve, cipher, NewSessionTicket, handshake RTT).
+	go func() {
+		defer wg.Done()
+		d := &net.Dialer{Timeout: realityDonorProbeWait}
+		raw, err := d.DialContext(probeCtx, "tcp", donorAddr)
+		if err != nil {
+			return
+		}
+		defer raw.Close()
+		_ = raw.SetDeadline(time.Now().Add(realityDonorProbeWait))
+		ticketCache := &ticketProbeCache{
+			onPut: func() { _ = raw.SetReadDeadline(time.Now()) },
+		}
+		tc := stdtls.Client(raw, &stdtls.Config{
+			ServerName:             sni,
+			MinVersion:             stdtls.VersionTLS13,
+			MaxVersion:             stdtls.VersionTLS13,
+			NextProtos:             []string{"h2", "http/1.1"},
+			CurvePreferences:       []stdtls.CurveID{stdtls.X25519MLKEM768, stdtls.X25519, stdtls.CurveP256, stdtls.CurveP384},
+			SessionTicketsDisabled: false,
+			ClientSessionCache:     ticketCache,
+			InsecureSkipVerify:     true, // Measurement only: never sends credentials or trusts peer
+		})
+		t0 := time.Now()
+		if err := tc.HandshakeContext(probeCtx); err != nil {
+			return
+		}
+		prof.TCPRTT = time.Since(t0)
+		prof.TCPProbed = true
+		cs := tc.ConnectionState()
+		prof.TCPCurveID = cs.CurveID
+		prof.TCPCipherSuite = cs.CipherSuite
+		total := 0
+		for _, cert := range cs.PeerCertificates {
+			total += len(cert.Raw)
+		}
+		if total >= 800 && total <= realityCertLenCap {
+			prof.TCPCertChainLen = total
+		}
+		// Briefly read post-handshake TLS 1.3 records so crypto/tls processes NewSessionTicket
+		// (returns in <5ms as soon as ticketCache.onPut fires, or times out after 120ms).
+		_ = raw.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+		var one [1]byte
+		_, _ = tc.Read(one[:])
+		prof.TCPSendsTicket = ticketCache.seen.Load()
+	}()
+
+	// 2. UDP QUIC v1 / HTTP/3 probe (QUIC reachability, Server SCID length, curve, cipher, cert len, RTT).
+	go func() {
+		defer wg.Done()
+		prof.QUICProbed = true
+		uaddr, err := net.ResolveUDPAddr("udp", donorAddr)
+		if err != nil {
+			return
+		}
+		netw := "udp4"
+		if uaddr.IP != nil && uaddr.IP.To4() == nil {
+			netw = "udp6"
+		}
+		sock, err := net.ListenUDP(netw, nil)
+		if err != nil {
+			return
+		}
+		defer sock.Close()
+		sniff := &donorQUICSniffConn{PacketConn: sock}
+		tr := &quic.Transport{Conn: sniff, ConnectionIDLength: realityQUICClientCIDLen}
+		defer tr.Close()
+
+		qTLS := &mtls.Config{
+			ServerName:             sni,
+			MinVersion:             mtls.VersionTLS13,
+			MaxVersion:             mtls.VersionTLS13,
+			NextProtos:             []string{"h3"},
+			CurvePreferences:       []mtls.CurveID{mtls.X25519MLKEM768, mtls.X25519, mtls.CurveP256, mtls.CurveP384},
+			SessionTicketsDisabled: false,
+			ClientSessionCache:     noOpMetaSessionCache{},
+			InsecureSkipVerify:     true, // Measurement only
+		}
+		qConf := &quic.Config{
+			HandshakeIdleTimeout: realityDonorProbeWait,
+			MaxIdleTimeout:       2 * time.Second,
+		}
+		t0 := time.Now()
+		conn, derr := tr.Dial(probeCtx, uaddr, qTLS, qConf)
+		if scidLen := int(sniff.scidLen.Load()); scidLen >= 4 && scidLen <= 20 {
+			prof.QUICServerCIDLen = scidLen
+		}
+		if derr != nil {
+			return
+		}
+		defer conn.CloseWithError(0, "")
+		prof.QUICRTT = time.Since(t0)
+		prof.QUICSupported = true
+		cs := conn.ConnectionState().TLS
+		prof.QUICCurveID = cs.CurveID
+		prof.QUICCipherSuite = cs.CipherSuite
+		total := 0
+		for _, cert := range cs.PeerCertificates {
+			total += len(cert.Raw)
+		}
+		if total >= 800 && total <= realityCertLenCap {
+			prof.QUICCertChainLen = total
+		}
+	}()
+
+	wg.Wait()
+	return prof
+}
+
+// probeDonorCertChainLen measures the donor server's X.509 certificate chain byte length.
+func probeDonorCertChainLen(ctx context.Context, donorAddr, sni string) int {
+	p := probeDonorProfile(ctx, donorAddr, sni)
+	if p.QUICCertChainLen >= 800 && p.QUICCertChainLen <= realityCertLenCap {
+		return p.QUICCertChainLen
 	}
-	defer raw.Close()
-	_ = raw.SetDeadline(time.Now().Add(2 * time.Second))
-	tc := stdtls.Client(raw, &stdtls.Config{
-		ServerName:         sni,
-		MinVersion:         stdtls.VersionTLS13,
-		InsecureSkipVerify: true, // Measurement only: never sends credentials or trusts peer
-	})
-	if err := tc.HandshakeContext(dialCtx); err != nil {
-		return 0
-	}
-	total := 0
-	for _, cert := range tc.ConnectionState().PeerCertificates {
-		total += len(cert.Raw)
-	}
-	if total < 800 || total > realityCertLenCap {
-		return 0
-	}
-	return total
+	return p.TCPCertChainLen
 }
 
 var _ = errors.New

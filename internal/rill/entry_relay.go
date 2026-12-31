@@ -611,7 +611,7 @@ func (c *coreIngressPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		if c.realityGate != nil {
 			sendBack := func(out []byte, to netip.AddrPort) {
-				_, _ = c.WriteTo(out, coreIngressPeerAddr{entryID: eid, clientAP: to})
+				_, _ = c.writeToRelay(out, coreIngressPeerAddr{entryID: eid, clientAP: to})
 			}
 			deliver, intercepted := c.realityGate.InspectPacketFunc(sendBack, payload, clientAP)
 			if intercepted {
@@ -639,6 +639,13 @@ func (c *coreIngressPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if !ok {
 		return 0, errors.New("rill core ingress: invalid peer address type")
 	}
+	if c.realityGate != nil && len(p) >= 7 && p[0]&0x80 != 0 {
+		c.realityGate.ObserveServerOutbound(peer.clientAP, p)
+	}
+	return c.writeToRelay(p, peer)
+}
+
+func (c *coreIngressPacketConn) writeToRelay(p []byte, peer coreIngressPeerAddr) (int, error) {
 	c.relayMu.RLock()
 	relayAP := c.relayAddr[peer.entryID]
 	c.relayMu.RUnlock()
@@ -690,13 +697,28 @@ func (s *Server) ServeCoreIngressUDP(sock *net.UDPConn, relayPSK string) error {
 	if err := cp.StartACMEHTTP(s.ctx); err != nil {
 		return err
 	}
-	tlsConf := cp.buildQUICTLSConfig()
+	baseTLSConf := cp.buildQUICTLSConfig()
+	tlsConf := baseTLSConf.Clone()
 	quicConf := defaultStdQUICConfig()
 	// Account for 78B XChaCha20-Poly1305 backhaul encapsulation so packets never fragment on 1492B PPPoE links.
 	quicConf.InitialPacketSize = 1200
 	quicConf.DisablePathMTUDiscovery = true
 
-	tr := &quic.Transport{Conn: ic, ConnectionIDLength: stdQUICServerConnIDLen}
+	srvCIDLen := stdQUICServerConnIDLen
+	if s.useRealityGate() {
+		donorProf := s.getRealityDonorProfile()
+		srvCIDLen = donorProf.effectiveQUICServerCIDLen()
+		tlsConf.GetConfigForClient = func(chi *mtls.ClientHelloInfo) (*mtls.Config, error) {
+			ctx := chi.Context()
+			if ctx == nil {
+				ctx = s.ctx
+			}
+			sleepWithContext(ctx, donorProf.quicPaceDelay())
+			return baseTLSConf.Clone(), nil
+		}
+	}
+
+	tr := &quic.Transport{Conn: ic, ConnectionIDLength: srvCIDLen}
 	ln, err := tr.Listen(tlsConf, quicConf)
 	if err != nil {
 		_ = tr.Close()

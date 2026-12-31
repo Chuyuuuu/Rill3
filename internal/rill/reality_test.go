@@ -3,14 +3,19 @@ package rill
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	stdtls "crypto/tls"
 	"crypto/x509"
 	"io"
 	"net"
+	"net/netip"
 	stdhttp "net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +31,11 @@ import (
 // Used to prove that bare-IP REALITY forwards active probes and replays transparently
 // to the donor site so scanners NEVER see Rill's self-signed Ed25519 certificate.
 func startDonorH3H2Server(t *testing.T, domain string) (addr string, ca testCAFixture, stop func()) {
+	t.Helper()
+	return startDonorH3H2ServerWithCIDLen(t, domain, 0)
+}
+
+func startDonorH3H2ServerWithCIDLen(t *testing.T, domain string, quicServerCIDLen int) (addr string, ca testCAFixture, stop func()) {
 	t.Helper()
 	ca = newTestCAFixture(t, domain, 777)
 
@@ -79,7 +89,7 @@ func startDonorH3H2Server(t *testing.T, domain string) (addr string, ca testCAFi
 		MaxVersion:   mtls.VersionTLS13,
 		NextProtos:   []string{"h3"},
 	}
-	qTr := &quic.Transport{Conn: udpSock}
+	qTr := &quic.Transport{Conn: udpSock, ConnectionIDLength: quicServerCIDLen}
 	qLn, err := qTr.Listen(metaTLSConf, &quic.Config{EnableDatagrams: true})
 	if err != nil {
 		t.Fatal(err)
@@ -537,6 +547,602 @@ func TestDualStackREALITY_ReplayAttackRoutedToDonor(t *testing.T) {
 	}
 	_ = donorCA
 	t.Log("Verified QUIC-REALITY & TCP-REALITY anti-replay routing to Donor + zero credential leakage!")
+}
+
+// TestDualStackREALITY_DonorAlignedServerSCID_And_Fast1RTT verifies that bare-IP REALITY
+// probes the donor's QUIC Server SCID length (4..20B, e.g. 16B or 20B) and mirrors it on
+// authorized connections so active probes and legitimate traffic expose identical SCID lengths,
+// while still activating zero-copy Fast1RTT with exact per-CID wire overhead.
+func TestDualStackREALITY_DonorAlignedServerSCID_And_Fast1RTT(t *testing.T) {
+	for _, scidLen := range []int{16, 20} {
+		scidLen := scidLen
+		t.Run("donor-scid-"+itoaPort(scidLen)+"B", func(t *testing.T) {
+			const donorDomain = "scid-donor.rill.test"
+			donorAddr, _, stopDonor := startDonorH3H2ServerWithCIDLen(t, donorDomain, scidLen)
+			defer stopDonor()
+
+			prof := probeDonorProfile(context.Background(), donorAddr, donorDomain)
+			if !prof.TCPProbed || !prof.TCPSendsTicket {
+				t.Fatalf("expected TCP probe to detect NewSessionTicket on donor, got %+v", prof)
+			}
+			if !prof.QUICProbed || !prof.QUICSupported || prof.QUICServerCIDLen != scidLen {
+				t.Fatalf("expected QUIC probe to detect supported H3 with SCID len=%d, got %+v", scidLen, prof)
+			}
+			if prof.TCPCurveID != stdtls.X25519MLKEM768 || prof.QUICCurveID != mtls.X25519MLKEM768 {
+				t.Fatalf("expected X25519MLKEM768 on both TCP and QUIC donor probes, got tcp=0x%x quic=0x%x", uint16(prof.TCPCurveID), uint16(prof.QUICCurveID))
+			}
+
+			cliID, srvID := testIdentities(t, "scid-align-psk")
+			echoAddr, stopEcho := startEchoTCP(t)
+			defer stopEcho()
+
+			srvSock, err := listenUDPPlatform("udp4", "127.0.0.1:0", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srvSock.Close()
+
+			srv := &Server{
+				Identity:    srvID,
+				RealityDest: donorAddr,
+				Options: SessionOptions{
+					Lanes:           2,
+					InitialMbps:     80,
+					MaxMbps:         400,
+					Cover:           CoverReality,
+					QuicCC:          "rill",
+					Stealth:         StealthStandard,
+					MimicServerName: donorDomain,
+				},
+				DialFunc: func(ctx context.Context, addr string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", addr)
+				},
+			}
+			go func() { _ = srv.Serve(srvSock) }()
+			defer srv.Close()
+			time.Sleep(80 * time.Millisecond)
+
+			proxy := startUDPCaptureProxy(t, srvSock.LocalAddr().(*net.UDPAddr).Port, nil)
+			socksLn, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socksLn.Close()
+
+			cli := &Client{
+				Identity: cliID,
+				Server:   net.JoinHostPort("127.0.0.1", itoaPort(proxy.Port())),
+				Options: SessionOptions{
+					Lanes:           2,
+					Cover:           CoverReality,
+					QuicCC:          "rill",
+					Stealth:         StealthStandard,
+					MimicServerName: donorDomain,
+				},
+			}
+			go func() { _ = cli.Serve(socksLn) }()
+			defer cli.Close()
+
+			c := socks5Dial(t, socksLn.Addr().String(), echoAddr)
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(8 * time.Second))
+			msg := make([]byte, 128<<10)
+			_, _ = rand.Read(msg)
+			want := sha256.Sum256(msg)
+			go func() {
+				_, _ = c.Write(msg)
+				if tc, ok := c.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}()
+			got, err := io.ReadAll(c)
+			if err != nil || len(got) != len(msg) || sha256.Sum256(got) != want {
+				t.Fatalf("QUIC-REALITY %dB-SCID Fast1RTT echo mismatch: err=%v len=%d/%d", scidLen, err, len(got), len(msg))
+			}
+
+			// Verify wire Server->Client QUIC v1 Long Header actually used donor's scidLen!
+			_, s2c := proxy.snapshot()
+			observedSrvSCIDLen := 0
+			for _, p := range s2c {
+				if ver, _, scid, ok := parseQUICLongHeaderCIDs(p.data); ok && ver == 1 && len(scid) > 0 {
+					observedSrvSCIDLen = len(scid)
+					break
+				}
+			}
+			if observedSrvSCIDLen != scidLen {
+				t.Fatalf("wire Server->Client QUIC Long Header SCID len=%d, want donor-aligned %d", observedSrvSCIDLen, scidLen)
+			}
+
+			// Verify Fast1RTT activated with exact donor-aligned TX DCID length and wire overhead!
+			cli.mu.Lock()
+			sess := cli.session
+			cli.mu.Unlock()
+			if sess == nil {
+				t.Fatal("nil client session")
+			}
+			sess.stateMu.Lock()
+			fastCount := 0
+			for _, l := range sess.lanes {
+				if l.phase == laneActive && l.fastQUIC != nil {
+					fastCount++
+					if l.fastQUIC.txDCIDLen != scidLen {
+						t.Errorf("client fastQUIC txDCIDLen=%d, want %d", l.fastQUIC.txDCIDLen, scidLen)
+					}
+					if l.fastQUIC.rxDCIDLen != realityQUICClientCIDLen {
+						t.Errorf("client fastQUIC rxDCIDLen=%d, want %d", l.fastQUIC.rxDCIDLen, realityQUICClientCIDLen)
+					}
+					wantOH := 1 + scidLen + 4 + 1 + 16
+					if gotOH := l.fastQUIC.WireOverhead(); gotOH != wantOH {
+						t.Errorf("client fastQUIC WireOverhead=%d, want %d", gotOH, wantOH)
+					}
+				}
+			}
+			sess.stateMu.Unlock()
+			if fastCount == 0 {
+				t.Fatalf("Fast1RTT did not activate for %dB ServerDCID", scidLen)
+			}
+		})
+	}
+}
+
+type recordingMetaSessionCache struct {
+	mu    sync.Mutex
+	m     map[string]*mtls.ClientSessionState
+	puts  atomic.Int32
+	onPut func()
+}
+
+func (c *recordingMetaSessionCache) Get(key string) (*mtls.ClientSessionState, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.m[key]
+	return v, ok
+}
+
+func (c *recordingMetaSessionCache) Put(key string, cs *mtls.ClientSessionState) {
+	if cs == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.m == nil {
+		c.m = make(map[string]*mtls.ClientSessionState)
+	}
+	c.m[key] = cs
+	c.mu.Unlock()
+	c.puts.Add(1)
+	if c.onPut != nil {
+		c.onPut()
+	}
+}
+
+// TestDualStackREALITY_DecoySessionTicket_EmittedButResumptionRejected proves that bare-IP
+// REALITY emits decoy TLS 1.3 NewSessionTicket records matching the donor on both TCP and QUIC
+// (eliminating the 0-ticket passive fingerprint), while UnwrapSession strictly rejects every
+// resumption attempt so DidResume is ALWAYS false.
+func TestDualStackREALITY_DecoySessionTicket_EmittedButResumptionRejected(t *testing.T) {
+	const donorDomain = "ticket-donor.rill.test"
+	donorAddr, _, stopDonor := startDonorH3H2Server(t, donorDomain)
+	defer stopDonor()
+
+	cliID, srvID := testIdentities(t, "ticket-invariant-psk")
+	srvSock, err := listenUDPPlatform("udp4", "127.0.0.1:0", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvSock.Close()
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
+	srv := &Server{
+		Identity:    srvID,
+		RealityDest: donorAddr,
+		Options: SessionOptions{
+			Lanes:           1,
+			Cover:           CoverReality,
+			MimicServerName: donorDomain,
+		},
+	}
+	go func() { _ = srv.Serve(srvSock) }()
+	go func() { _ = srv.ServeRealityTCP(tcpLn, "") }()
+	defer srv.Close()
+	time.Sleep(80 * time.Millisecond)
+
+	// 1. TCP-REALITY: decoy NewSessionTicket emitted, second connection attempting resumption MUST have DidResume==false.
+	t.Run("tcp-reality-decoy-ticket-no-resumption", func(t *testing.T) {
+		ticketReady := make(chan struct{}, 1)
+		cache := &recordingMetaSessionCache{
+			onPut: func() {
+				select {
+				case ticketReady <- struct{}{}:
+				default:
+				}
+			},
+		}
+		dialOnce := func() mtls.ConnectionState {
+			raw, err := net.DialTimeout("tcp4", tcpLn.Addr().String(), 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			cfg, err := buildMasqueTCPClientTLSConfig(cliID, donorDomain, SessionOptions{Cover: CoverReality})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.ClientSessionCache = cache
+			tc := mtls.Client(raw, cfg)
+			_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+			if err := tc.Handshake(); err != nil {
+				t.Fatalf("TCP-REALITY handshake failed: %v", err)
+			}
+			// Trigger post-handshake read so crypto/tls processes incoming NewSessionTicket record.
+			_ = raw.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+			var tmp [64]byte
+			_, _ = tc.Read(tmp[:])
+			return tc.ConnectionState()
+		}
+
+		cs1 := dialOnce()
+		if cs1.DidResume {
+			t.Fatal("first TCP-REALITY handshake unexpectedly resumed")
+		}
+		if cache.puts.Load() == 0 {
+			t.Fatal("TCP-REALITY server did NOT emit decoy NewSessionTicket despite donor sending tickets")
+		}
+
+		// Second connection offers the cached PSK ticket -> server UnwrapSession MUST reject resumption!
+		cs2 := dialOnce()
+		if cs2.DidResume {
+			t.Fatal("SECURITY VIOLATION: TCP-REALITY allowed TLS 1.3 session resumption on decoy ticket!")
+		}
+	})
+
+	// 2. QUIC-REALITY: decoy NewSessionTicket emitted, second connection attempting resumption MUST have DidResume==false.
+	t.Run("quic-reality-decoy-ticket-no-resumption", func(t *testing.T) {
+		ticketReady := make(chan struct{}, 2)
+		cache := &recordingMetaSessionCache{
+			onPut: func() {
+				select {
+				case ticketReady <- struct{}{}:
+				default:
+				}
+			},
+		}
+		dialQUIC := func(waitTicket bool) mtls.ConnectionState {
+			sock, err := net.ListenUDP("udp4", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sock.Close()
+			tr := &quic.Transport{Conn: sock, ConnectionIDLength: realityQUICClientCIDLen}
+			defer tr.Close()
+			cfg, err := buildMasqueQUICClientTLSConfig(cliID, donorDomain, SessionOptions{Cover: CoverReality})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.ClientSessionCache = cache
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			conn, err := tr.Dial(ctx, srvSock.LocalAddr(), cfg, defaultStdQUICConfig())
+			if err != nil {
+				t.Fatalf("QUIC-REALITY dial failed: %v", err)
+			}
+			defer conn.CloseWithError(0, "")
+			if waitTicket {
+				select {
+				case <-ticketReady:
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+			return conn.ConnectionState().TLS
+		}
+
+		cs1 := dialQUIC(true)
+		if cs1.DidResume {
+			t.Fatal("first QUIC-REALITY handshake unexpectedly resumed")
+		}
+		if cache.puts.Load() == 0 {
+			t.Fatal("QUIC-REALITY server did NOT emit decoy NewSessionTicket despite donor sending tickets")
+		}
+
+		cs2 := dialQUIC(false)
+		if cs2.DidResume {
+			t.Fatal("SECURITY VIOLATION: QUIC-REALITY allowed TLS 1.3 session resumption on decoy ticket!")
+		}
+	})
+}
+
+// TestDualStackREALITY_HighJitterInitial2_And_ProbeFlush proves two things:
+//  1. A 250ms inter-packet delay between QUIC Initial #1 and Initial #2 (common on jittery
+//     high-RTT links with X25519MLKEM768) completes cleanly without prematurely flushing
+//     Initial #1 to the donor (which previously broke at 120ms).
+//  2. An incomplete/truncated active probe still flushes to the donor after flushWait, and
+//     late fragments for that flushed (peer, DCID) go straight to fallback.
+func TestDualStackREALITY_HighJitterInitial2_And_ProbeFlush(t *testing.T) {
+	const donorDomain = "jitter-donor.rill.test"
+	donorAddr, _, stopDonor := startDonorH3H2Server(t, donorDomain)
+	defer stopDonor()
+
+	cliID, srvID := testIdentities(t, "jitter-psk")
+	echoAddr, stopEcho := startEchoTCP(t)
+	defer stopEcho()
+
+	srvSock, err := listenUDPPlatform("udp4", "127.0.0.1:0", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvSock.Close()
+
+	srv := &Server{
+		Identity:    srvID,
+		RealityDest: donorAddr,
+		Options: SessionOptions{
+			Lanes:           1,
+			Cover:           CoverReality,
+			QuicCC:          "rill",
+			MimicServerName: donorDomain,
+		},
+		DialFunc: func(ctx context.Context, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp4", addr)
+		},
+	}
+	go func() { _ = srv.Serve(srvSock) }()
+	defer srv.Close()
+	time.Sleep(80 * time.Millisecond)
+
+	// Build a UDP proxy that injects 250ms delay ONLY on the 2nd Client->Server QUIC Initial packet.
+	frontSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer frontSock.Close()
+	backSock, err := net.DialUDP("udp4", nil, srvSock.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backSock.Close()
+
+	var cliAddrMu sync.Mutex
+	var cliAddr *net.UDPAddr
+	var initCount atomic.Int32
+	go func() {
+		var buf [2048]byte
+		for {
+			n, from, rerr := frontSock.ReadFromUDP(buf[:])
+			if rerr != nil {
+				return
+			}
+			cliAddrMu.Lock()
+			cliAddr = from
+			cliAddrMu.Unlock()
+			pkt := append([]byte(nil), buf[:n]...)
+			isInit := len(pkt) >= 24 && pkt[0]&0xF0 == 0xC0 && be.Uint32(pkt[1:5]) == 1
+			if isInit && initCount.Add(1) == 2 {
+				go func(p []byte) {
+					time.Sleep(250 * time.Millisecond)
+					_, _ = backSock.Write(p)
+				}(pkt)
+				continue
+			}
+			_, _ = backSock.Write(pkt)
+		}
+	}()
+	go func() {
+		var buf [2048]byte
+		for {
+			n, rerr := backSock.Read(buf[:])
+			if rerr != nil {
+				return
+			}
+			cliAddrMu.Lock()
+			dst := cliAddr
+			cliAddrMu.Unlock()
+			if dst != nil {
+				_, _ = frontSock.WriteToUDP(buf[:n], dst)
+			}
+		}
+	}()
+
+	socksLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksLn.Close()
+
+	cli := &Client{
+		Identity: cliID,
+		Server:   frontSock.LocalAddr().String(),
+		Options: SessionOptions{
+			Lanes:           1,
+			Cover:           CoverReality,
+			QuicCC:          "rill",
+			MimicServerName: donorDomain,
+		},
+	}
+	go func() { _ = cli.Serve(socksLn) }()
+	defer cli.Close()
+
+	c := socks5Dial(t, socksLn.Addr().String(), echoAddr)
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(6 * time.Second))
+	if _, err := c.Write([]byte("hello-jitter-250ms")); err != nil {
+		t.Fatalf("write failed under 250ms Initial #2 jitter: %v", err)
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+	got, err := io.ReadAll(c)
+	if err != nil || string(got) != "hello-jitter-250ms" {
+		t.Fatalf("echo mismatch under 250ms Initial #2 jitter: got=%q err=%v", got, err)
+	}
+	if initCount.Load() < 2 {
+		t.Fatalf("expected multi-packet PQ Initial flight (>=2 packets), observed %d", initCount.Load())
+	}
+	qGate, err := srv.getQuicRealityGate()
+	if err != nil || qGate == nil || qGate.fallback == nil {
+		t.Fatalf("missing quicRealityGate: %v", err)
+	}
+	if flows := qGate.fallback.Stats().Flows; flows != 0 {
+		t.Fatalf("Initial #1 prematurely flushed to donor under 250ms jitter (fallback flows=%d, want 0)", flows)
+	}
+
+	// Part B: Verify incomplete probe flushes to donor after flushWait and marks flushedFallback.
+	fb, err := NewFallbackRelay(donorAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := newQuicRealityGate([][32]byte{deriveRealityKnockKey(srvID)}, fb)
+	gate.flushWait = 40 * time.Millisecond
+	defer gate.Close()
+
+	// Build a minimal real QUIC v1 Initial carrying only a truncated ClientHello header (declares 1400B body, sends 64B).
+	var truncCH [68]byte
+	truncCH[0] = 0x01 // ClientHello
+	truncCH[1] = 0x00
+	truncCH[2] = 0x05
+	truncCH[3] = 0x78 // 1400 bytes total -> incomplete!
+	truncInit := buildTestQUICInitialPacket(t, []byte{1, 2, 3, 4, 5, 6, 7, 8}, []byte{9, 8, 7, 6, 5, 4, 3, 2}, truncCH[:])
+	peer := netip.MustParseAddrPort("198.51.100.77:54321")
+	if _, intercepted := gate.InspectPacketFunc(func([]byte, netip.AddrPort) {}, truncInit, peer); !intercepted {
+		t.Fatal("expected incomplete Initial #1 to be buffered (intercepted)")
+	}
+	if fb.Stats().Flows != 0 {
+		t.Fatal("incomplete Initial #1 flushed before flushWait elapsed")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if fb.Stats().Flows == 0 {
+		t.Fatal("incomplete Initial #1 did NOT flush to donor after flushWait")
+	}
+	// Late duplicate/stray fragment after flush must go straight to fallback without re-buffering.
+	if _, intercepted := gate.InspectPacketFunc(func([]byte, netip.AddrPort) {}, truncInit, peer); !intercepted {
+		t.Fatal("expected post-flush stray Initial to forward directly to fallback")
+	}
+	gate.mu.Lock()
+	pendingAfter := len(gate.pending)
+	gate.mu.Unlock()
+	if pendingAfter != 0 {
+		t.Fatalf("post-flush stray Initial re-entered pending map (pending=%d)", pendingAfter)
+	}
+}
+
+// buildTestQUICInitialPacket encrypts a single QUIC v1 Client Initial carrying one CRYPTO frame
+// at offset 0 using RFC 9001 Section 5.2 Initial keys (for deterministic gate unit tests).
+func buildTestQUICInitialPacket(t *testing.T, dcid, scid, cryptoPayload []byte) []byte {
+	t.Helper()
+	sec, err := hkdf.Extract(sha256.New, dcid, quicV1InitialSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliSec, err := tls13HKDFExpandLabel(sha256.New, sec, "client in", 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := tls13HKDFExpandLabel(sha256.New, cliSec, "quic key", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iv, err := tls13HKDFExpandLabel(sha256.New, cliSec, "quic iv", 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := tls13HKDFExpandLabel(sha256.New, cliSec, "quic hp", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := cipher.NewGCM(blk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hpBlk, err := aes.NewCipher(hp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// CRYPTO frame: type=0x06, offset=0, len=varint(len(cryptoPayload)), data
+	var plain []byte
+	plain = append(plain, 0x06, 0x00)
+	plain = appendQUICVarint(plain, uint64(len(cryptoPayload)))
+	plain = append(plain, cryptoPayload...)
+	for len(plain) < 1200 {
+		plain = append(plain, 0x00) // PADDING so Initial >= 1200B (RFC 9000 §14.1)
+	}
+	pnLen := 4
+	payloadLen := pnLen + len(plain) + aead.Overhead()
+	var hdr []byte
+	hdr = append(hdr, 0xC3) // Long Header, Fixed=1, Initial=0, PNLen=4 (3)
+	hdr = append(hdr, 0x00, 0x00, 0x00, 0x01)
+	hdr = append(hdr, byte(len(dcid)))
+	hdr = append(hdr, dcid...)
+	hdr = append(hdr, byte(len(scid)))
+	hdr = append(hdr, scid...)
+	hdr = append(hdr, 0x00) // Token Length = 0
+	hdr = appendQUICVarint(hdr, uint64(payloadLen))
+	pnPos := len(hdr)
+	hdr = append(hdr, 0x00, 0x00, 0x00, 0x01) // PN = 1
+
+	var nonce [12]byte
+	copy(nonce[:], iv)
+	nonce[11] ^= 0x01
+	ct := aead.Seal(nil, nonce[:], plain, hdr)
+	pkt := append(hdr, ct...)
+
+	var mask [16]byte
+	hpBlk.Encrypt(mask[:], pkt[pnPos+4:pnPos+20])
+	pkt[0] ^= mask[0] & 0x0f
+	for i := 0; i < pnLen; i++ {
+		pkt[pnPos+i] ^= mask[1+i]
+	}
+	return pkt
+}
+
+// TestDualStackREALITY_NonH3DonorDetected_And_DefaultDualStackDonor verifies that a TCP-only
+// donor (no UDP/HTTP3 listener, like www.apple.com) is explicitly detected as QUICSupported=false
+// with a safe 8B SCID fallback (never 4B), and that the built-in default donor is dual-stack H3+PQ.
+func TestDualStackREALITY_NonH3DonorDetected_And_DefaultDualStackDonor(t *testing.T) {
+	if DefaultRealitySNI != "www.cloudflare.com" || DefaultRealityDest != "www.cloudflare.com:443" {
+		t.Fatalf("unexpected default REALITY donor: sni=%q dest=%q", DefaultRealitySNI, DefaultRealityDest)
+	}
+	const domain = "tcp-only.rill.test"
+	ca := newTestCAFixture(t, domain, 888)
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	tlsConf := &stdtls.Config{
+		Certificates: []stdtls.Certificate{ca.leafCert},
+		MinVersion:   stdtls.VersionTLS13,
+		MaxVersion:   stdtls.VersionTLS13,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	h2Srv := &stdhttp.Server{
+		Handler: stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			w.WriteHeader(stdhttp.StatusOK)
+		}),
+		TLSConfig: tlsConf,
+	}
+	_ = http2.ConfigureServer(h2Srv, &http2.Server{})
+	go func() { _ = h2Srv.Serve(stdtls.NewListener(tcpLn, tlsConf)) }()
+	defer h2Srv.Close()
+
+	// Note: NO UDP listener on tcpLn's port!
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	prof := probeDonorProfile(ctx, tcpLn.Addr().String(), domain)
+	if !prof.TCPProbed {
+		t.Fatalf("expected TCP probe to succeed on TCP-only donor, got %+v", prof)
+	}
+	if !prof.QUICProbed || prof.QUICSupported {
+		t.Fatalf("expected QUICSupported=false on TCP-only donor, got %+v", prof)
+	}
+	if got := prof.effectiveQUICServerCIDLen(); got != realityQUICServerCIDLen {
+		t.Fatalf("expected safe 8B fallback SCID length when donor lacks QUIC, got %d", got)
+	}
 }
 
 func itoaPort(p int) string {

@@ -80,8 +80,8 @@ func main() {
 		fs.BoolVar(&strictOpen, "strict-open", false, "wait for upstream connect confirmation before SOCKS5 reply (default; overrides -fast-open)")
 	} else {
 		fs.BoolVar(&dual, "dual", false, "also listen on [::] at the IPv4 wildcard port")
-		fs.StringVar(&fallbackAddr, "fallback", "", "UDP fallback target for unrecognized QUIC/DTLS probes (e.g. www.apple.com:443 or 127.0.0.1:8443)")
-		fs.StringVar(&realityDest, "reality-dest", "www.apple.com:443", "donor HTTP/3+HTTPS host:port for bare-IP -cover reality transparent L4 forwarding ('off' for silent drop)")
+		fs.StringVar(&fallbackAddr, "fallback", "", "UDP fallback target for unrecognized QUIC/DTLS probes (e.g. www.cloudflare.com:443 or 127.0.0.1:8443)")
+		fs.StringVar(&realityDest, "reality-dest", rill.DefaultRealityDest, "donor HTTP/3+HTTPS+PQ host:port for bare-IP -cover reality transparent L4 forwarding ('off' for silent drop)")
 		fs.StringVar(&realityListen, "reality-listen", "", "TLS 1.3 TCP (REALITY / HTTP/2 HTTPT / UPGen-TCP) listen address (e.g. 0.0.0.0:443)")
 		fs.StringVar(&realityFallback, "reality-fallback", "", "TCP fallback target (defaults to -web-fallback or -fallback)")
 		fs.StringVar(&tlsCert, "tls-cert", "", "genuine CA PEM certificate chain file (auto hot-reloads; enables HTTP/3 MASQUE & HTTP/2 HTTPT)")
@@ -114,7 +114,7 @@ func main() {
 	quicCC := fs.String("quic-cc", "rill", "standard quic-go congestion control: rill (Rill/4 Coupled Elasticity CC) or cubic (quic-go default Cubic)")
 	stealthName := fs.String("stealth", "standard", "traffic shaping level: off, standard, or high")
 	handshakeSplitName := fs.String("handshake-split", "auto", "phase-1 handshake anti-affinity split: auto, off, or bwr")
-	sni := fs.String("sni", "www.apple.com", "standard QUIC / REALITY TLS 1.3 SNI server name")
+	sni := fs.String("sni", rill.DefaultRealitySNI, "standard QUIC / REALITY TLS 1.3 SNI server name")
 	rotateInterval := fs.Duration("rotate", 0, "optional proactive staggered lane rotation interval (e.g. 24s)")
 	psk := fs.String("psk", "", "optional extra pre-shared obfuscation key")
 	stats := fs.Bool("stats", false, "print periodic transport stats")
@@ -231,7 +231,7 @@ func main() {
 			AllowLegacyAuth: allowLegacyAuth,
 		}
 		if coverMode.IsReality() && !svc.TLS.HasRealCert() {
-			log.Printf("Rill Dual-Stack REALITY server (QUIC-REALITY 16B SCID + TCP-REALITY SessionID knock + HTTP/3 MASQUE/Fast1RTT, quic-cc=%s, donor=%q)",
+			log.Printf("Rill Dual-Stack REALITY server (ML-KEM-768 bound ClientHello knock + donor-aligned SCID/cert/ticket/RTT + HTTP/3 MASQUE/Fast1RTT, quic-cc=%s, donor=%q; tip: use -cover masque with a real domain/ACME cert when available)",
 				opts.QuicCC, resolvedRealityDest)
 		} else if coverMode.IsUPGen() {
 			log.Printf("Rill UPGen server (per-deployment unique PSF with Ex1-Ex4 envelope framing, silent-drop active probes)")

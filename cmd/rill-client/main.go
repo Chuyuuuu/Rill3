@@ -130,7 +130,7 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.StringVar(&b.alternate, "alternate", "", "optional second address family endpoint for dual-stack")
 	fs.StringVar(&b.reality, "reality", "", "optional REALITY TLS 1.3 TCP server endpoint for UDP-block survival & aggregation")
 	fs.StringVar(&b.tcpRail, "tcp-rail", "auto", "REALITY TCP rail mode when -reality is set: off, auto, or always")
-	fs.StringVar(&b.sni, "sni", "www.apple.com", "standard QUIC / REALITY TLS 1.3 SNI hostname")
+	fs.StringVar(&b.sni, "sni", rill.DefaultRealitySNI, "standard QUIC / REALITY TLS 1.3 SNI hostname")
 	fs.BoolVar(&b.noRacing, "no-racing", false, "disable cross-path racing for initial packets, datagrams and tail retries")
 	fs.StringVar(&b.listen, "listen", "127.0.0.1:18780", "local mixed proxy listen address")
 	fs.BoolVar(&b.allowLAN, "lan", false, "allow binding non-loopback listen addresses (e.g. 0.0.0.0:18780)")
@@ -770,7 +770,7 @@ func applyConfigDefaults(cfg *rill.ClientConfig) {
 		cfg.Cover = "reality"
 	}
 	if cfg.SNI == "" {
-		cfg.SNI = "www.apple.com"
+		cfg.SNI = rill.DefaultRealitySNI
 	}
 	if cfg.TCPMode == "" {
 		cfg.TCPMode = "auto"

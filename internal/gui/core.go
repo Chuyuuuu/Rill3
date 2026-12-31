@@ -1720,7 +1720,7 @@ func applyDefaults(cfg *rill.ClientConfig) {
 		cfg.Cover = "reality"
 	}
 	if cfg.SNI == "" {
-		cfg.SNI = "www.apple.com"
+		cfg.SNI = rill.DefaultRealitySNI
 	}
 	if cfg.TCPMode == "" {
 		cfg.TCPMode = "auto"

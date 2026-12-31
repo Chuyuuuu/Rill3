@@ -67,6 +67,9 @@ type Server struct {
 	fallback       atomic.Pointer[FallbackRelay]
 	certMu         sync.Mutex
 	certProv       *certProvider
+	donorMu        sync.Mutex
+	donorProbed    bool
+	donorProf      *realityDonorProfile
 	realityMu      sync.Mutex
 	quicGate       *quicRealityGate
 	tcpGate        *tcpRealityGate
@@ -119,7 +122,36 @@ func (s *Server) getTCPRealityGate() *tcpRealityGate {
 	return s.tcpGate
 }
 
+func (s *Server) getRealityDonorProfile() *realityDonorProfile {
+	if !s.useRealityGate() {
+		return nil
+	}
+	s.donorMu.Lock()
+	defer s.donorMu.Unlock()
+	if s.donorProbed {
+		return s.donorProf
+	}
+	s.donorProbed = true
+	dest := s.effectiveRealityDest()
+	if dest == "" {
+		s.donorProf = &realityDonorProfile{}
+		return s.donorProf
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	prof := probeDonorProfile(ctx, dest, s.Options.MimicServerName)
+	prof.logCompatibilityWarnings(dest)
+	s.donorProf = prof
+	return prof
+}
+
 func (s *Server) getCertProvider() (*certProvider, error) {
+	var donorProf *realityDonorProfile
+	if s.useRealityGate() {
+		donorProf = s.getRealityDonorProfile()
+	}
 	s.certMu.Lock()
 	defer s.certMu.Unlock()
 	if s.certProv != nil {
@@ -127,30 +159,19 @@ func (s *Server) getCertProvider() (*certProvider, error) {
 	}
 	tlsCfg := s.TLS
 	id := s.primaryIdentity()
-	if s.useRealityGate() && tlsCfg.RealityCertPad == 0 && id != nil {
-		tlsCfg.RealityCertPad = defaultRealityCertTargetLen(id.LocalPub)
+	if s.useRealityGate() && id != nil {
+		if tlsCfg.RealityCertPad == 0 {
+			tlsCfg.RealityCertPad = donorProf.effectiveCertLen(id.LocalPub)
+		}
+		if !tlsCfg.RealityEmitSessionTicket {
+			tlsCfg.RealityEmitSessionTicket = donorProf.effectiveEmitSessionTickets()
+		}
 	}
 	cp, err := newCertProvider(tlsCfg, id, s.Options.MimicServerName)
 	if err != nil {
 		return nil, err
 	}
 	s.certProv = cp
-	// Asynchronously probe real donor site TLS 1.3 certificate chain length (non-blocking)
-	// so encrypted Server Handshake size matches the donor byte-for-byte.
-	if s.useRealityGate() && s.TLS.RealityCertPad == 0 {
-		if dest := s.effectiveRealityDest(); dest != "" {
-			ctx := s.ctx
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			sni := s.Options.MimicServerName
-			go func() {
-				if n := probeDonorCertChainLen(ctx, dest, sni); n > 0 {
-					cp.AlignRealityCertSize(n)
-				}
-			}()
-		}
-	}
 	return cp, nil
 }
 

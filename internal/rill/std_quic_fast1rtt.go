@@ -433,6 +433,24 @@ func (fc *fastQUICCrypto) TXKeyPhase() uint64 { return fc.tx.phase }
 // RXKeyPhase returns the current receiver key phase generation (wire bit = phase & 1).
 func (fc *fastQUICCrypto) RXKeyPhase() uint64 { return fc.rxCur.Load().phase }
 
+// WireOverhead returns the exact RFC 9001 1-RTT Short Header + DATAGRAM + AEAD tag overhead
+// for outbound packets using this lane's negotiated TX DCID length (4..20 bytes).
+func (fc *fastQUICCrypto) WireOverhead() int {
+	if fc == nil || fc.txDCIDLen < 4 {
+		return FastQUICWireOverhead
+	}
+	return 1 + fc.txDCIDLen + 4 + 1 + 16
+}
+
+// RXWireOverhead returns the exact RFC 9001 1-RTT Short Header + DATAGRAM + AEAD tag overhead
+// for inbound packets using this lane's negotiated RX DCID length (4..20 bytes).
+func (fc *fastQUICCrypto) RXWireOverhead() int {
+	if fc == nil || fc.rxDCIDLen < 4 {
+		return FastQUICWireOverhead
+	}
+	return 1 + fc.rxDCIDLen + 4 + 1 + 16
+}
+
 // advanceRXPhase atomically promotes rxNext -> rxCur, retains previous rxCur in rxPrev for
 // late-arriving out-of-order packets, and pre-derives the next RFC 9001 §6 key phase.
 func (fc *fastQUICCrypto) advanceRXPhase(promoted *quic1RTTKeySet, maxOldPN uint64) {

@@ -569,6 +569,7 @@ type Session struct {
 	activeOutStreams atomic.Int32
 	clientOutBufCap  atomic.Int64
 	fastQUICActive   atomic.Bool
+	fastQUICOverhead atomic.Int32
 	txQUrgent        atomic.Bool
 	txQHasCtrl       atomic.Bool
 	txQHasDgram      atomic.Bool
@@ -589,6 +590,9 @@ func (s *Session) syncTxQFlagsLocked() {
 
 func (s *Session) wireOverhead() int {
 	if s.fastQUICActive.Load() {
+		if oh := int(s.fastQUICOverhead.Load()); oh > FastQUICWireOverhead {
+			return oh
+		}
 		return FastQUICWireOverhead
 	}
 	return CoverDataOverhead(s.opts.Cover)
@@ -1037,6 +1041,9 @@ func (s *Session) AddFastQUICLaneWithEntry(laneID uint32, token uint64, sock *ne
 		return nil
 	}
 	s.fastQUICActive.Store(true)
+	if oh := int32(fc.WireOverhead()); oh > s.fastQUICOverhead.Load() {
+		s.fastQUICOverhead.Store(oh)
+	}
 	if laneID == 0 {
 		laneID = s.nextLaneID
 		s.nextLaneID++
@@ -1594,7 +1601,11 @@ func (s *Session) HandleDataDatagramCovered(l *laneState, mode CoverMode, pkt []
 
 func (s *Session) HandleFastQUICDatagram(l *laneState, pktNum uint64, plain []byte, from netip.AddrPort) {
 	now := time.Now()
-	wireLen := len(plain) + FastQUICWireOverhead
+	oh := FastQUICWireOverhead
+	if l != nil && l.fastQUIC != nil {
+		oh = l.fastQUIC.RXWireOverhead()
+	}
+	wireLen := len(plain) + oh
 	l.rxBytes.Add(uint64(wireLen))
 	s.Stats.WireRxBytes.Add(uint64(wireLen))
 	s.observePeerSize(l, wireLen)
