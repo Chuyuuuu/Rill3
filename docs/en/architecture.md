@@ -10,12 +10,13 @@ The [UDP-only setup](getting-started.md) uses QUIC over UDP, with `-no-racing` o
 - **HTTP/3 MASQUE / HTTP/2 HTTPT (`-cover masque`)**. With real CA/ACME certs, Rill serves RFC 9298 `Extended CONNECT` (`:protocol=connect-udp`) and full-duplex HTTP/2 `POST` on a per-tenant `ObfsKey`-derived secret path, pinning server identity via `X-Capsule-Token` while unauthenticated probes fall back to the real web origin.
 - **UPGen (`-cover upgen`)**. [upgen.go](../../internal/rill/upgen.go) derives a per-peer PSF from `ObfsKey` (with full `MultiIdentity` support), wraps hybrid `X25519 + ML-KEM-768` handshakes in `Ex1`–`Ex4` structural envelopes with silent zero-byte drop for probes, protects all 13 UDP data-header bytes via AES-128 tag-based header protection, authenticates every 2-byte TCP length header with an 18-byte AEAD chunk, and supports attaching UPGen-TCP rescue rails onto active UPGen-UDP sessions.
 - **QUIC v1 compatibility (`-cover quic`) & connection authentication**. Each lane prohibits TLS 1.3 session resumption (`DidResume` rejected; `reality`/`masque` clients use `noOpMetaSessionCache` for browser-aligned ClientHello extensions) and sends an exporter-bound Ed25519 signature verified against `MultiIdentity`. See the [wire protocol](protocol.md) and [verification scope](../../formal/README.md).
-- **Fast1RTT**. With the default `-quic-cc rill`, peers can negotiate [in-place QUIC packet protection](../../internal/rill/std_quic_fast1rtt.go) after authentication, rotating RFC 9001 §6 `KeyPhase` keys every 64–192 MiB.
+- **Fast1RTT**. With the default `-quic-cc rill`, peers can negotiate [in-place QUIC packet protection](../../internal/rill/std_quic_fast1rtt.go) after authentication, rotating RFC 9001 §6 `KeyPhase` keys every 64–192 MiB. When Fast1RTT is not negotiated or `-quic-cc cubic` is selected, `quic` uses RFC 9221 DATAGRAM frames while `reality`/`masque` use RFC 9297 HTTP/3 Stream DATAGRAMs.
 
 ## 2. Multi-Entry Backhaul, Multihoming, and Phase-1 Traffic Shaping
 
 - **Zero-knowledge Multi-Entry Relay (`rill relay` → Rill Core)**. Stateless [Entry Relays](../../internal/rill/entry_relay.go) hold no TLS or Rill master keys and forward UDP/TCP backhaul over direction-separated `XChaCha20-Poly1305` (192-bit `bootID || seq` nonces) with AES-128 tag-based header protection (no plaintext magic or visible counters), `±60s` timestamp checks, and per-`(entryID, bootID)` `ReplayFilter` anti-hijack protection.
-- **UDP, TCP rescue, and Traffic Shaping**. CLI defaults to `-elastic=true` (single idle lane with staggered randomized sibling joins) and combines Phase-1 TrafficSliver BWR multipath splitting with randomized TCP Phase-1/control padding (`48–256B` / `96–384B`) to defend against TLS-in-TLS record-size fingerprinting. The server enables TCP with `-reality-listen`; clients control TCP via `-tcp-rail off|auto|always`.
+- **Client Multi-NIC True Multihoming (`-interfaces` / Android Wi-Fi + 5G)**. Desktop and router clients bind per-lane UDP/TCP sockets across multiple physical interfaces via [multihome.go](../../internal/rill/multihome.go) (Linux `SO_BINDTODEVICE`, macOS `IP_BOUND_IF`/`IPV6_BOUND_IF`, Windows `IP_UNICAST_IF`/`IPV6_UNICAST_IF`, unprivileged source-IP fallback, and `-interfaces auto` physical NIC discovery). On Android, `RillVpnService` keeps Wi-Fi and cellular networks concurrently active via `ConnectivityManager.requestNetwork` and binds Go core sockets rootlessly through `LocalSocket + SCM_RIGHTS` (`Network.bindSocket(fd)`). Each `(EntryID, InterfaceID, Family)` forms an independent congestion-control bottleneck group in [path_fabric.go](../../internal/rill/path_fabric.go).
+- **Phase-1 BWR Handshake Splitting, Transport Selection, and Traffic Shaping**. CLI defaults to `-elastic=true` (single idle lane with staggered randomized sibling joins) and combines two-stage Phase-1 BWR multipath splitting (`-handshake-split auto|off|bwr` in [handshake_split.go](../../internal/rill/handshake_split.go): bounded Dirichlet weights, TLS record-boundary splits, continuous inbound-byte directional decay) with randomized TCP Phase-1/control padding (`48–256B` / `96–384B`). When a UDP endpoint is configured, `-cover reality|masque|upgen|quic|auto` dial UDP first (`-entries` or `-alternate` add additional entries/address families). The server enables TCP with `-reality-listen`; clients control TCP via `-tcp-rail off|auto|always`. `-cover webrtc` and `-cover raw` remain for compatibility and diagnostics.
 - **Scheduling**. The specialized interactive and repair selectors in [path_fabric.go](../../internal/rill/path_fabric.go) consider UDP only. The general selector can use TCP and deprioritizes slow or backlogged TCP when healthy UDP paths exist. To establish actual usage, check the per-lane byte counters in [telemetry](../../internal/rill/telemetry.go). Opening a TCP lane alone does not show that it carried stream data.
 
 ## 3. Selective retransmission and packet I/O
@@ -45,7 +46,7 @@ Rill/4 sends no FEC frames. The default CLI permits cross-path racing. The two i
 
 | Path | Description |
 | :--- | :--- |
-| `cmd/rill` | Server and SOCKS5 (`TCP CONNECT` + `UDP ASSOCIATE`) CLI entrypoint |
+| `cmd/rill` | Server, multi-entry relay (`relay`), and SOCKS5 (`TCP CONNECT` + `UDP ASSOCIATE`) CLI entrypoint |
 | `cmd/rill-client` | Standalone mixed SOCKS5 + HTTP/HTTPS client CLI entrypoint |
 | `cmd/rill-sub` | Encrypted `RILLSUB1` subscription generator and HTTP(S) server |
 | `cmd/rill-gui` | Desktop GUI / TTY / Daemon thin entrypoint (and Windows `.syso` resource) |
@@ -53,7 +54,7 @@ Rill/4 sends no FEC frames. The default CLI permits cross-path racing. The two i
 | `cmd/internal` | Compatibility parsing for retired command-line flags |
 | `internal/update` | Release lookup and asset selection |
 | `android` | Android Studio Kotlin + Jetpack Compose MD3 client project |
-| `internal/rill` | Core transport engine (QUIC v1 / TLS 1.3 transport, PQ handshake, selective retransmission, multipath congestion control and scheduling, TLS TCP rail) |
+| `internal/rill` | Core transport engine (Dual-Stack REALITY, HTTP/3 MASQUE/HTTPT, UPGen, QUIC v1/TLS 1.3 PQ handshake, multi-entry relay, multihoming, Phase-1 BWR splitting, selective retransmission, multipath CC) |
 | `formal` | Tamarin composition proof, Z3 replay-window induction, TLA+ models, runner and results |
 | `internal/gui` | Native Gio desktop GUI, OS tray/sysproxy/autostart/daemon, and interactive TTY menu |
 | `scripts` | Monorepo Git sparse-checkout helper script |

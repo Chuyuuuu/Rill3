@@ -17,6 +17,12 @@ Each lane opens its own TLS 1.3 connection with **session resumption prohibited*
 | [UPGen](../../internal/rill/upgen.go) (`-cover upgen`) | None (custom) | Per-peer PSF derived via HKDF from `ObfsKey` (full `MultiIdentity` tenant isolation), hybrid `X25519 + ML-KEM-768` handshake wrapped in `Ex1`–`Ex4` structural envelopes (silent zero-byte drop for probes), AES-128 tag-based header protection across all 13 UDP header bytes, 18-byte AEAD-authenticated TCP length chunks, and dynamic UPGen-TCP rail attachment onto active UPGen-UDP sessions. |
 | [QUIC / TCP compat](../../internal/rill/std_quic.go) (`-cover quic`) | `h3` / `h2` | Legacy raw-stream mode: QUIC bidirectional stream 0 (`RL3Q`) and start of the decrypted TLS byte stream (`RL3T`) for rolling migrations. |
 
+In `-cover masque` mode, the outer handshake uses a real CA / ACME X.509 certificate chain, while `serverSig64` in `X-Capsule-Token` is signed with the server's static Ed25519 key to bind the current TLS exporter and client signature prefix against rogue-CA MITM:
+
+```text
+serverSig = Ed25519.Sign(serverPrivateKey, ekm || "RILL4-MASQUE-RESP" || resp20[0:20] || clientSig[0:16])
+```
+
 All Rill integers are unsigned and big-endian. Offsets start at zero, ranges exclude the upper bound and magic values are literal ASCII. Neither authentication message has a length prefix.
 
 ### Client request · 92 bytes

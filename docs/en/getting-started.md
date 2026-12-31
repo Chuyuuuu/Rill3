@@ -65,9 +65,11 @@ bin/rill server -identity /etc/rill -listen 0.0.0.0:8443 \
 Common server flags:
 
 - `-dual`: Listen on `[::]` alongside the IPv4 wildcard port.
-- `-cover quic|auto|webrtc|raw`: Outer protocol stack (default `quic`; `mimic` is accepted as an alias for `quic`).
+- `-cover reality|masque|upgen|quic|auto|webrtc|raw`: Outer transport stack (default `reality`; `mimic` is accepted as an alias for `quic`).
+- `-reality-dest`: Dual-stack HTTP/3 + HTTPS + PQ fallback target (`host:port`) for bare-IP `-cover reality` transparent L4 forwarding (default `www.cloudflare.com:443`; set `off` for silent drop).
 - `-quic-cc rill|cubic` selects congestion control for QUIC v1. The default `rill` mode uses Rill/4 coupled congestion control and supports the negotiated RFC 9001 1-RTT fast path. The `cubic` mode uses the default Cubic controller in `quic-go`.
 - `-stealth off|standard|high`: Traffic shaping level (default `standard`).
+- `-handshake-split auto|off|bwr`: Phase-1 BWR handshake path splitting (default `auto`).
 - `-port-range`: Optional UDP port list or range (e.g. `443,8443` or `20000-20031`).
 - `-initial` and `-mbps` set the starting UDP send rate and aggregate ceiling in Mbps (defaults `40` and `1000`). The default `-target-mbps 0` leaves rate selection adaptive.
 - `-workers`: `SO_REUSEPORT` UDP reader workers per port.
@@ -103,7 +105,7 @@ Both exports contain the **client private key**. Keep them private. These comman
 )
 ```
 
-The client stores these settings as `"no_racing": true` and `"tcp_rail": "off"` in JSON, or `noracing=1` and `tcp=off` in the URI. Start one client at a time on the default port.
+The client stores these settings as `"no_racing": true` and `"tcp_rail": "off"` in JSON, or `noracing=1` and `tcp=off` in the URI. Multi-entry, multihoming, MASQUE, and handshake-splitting options map to `entries`, `interfaces` (`ifaces`), `handshake_split` (`split`), `masque_path` (`mpath`), and `tls_insecure` (`insecure`). Both CLIs default `-elastic=true` (keeping a single idle lane and scaling lazily on demand). Start one client at a time on the default port.
 
 ```sh
 bin/rill-client -c ~/.config/rill/client.json -no-update-check
@@ -132,6 +134,47 @@ bin/rill-gui -daemon -connect
 ## Optional TCP transport
 
 To allow TLS over TCP, add `-reality-listen 0.0.0.0:8443` to the server and supply `-reality SERVER_IPV4:8443` with `-tcp-rail auto` or `always` on the client. With only `-reality` and no UDP server, the client dials TCP directly. These modes fall outside the UDP-only example. See [transport selection](architecture.md).
+
+## Outer Transport Modes, Multi-Entry Relay & Multihoming
+
+- **Bare-IP Dual-Stack REALITY (default `-cover reality`)** — Works without a domain or CA certificate by forwarding unauthenticated traffic at L4 to a dual-stack HTTP/3 + PQ fallback target (`-reality-dest`, default `www.cloudflare.com:443`):
+
+  ```sh
+  bin/rill server -identity /etc/rill -listen 0.0.0.0:443 -reality-listen 0.0.0.0:443 \
+    -cover reality -reality-dest www.cloudflare.com:443 -sni www.cloudflare.com
+  bin/rill-client -identity ~/.config/rill -server SERVER_IP:443 -reality SERVER_IP:443 \
+    -cover reality -sni www.cloudflare.com
+  ```
+
+- **Domain HTTP/3 MASQUE & HTTP/2 HTTPT (`-cover masque`)** — Recommended when a domain is available. Configure `-acme-domain` (plus optional `-acme-email`, `-acme-cache`, `-acme-http :80`) or hot-reloaded `-tls-cert`/`-tls-key`, along with `-web-fallback` (reverse proxy) or `-web-root` (static files), optional `-masque-path`, and `-allow-legacy-auth` for rolling upgrades:
+
+  ```sh
+  bin/rill server -identity /etc/rill -listen 0.0.0.0:443 -reality-listen 0.0.0.0:443 \
+    -cover masque -acme-domain edge.example.com -web-fallback https://127.0.0.1:8080
+  bin/rill-client -identity ~/.config/rill -server edge.example.com:443 -reality edge.example.com:443 \
+    -cover masque -sni edge.example.com
+  ```
+
+  Clients accept `-ca` for custom root CAs and `-tls-insecure` to skip X.509 CA verification while keeping Ed25519 identity pinning enforced.
+
+- **UPGen (`-cover upgen`)** — Optional per-peer framed transport for arbitrary ports with silent drop on unauthenticated packets: pass `-cover upgen` on both peers.
+
+- **Stateless Multi-Entry Relay (`rill relay`) & Multi-NIC Multihoming (`-interfaces`)** — Deploy stateless edge relays pointing to a backend Core (`-core-ingress` / `-core-tcp-ingress` / `-relay-psk`), and distribute client lanes across entries and physical NICs (`-interfaces auto` or comma-separated NIC names):
+
+  ```sh
+  # Backend Rill Core
+  bin/rill server -identity /etc/rill -listen 0.0.0.0:443 -cover masque -acme-domain edge.example.com \
+    -core-ingress 0.0.0.0:9443 -core-tcp-ingress 0.0.0.0:9444 -relay-psk "<shared-psk>"
+
+  # Stateless edge relay (no TLS or Rill master keys)
+  bin/rill relay -entry-id 1 -listen 0.0.0.0:443 -tcp-listen 0.0.0.0:443 \
+    -core-udp core.internal:9443 -core-tcp core.internal:9444 -relay-psk "<shared-psk>"
+
+  # Multi-entry + multi-NIC client
+  bin/rill-client -identity ~/.config/rill -cover masque -handshake-split bwr \
+    -entries "edge1.example.com:443@edge.example.com,edge2.example.com:443@edge.example.com" \
+    -interfaces auto
+  ```
 
 ## Mihomo Integration
 

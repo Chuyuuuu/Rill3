@@ -29,7 +29,9 @@ Each module name links to the source archive for the specified version. Identica
 | [github.com/metacubex/cpu](https://proxy.golang.org/github.com/metacubex/cpu/@v/v0.1.0.zip) | `v0.1.0` | Indirect | All | [BSD-3-Clause](licenses/metacubex-go.txt) |
 | [github.com/metacubex/hkdf](https://proxy.golang.org/github.com/metacubex/hkdf/@v/v0.1.0.zip) | `v0.1.0` | Indirect | All | [BSD-3-Clause](licenses/metacubex-go.txt) |
 | [github.com/metacubex/hpke](https://proxy.golang.org/github.com/metacubex/hpke/@v/v0.1.0.zip) | `v0.1.0` | Indirect | All | [BSD-3-Clause](licenses/metacubex-go.txt) |
-| [github.com/metacubex/mlkem](https://proxy.golang.org/github.com/metacubex/mlkem/@v/v0.1.0.zip) | `v0.1.0` | Indirect | All | [BSD-3-Clause](licenses/metacubex-go.txt) |
+| [github.com/metacubex/http](https://proxy.golang.org/github.com/metacubex/http/@v/v0.1.7.zip) | `v0.1.7` | Direct | All | [BSD-3-Clause](licenses/metacubex-go.txt) |
+| [github.com/metacubex/mlkem](https://proxy.golang.org/github.com/metacubex/mlkem/@v/v0.1.0.zip) | `v0.1.0` | Direct | All | [BSD-3-Clause](licenses/metacubex-go.txt) |
+| [github.com/metacubex/qpack](https://proxy.golang.org/github.com/metacubex/qpack/@v/v0.6.0.zip) | `v0.6.0` | Indirect | All | [MIT](licenses/qpack.txt) |
 | [github.com/metacubex/quic-go](https://proxy.golang.org/github.com/metacubex/quic-go/@v/v0.61.1-0.20260727080200-2548683b76f4.zip) | `v0.61.1-0.20260727080200-2548683b76f4` | Direct | All | [MIT](licenses/quic-go.txt) |
 | [github.com/metacubex/randv2](https://proxy.golang.org/github.com/metacubex/randv2/@v/v0.2.0.zip) | `v0.2.0` | Indirect | All | [GPL v3 root](licenses/randv2.txt) · [Go BSD](licenses/randv2-go-base.txt) |
 | [github.com/metacubex/tls](https://proxy.golang.org/github.com/metacubex/tls/@v/v0.1.9.zip) | `v0.1.9` | Direct | All | [BSD-3-Clause](licenses/metacubex-go.txt) |
@@ -49,13 +51,14 @@ Each module name links to the source archive for the specified version. Identica
 - **quic-go** includes a [modified version of Ross Oreto's tree implementation](source-notices/quic-go-tree.txt). Its Go-derived files also carry [Go terms](licenses/go.txt). The brand assets under its upstream `assets/` directory are outside this distribution.
 - **cpuid** includes Go-derived code in `os_linux_arm64.go` under the [Go x/sys terms](licenses/go.txt).
 - **randv2** carries [GNU GPL version 3](licenses/randv2.txt) at its root. Multiple files retain Go Authors and BSD headers. The [original BSD terms](licenses/randv2-go-base.txt) and [patent grant](licenses/go-patents.txt) come from the Go revision named in its README. Both notices are retained.
-- **MetaCubeX Go backports** identify the following Go sources. For the remaining five backports, the original Go terms match the [Go license](licenses/go.txt). Their module-level [LICENSE](licenses/metacubex-go.txt) is also included.
+- **MetaCubeX Go backports** identify the following Go sources. For the remaining six backports, the original Go terms match the [Go license](licenses/go.txt). Their module-level [LICENSE](licenses/metacubex-go.txt) is also included.
 
 | Backport | Upstream Go source identified by the module |
 | --- | --- |
 | github.com/metacubex/cpu | [src/internal/cpu @ e4216d54](https://github.com/golang/go/tree/e4216d54f58616b862013e2810436462db08b6ed/src/internal/cpu) |
 | github.com/metacubex/hkdf | [src/crypto/internal/fips140/hkdf @ d327e52d](https://github.com/golang/go/blob/d327e52d438854acae275cdf9d2c1fe42f037eb8/src/crypto/internal/fips140/hkdf/) · [src/crypto/hkdf @ 86bbea0c](https://github.com/golang/go/blob/86bbea0cfa72041fb4315eb22099b0bc83caa314/src/crypto/hkdf/) |
 | github.com/metacubex/hpke | [src/crypto/hpke @ e3088d6e](https://github.com/golang/go/tree/e3088d6eb8ff0d63edc3452cbed827cb67231182/src/crypto/hpke) |
+| github.com/metacubex/http | [src/net/http @ a70addd3](https://github.com/golang/go/tree/a70addd3b31ccb685f48867e24c6c2b4dc364a11/src/net/http) |
 | github.com/metacubex/mlkem | [src/crypto/internal/fips140/mlkem @ 592775ec](https://github.com/golang/go/tree/592775ec7d8bbc99ee0a1ada56c4490c855f9385/src/crypto/internal/fips140/mlkem) · [src/crypto/mlkem @ 2b8dbb35](https://github.com/golang/go/tree/2b8dbb35b0d6a5601ae9b6f1d1de106774251214/src/crypto/mlkem) |
 | github.com/metacubex/randv2 | [src/math/rand/v2 @ 587c3847](https://github.com/golang/go/tree/587c3847da81aa7cfc3b3db2677c8586c94df13a/src/math/rand/v2) |
 | github.com/metacubex/tls | [src/crypto/tls @ go1.26.0](https://github.com/golang/go/tree/go1.26.0/src/crypto/tls) |

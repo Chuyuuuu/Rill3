@@ -12,7 +12,7 @@ Use role, platform and architecture to identify each binary.
 
 | Role | Entrypoint | Standard asset name | Rill/3 name (through `v1.1.0-alpha`) | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Server / Core** | `cmd/rill` | `rill-server-linux-amd64`<br>`rill-server-linux-arm64` | `rill-linux-amd64`<br>`rill-linux-arm64` | Main server & core binary (`server` / `keygen` / `client` / `update`) |
+| **Server / Core** | `cmd/rill` | `rill-server-linux-amd64`<br>`rill-server-linux-arm64` | `rill-linux-amd64`<br>`rill-linux-arm64` | Main server & core binary (`server` / `relay` / `keygen` / `client` / `update`) |
 | **Subscription Server (optional)** | `cmd/rill-sub` | `rill-sub-linux-amd64`<br>`rill-sub-linux-arm64` | *(not packaged)* | Standalone encrypted `RILLSUB1` subscription generator & HTTPS server |
 | **Lightweight CLI Client** | `cmd/rill-client` | `rill-cli-darwin-amd64`<br>`rill-cli-darwin-arm64`<br>`rill-cli-linux-amd64`<br>`rill-cli-linux-arm64`<br>`rill-cli-windows-amd64.exe` | `rill-client-<os>-<arch>[.exe]` | Single-file mixed SOCKS5+HTTP CLI client with multi-node JSON & `rill://` URIs |
 | **Headless Linux TTY Client** | `cmd/rill-gui` (`-tags ttyonly`) | `rill-tty-linux-amd64`<br>`rill-tty-linux-arm64` | Unchanged | Static `CGO_ENABLED=0` interactive terminal menu + daemon + autostart |

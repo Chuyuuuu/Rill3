@@ -15,7 +15,7 @@ Rill3/
 ├── internal/rill/        # Shared protocol engine (QUIC v1, ML-KEM TLS 1.3, selective retransmission, Coupled CC, RILLSUB1)
 ├── internal/update/      # Shared release lookup and asset selection
 ├── cmd/internal/         # Shared CLI compatibility helpers
-├── cmd/rill/             # Server & SOCKS5 client
+├── cmd/rill/             # Server, multi-entry relay & SOCKS5 client
 ├── cmd/rill-client/      # CLI mixed proxy client
 ├── cmd/rill-sub/         # Encrypted RILLSUB1 subscription generator/server
 ├── cmd/rill-gui/         # Native GPU desktop GUI (Windows / macOS / Linux)
@@ -97,12 +97,12 @@ For the [UDP-only configuration](getting-started.md), set the UDP endpoint, leav
 
 - **Pure-Go VPN Core (`cmd/rill-android`)**: Reuses `internal/rill` directly alongside a pure-Go `sagernet/gvisor` L3 IPv4/IPv6 TUN stack (TCP, UDP, smart DNS, routing, encrypted `RILLSUB1` subscriptions, and latency/egress probing).
 - **Packaging**: Cross-compiled with `CGO_ENABLED=0` into `arm64-v8a`, `armeabi-v7a`, and `x86_64` `librillcore.so` binaries under `android/app/src/main/jniLibs/` (`useLegacyPackaging = true`, `android:extractNativeLibs="true"`). **No Android NDK is required.**
-- **Loop-Free VPN Integration**: `RillVpnService` excludes its own package via `addDisallowedApplication(packageName)`, so the Go core subprocess (inheriting the app UID) naturally bypasses the TUN device. The TUN file descriptor is handed off via Android `LocalSocket` + Unix `SCM_RIGHTS`, and runtime control uses a token-authenticated loopback HTTP API.
+- **Loop-Free VPN & Rootless Multihoming**: `RillVpnService` excludes its own package via `addDisallowedApplication(packageName)`, so the Go core subprocess (inheriting the app UID) naturally bypasses the TUN device. The TUN file descriptor is handed off via Android `LocalSocket` + Unix `SCM_RIGHTS`, runtime control uses a token-authenticated loopback HTTP API (including `/api/multihome`), and when multihoming is enabled, `RillVpnService` keeps Wi-Fi and cellular networks active concurrently via `ConnectivityManager.requestNetwork` and binds Go core sockets rootlessly via `LocalSocket + SCM_RIGHTS` (`Network.bindSocket(fd)`).
 
 ### Feature Highlights
 
-- **System-Wide Android VPN**: Live speed & RTT foreground notification with one-tap disconnect, Quick Settings Tile, optional auto-connect on boot, and Wi-Fi ↔ cellular handover recovery via `ConnectivityManager.NetworkCallback`.
-- **Node & Subscription Management**: Hitless node switching (keeps TUN alive), full node editor (QUIC/Mimic, TLS 1.3 TCP rail, SNI, port ranges, lanes, bandwidth, traffic shaping), single/batch latency + egress IP probing, QR/URI/JSON sharing, camera QR scanner, `rill://` deep links, JSON backup import/export, and saved HTTP(S) / `RILLSUB1` encrypted subscriptions (with Salt & `#fp=` TLS pin support).
+- **System-Wide Android VPN & Wi-Fi + 5G Multihoming**: Live speed & RTT foreground notification with one-tap disconnect, Quick Settings Tile, optional auto-connect on boot, optional concurrent Wi-Fi + cellular multihoming toggle in Settings, and handover recovery via `ConnectivityManager.NetworkCallback`.
+- **Node & Subscription Management**: Hitless node switching (keeps TUN alive), full node editor (REALITY / HTTP/3 MASQUE / UPGen / QUIC covers, structured multi-entry relays, handshake splitting, MASQUE path, per-node interface override, `tlsInsecure`, TLS 1.3 TCP rail, SNI, port ranges, lanes, bandwidth, traffic shaping), single/batch latency + egress IP probing, QR/URI/JSON sharing, camera QR scanner, `rill://` deep links, JSON backup import/export, and saved HTTP(S) / `RILLSUB1` encrypted subscriptions (with Salt & `#fp=` TLS pin support).
 - **Smart Routing & Split Tunneling**: Rule Mode, Direct LAN, or Global modes; per-app split tunneling (All / Exclude selected / Proxy only selected) with search & system-app toggle.
 - **Local Mixed Proxy & Material You**: Optional local SOCKS5 + HTTP proxy listener with LAN sharing toggle; Jetpack Compose Material Design 3 UI with Android 12+ Dynamic Color and Light/Dark/System themes.
 

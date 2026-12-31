@@ -65,9 +65,11 @@ bin/rill server -identity /etc/rill -listen 0.0.0.0:8443 \
 常用服务端参数：
 
 - `-dual`：同时在 IPv6 `[::]` 监听同端口。
-- `-cover quic|auto|webrtc|raw`：外层传输协议栈（默认 `quic`；兼容旧配置别名 `mimic`）。
+- `-cover reality|masque|upgen|quic|auto|webrtc|raw`：外层传输协议栈（默认 `reality`；兼容旧配置别名 `mimic` 映射至 `quic`）。
+- `-reality-dest`：裸 IP `-cover reality` 模式下的双栈 HTTP/3 + HTTPS + PQ 回落转发目标（默认 `www.cloudflare.com:443`；设为 `off` 时静默丢弃未认证连接）。
 - `-quic-cc rill|cubic` 用于选择 QUIC v1 的拥塞控制模式。默认的 `rill` 模式使用 Rill/4 耦合拥塞控制，并支持协商启用 RFC 9001 1-RTT 快速路径。`cubic` 模式使用 `quic-go` 默认的 Cubic 控制器。
 - `-stealth off|standard|high`：流量整形强度（默认 `standard`）。
+- `-handshake-split auto|off|bwr`：Phase-1 BWR 握手多路径拆分开关（默认 `auto`）。
 - `-port-range`：可选多端口或端口段（例如 `443,8443` 或 `20000-20031`）。
 - `-initial` 和 `-mbps` 分别设置 UDP 起始发送速率和聚合上限，默认值为 `40` 和 `1000` Mbps。默认 `-target-mbps 0` 表示自适应调速。
 - `-workers`：每端口 `SO_REUSEPORT` UDP 读协程数量。
@@ -103,7 +105,7 @@ bin/rill client -identity ~/.config/rill \
 )
 ```
 
-JSON 中对应的设置为 `"no_racing": true` 和 `"tcp_rail": "off"`，URI 中为 `noracing=1` 和 `tcp=off`。使用默认端口时只启动一个客户端。
+JSON 中对应的设置为 `"no_racing": true` 和 `"tcp_rail": "off"`，URI 中为 `noracing=1` 和 `tcp=off`。多入口、多网卡、MASQUE 与握手拆流分别对应 `entries`、`interfaces`（`ifaces`）、`handshake_split`（`split`）、`masque_path`（`mpath`）与 `tls_insecure`（`insecure`）。两端 CLI 默认启用 `-elastic=true`（空闲保持单通道，按需弹性扩容）。使用默认端口时只启动一个客户端。
 
 ```sh
 bin/rill-client -c ~/.config/rill/client.json -no-update-check
@@ -132,6 +134,47 @@ bin/rill-gui -daemon -connect
 ## 可选 TCP 传输
 
 如需 TLS over TCP，可在服务端加 `-reality-listen 0.0.0.0:8443`，在客户端加 `-reality SERVER_IPV4:8443` 并将 `-tcp-rail` 设为 `auto` 或 `always`。只提供 `-reality` 且不指定 UDP 服务器时，客户端直接通过 TCP 建连。这些模式不属于上面的纯 UDP 配置，详见[传输选择](architecture.md)。
+
+## 外层传输模式、多入口中继与多网卡聚合
+
+- **裸 IP 默认双栈 REALITY（`-cover reality`）** — 无需自有域名与 CA 证书，未认证流量在 L4 透明转发至默认双栈 HTTP/3 + PQ 回落目标站（`-reality-dest`，默认 `www.cloudflare.com:443`）：
+
+  ```sh
+  bin/rill server -identity /etc/rill -listen 0.0.0.0:443 -reality-listen 0.0.0.0:443 \
+    -cover reality -reality-dest www.cloudflare.com:443 -sni www.cloudflare.com
+  bin/rill-client -identity ~/.config/rill -server SERVER_IP:443 -reality SERVER_IP:443 \
+    -cover reality -sni www.cloudflare.com
+  ```
+
+- **真实域名 HTTP/3 MASQUE + HTTP/2 HTTPT（`-cover masque`）** — 拥有自有域名时优先推荐。配置 `-acme-domain`（可选 `-acme-email`、`-acme-cache`、`-acme-http :80`）或自动热重载的 `-tls-cert`/`-tls-key`，配合 `-web-fallback`（反代）或 `-web-root`（静态站）、可选 `-masque-path` 与滚动升级开关 `-allow-legacy-auth`：
+
+  ```sh
+  bin/rill server -identity /etc/rill -listen 0.0.0.0:443 -reality-listen 0.0.0.0:443 \
+    -cover masque -acme-domain edge.example.com -web-fallback https://127.0.0.1:8080
+  bin/rill-client -identity ~/.config/rill -server edge.example.com:443 -reality edge.example.com:443 \
+    -cover masque -sni edge.example.com
+  ```
+
+  客户端支持 `-ca` 指定自定义根证书，或 `-tls-insecure` 跳过 X.509 CA 校验（仍强制校验服务端 Ed25519 钉扎签名）。
+
+- **UPGen（`-cover upgen`）** — 适用于任意端口的可选按对端帧封装传输，未认证数据包零字节静默丢弃；两端同时传入 `-cover upgen` 即可启用。
+
+- **无状态多入口中继（`rill relay`）与多网卡多归属（`-interfaces`）** — 在多个边缘节点部署无状态中继汇聚至后端 Core（`-core-ingress` / `-core-tcp-ingress` / `-relay-psk`），客户端通过 `-entries` 与 `-interfaces auto`（或逗号分隔的物理网卡名）实现跨入口与跨网卡并发：
+
+  ```sh
+  # 后端 Rill Core
+  bin/rill server -identity /etc/rill -listen 0.0.0.0:443 -cover masque -acme-domain edge.example.com \
+    -core-ingress 0.0.0.0:9443 -core-tcp-ingress 0.0.0.0:9444 -relay-psk "<shared-psk>"
+
+  # 边缘无状态中继（不持有 TLS 与 Rill 主密钥）
+  bin/rill relay -entry-id 1 -listen 0.0.0.0:443 -tcp-listen 0.0.0.0:443 \
+    -core-udp core.internal:9443 -core-tcp core.internal:9444 -relay-psk "<shared-psk>"
+
+  # 客户端多入口 + 多网卡并发
+  bin/rill-client -identity ~/.config/rill -cover masque -handshake-split bwr \
+    -entries "edge1.example.com:443@edge.example.com,edge2.example.com:443@edge.example.com" \
+    -interfaces auto
+  ```
 
 ## Mihomo 接入示例
 

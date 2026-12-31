@@ -19,9 +19,9 @@
 ## 2. 多入口聚合、真多归属与 Phase-1 拆流
 
 - **多入口零知识中继（`rill relay` → 共享 Rill Core）**。可在多个独立 ASN/IP 部署无状态 [Entry Relay](../../internal/rill/entry_relay.go)（不持有任何 TLS 私钥或 Rill 主密钥），通过方向隔离密钥的 `XChaCha20-Poly1305`（192 位 `bootID || seq` 随机数）+ AES-128 标签头部保护（无明文魔数、无可见单调计数器）以及 `±60s` 时间戳 + 每 `(entryID, bootID)` `ReplayFilter` 认证回程将公网 UDP/TCP 通道汇聚至后端单台 Rill Core（`-core-ingress` / `-core-tcp-ingress`），仅在严格推进的新鲜报文上更新回程映射，杜绝重放劫持与黑洞攻击。客户端配置 `-entries`（或 JSON `entries`）即可在多入口间分散通道，并在单入口失效时无缝切换到存活入口。
-- **客户端多网卡真多归属（`-interfaces` / Android Wi-Fi + 5G）**。桌面/路由端支持按通道将 UDP/TCP 套接字绑定至多张物理网卡（Linux `SO_BINDTODEVICE`、macOS `IP_BOUND_IF` 与无特权源 IP 回落）；Android 端 `RillVpnService` 通过 `ConnectivityManager.requestNetwork` 同时保活 Wi-Fi 与蜂窝网络，并经 `LocalSocket + SCM_RIGHTS` 调用 `Network.bindSocket(fd)` 实现免 Root 真多归属。每个 `(EntryID, InterfaceID, 协议族)` 在 [path_fabric.go](../../internal/rill/path_fabric.go) 中拥有独立的瓶颈组与拥塞控制。
-- **Phase-1 TrafficSliver BWR 握手拆分与单轨 TCP 填充（`-handshake-split auto|off|bwr`、默认 `-elastic=true`）**。[handshake_split.go](../../internal/rill/handshake_split.go) 在每条流前 10–24 KiB 内按两阶段执行零填充多路径拆流：Stage 1a（前 4–7 KiB）主动切穿 5 字节内层 TLS 记录边界，Stage 1b（后续至预算结束）恢复正常 MTU 避免小包风暴；全程采用注水截断的 Dirichlet 权重（限制单路占比 ≤ 0.60）、可变微突发与按入向字节连续衰减的反向路径避让，同时对抗单流嵌套 TLS 指纹与跨层 RTT 配对；单路 TCP 轨道与小控制帧叠加随机切片与填充（48–256B / 96–384B），且 CLI 默认开启弹性通道（启动单通道 + 随机错峰扩容）避免多路并发 QUIC 突发特征。预算结束后无感恢复 Phase-2 GSO 批量与 DAPS 预取。
-- **UDP 与可选 TLS over TCP**。设置 UDP 服务端地址后，`-cover quic|masque|auto` 均先尝试 QUIC。服务端以 `-listen` 指定 UDP 监听地址，客户端可用 `-alternate` 添加另一个地址族，或用 `-entries` 指定多入口。TCP 服务端通过 `-reality-listen` 开启 TLS/HTTP2 监听，客户端通过 `-tcp-rail off|auto|always` 控制启用策略。`-cover webrtc` 和 `-cover raw` 保留用于兼容诊断。
+- **客户端多网卡真多归属（`-interfaces` / Android Wi-Fi + 5G）**。桌面/路由端通过 [multihome.go](../../internal/rill/multihome.go) 支持按通道将 UDP/TCP 套接字绑定至多张物理网卡（Linux `SO_BINDTODEVICE`、macOS `IP_BOUND_IF`/`IPV6_BOUND_IF`、Windows `IP_UNICAST_IF`/`IPV6_UNICAST_IF`、无特权源 IP 回退及 `-interfaces auto` 物理网卡自动发现）；Android 端 `RillVpnService` 通过 `ConnectivityManager.requestNetwork` 同时保活 Wi-Fi 与蜂窝网络，并经 `LocalSocket + SCM_RIGHTS` 调用 `Network.bindSocket(fd)` 实现免 Root 真多归属。每个 `(EntryID, InterfaceID, 协议族)` 在 [path_fabric.go](../../internal/rill/path_fabric.go) 中拥有独立的瓶颈组与拥塞控制。
+- **Phase-1 BWR 握手拆分与单轨 TCP 填充（`-handshake-split auto|off|bwr`、默认 `-elastic=true`）**。[handshake_split.go](../../internal/rill/handshake_split.go) 在每条流前 10–24 KiB 内按两阶段执行零填充多路径拆流：Stage 1a（前 4–7 KiB）主动切分 5 字节内层 TLS 记录边界，Stage 1b（后续至预算结束）恢复正常 MTU 避免小包风暴；全程采用注水截断的 Dirichlet 权重（限制单路占比 ≤ 0.60）、可变微突发与按入向字节连续衰减的反向路径避让；单路 TCP 轨道与小控制帧叠加随机切片与填充（48–256B / 96–384B），且 CLI 默认开启弹性通道（启动单通道 + 随机错峰扩容）。预算结束后无感恢复 Phase-2 GSO 批量与 DAPS 预取。
+- **UDP 与可选 TLS over TCP**。设置 UDP 服务端地址后，`-cover reality|masque|upgen|quic|auto` 均先尝试 UDP/QUIC。服务端以 `-listen` 指定 UDP 监听地址，客户端可用 `-alternate` 添加另一个地址族，或用 `-entries` 指定多入口。TCP 服务端通过 `-reality-listen` 开启 TLS/HTTP2/UPGen-TCP 监听，客户端通过 `-tcp-rail off|auto|always` 控制启用策略。`-cover webrtc` 和 `-cover raw` 保留用于兼容诊断。
 - **调度**。[path_fabric.go](../../internal/rill/path_fabric.go) 中用来选择交互流和修复路径的专用函数只考虑 UDP。通用选路可以使用 TCP，有健康 UDP 路径时会降低慢速或积压 TCP 的优先级。要确认实际用量，请查阅[遥测](../../internal/rill/telemetry.go)中的各通道字节计数。单凭 TCP 已建连无法确认它承载了流数据。
 
 ## 3. 按符号选择性重传与批量收发
@@ -51,7 +51,7 @@ Rill/4 不发送 FEC 帧。CLI 默认允许跨路径竞速。两端分别设置 
 
 | 目录 | 说明 |
 | :--- | :--- |
-| `cmd/rill` | 服务端与 SOCKS5（`TCP CONNECT` + `UDP ASSOCIATE`）命令行入口 |
+| `cmd/rill` | 服务端、多入口中继（`relay`）与 SOCKS5（`TCP CONNECT` + `UDP ASSOCIATE`）命令行入口 |
 | `cmd/rill-client` | 独立混合 SOCKS5 + HTTP/HTTPS 客户端命令行入口 |
 | `cmd/rill-sub` | `RILLSUB1` 加密订阅生成与托管工具 |
 | `cmd/rill-gui` | 桌面 GUI / TTY / 守护进程薄入口（及 Windows `.syso` 资源） |
@@ -59,7 +59,7 @@ Rill/4 不发送 FEC 帧。CLI 默认允许跨路径竞速。两端分别设置 
 | `cmd/internal` | 兼容旧版命令行参数 |
 | `internal/update` | 查询版本并匹配发布文件 |
 | `android` | Android Studio Kotlin + Jetpack Compose MD3 客户端工程 |
-| `internal/rill` | 核心传输引擎（QUIC v1 / TLS 1.3 传输、后量子握手、按符号选择性重传、多路径拥塞控制与调度、TLS TCP 轨道） |
+| `internal/rill` | 核心传输引擎（双栈 REALITY、HTTP/3 MASQUE/HTTPT、UPGen、QUIC v1/TLS 1.3 后量子握手、多入口中继、多网卡多归属、Phase-1 BWR 拆流、按符号选择性重传与耦合拥塞控制） |
 | `formal` | Tamarin 组合证明、Z3 重放窗口归纳证明、TLA+ 模型、复验入口及结果 |
 | `internal/gui` | 原生 Gio 桌面 UI、系统托盘/系统代理/自启/守护进程与终端交互菜单 |
 | `scripts` | Monorepo Git 稀疏检出辅助脚本 |

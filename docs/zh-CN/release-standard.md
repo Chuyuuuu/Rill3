@@ -12,7 +12,7 @@
 
 | 角色 | 源码入口 | 标准产物命名 | Rill/3 旧命名（`v1.1.0-alpha` 及之前） | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **服务端 / 核心** | `cmd/rill` | `rill-server-linux-amd64`<br>`rill-server-linux-arm64` | `rill-linux-amd64`<br>`rill-linux-arm64` | 服务端主程序（含 `server` / `keygen` / `client` / `update` 子命令） |
+| **服务端 / 核心** | `cmd/rill` | `rill-server-linux-amd64`<br>`rill-server-linux-arm64` | `rill-linux-amd64`<br>`rill-linux-arm64` | 服务端主程序（含 `server` / `relay` / `keygen` / `client` / `update` 子命令） |
 | **独立订阅服务端（可选）** | `cmd/rill-sub` | `rill-sub-linux-amd64`<br>`rill-sub-linux-arm64` | *(未单独打包)* | 独立 `RILLSUB1` 加密订阅生成与 HTTPS 托管服务 |
 | **轻量 CLI 客户端** | `cmd/rill-client` | `rill-cli-darwin-amd64`<br>`rill-cli-darwin-arm64`<br>`rill-cli-linux-amd64`<br>`rill-cli-linux-arm64`<br>`rill-cli-windows-amd64.exe` | `rill-client-<os>-<arch>[.exe]` | 单文件命令行客户端（混合 SOCKS5+HTTP、多节点 JSON、`rill://`） |
 | **Linux TTY 交互客户端** | `cmd/rill-gui` (`-tags ttyonly`) | `rill-tty-linux-amd64`<br>`rill-tty-linux-arm64` | 保持不变 | 静态 `CGO_ENABLED=0` 终端菜单客户端，支持后台守护与开机自启 |
