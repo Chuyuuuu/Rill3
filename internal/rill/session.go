@@ -62,9 +62,14 @@ type SessionOptions struct {
 	FastOpen        bool          // Optional 0-RTT optimistic stream open
 	RotateInterval  time.Duration // Optional proactive Make-Before-Break rotation interval (0 = reactive/QoS-driven)
 	MimicServerName string        // SNI hostname for standard TLS 1.3 / QUIC
+	MasquePath      string        // Optional explicit HTTP/3 MASQUE / HTTP/2 HTTPT secret URL path
+	TLSInsecure     bool          // Skip X.509 CA verification in CoverMasque (mutual Ed25519 pinning still enforced)
+	CAFile          string        // Optional custom root CA PEM file for CoverMasque verification
+	CAPEM           []byte        // Optional inline custom root CA PEM bytes (tests / embedded PKI)
 	QuicCC          string        // Standard quic-go CC mode: "rill" (default) or "cubic"
 	Stats           bool
 	Interface       string
+	Interfaces      []string // Optional multi-interface list for TrafficSliver multihoming
 	ServerPorts     []uint16
 }
 
@@ -114,6 +119,9 @@ type laneState struct {
 	caps           SocketCaps
 	isV6           bool
 	isTCP          bool
+	entryID        uint16
+	ifaceID        uint16
+	groupID        atomic.Uint32
 	plainTransport bool
 	fastQUIC       *fastQUICCrypto
 	railSend       func([]byte) error
@@ -843,6 +851,10 @@ func (s *Session) activateLaneLocked(l *laneState) {
 }
 
 func (s *Session) AddPlainRail(laneID uint32, token uint64, isV6 bool, mtu int, sendFn func([]byte) error, canSendFn func() bool, closeFn func()) *laneState {
+	return s.AddPlainRailWithEntry(laneID, token, isV6, 0, 0, mtu, sendFn, canSendFn, closeFn)
+}
+
+func (s *Session) AddPlainRailWithEntry(laneID uint32, token uint64, isV6 bool, entryID, ifaceID uint16, mtu int, sendFn func([]byte) error, canSendFn func() bool, closeFn func()) *laneState {
 	now := time.Now()
 	cc := s.makePathCC(now)
 	cc.InflightCap = 64 * 1024
@@ -859,6 +871,8 @@ func (s *Session) AddPlainRail(laneID uint32, token uint64, isV6 bool, mtu int, 
 	}
 	l := newLaneState(laneID, token, nil, netip.AddrPort{}, isV6, SocketCaps{}, cc, laneActive, now)
 	l.isTCP = true
+	l.entryID = entryID
+	l.ifaceID = ifaceID
 	l.plainTransport = true
 	l.railSend = sendFn
 	l.railCanSend = canSendFn
@@ -876,6 +890,10 @@ func (s *Session) AddPlainRail(laneID uint32, token uint64, isV6 bool, mtu int, 
 }
 
 func (s *Session) AddStdQUICLane(laneID uint32, token uint64, remote netip.AddrPort, isV6 bool, initialMTU int, sendFn func([]byte) error, sendBatchFn func([]TxPacket) error, canSendFn func() bool, closeFn func()) *laneState {
+	return s.AddStdQUICLaneWithEntry(laneID, token, remote, isV6, 0, 0, initialMTU, sendFn, sendBatchFn, canSendFn, closeFn)
+}
+
+func (s *Session) AddStdQUICLaneWithEntry(laneID uint32, token uint64, remote netip.AddrPort, isV6 bool, entryID, ifaceID uint16, initialMTU int, sendFn func([]byte) error, sendBatchFn func([]TxPacket) error, canSendFn func() bool, closeFn func()) *laneState {
 	now := time.Now()
 	cc := s.makePathCC(now)
 	s.stateMu.Lock()
@@ -896,6 +914,8 @@ func (s *Session) AddStdQUICLane(laneID uint32, token uint64, remote netip.AddrP
 		initialMTU = stdQUICMaxMTU
 	}
 	l := newLaneState(laneID, token, nil, remote, isV6, SocketCaps{HasBatch: true, HasGSO: true}, cc, laneActive, now)
+	l.entryID = entryID
+	l.ifaceID = ifaceID
 	l.plainTransport = true
 	l.railSend = sendFn
 	l.railSendBatch = sendBatchFn
@@ -911,6 +931,10 @@ func (s *Session) AddStdQUICLane(laneID uint32, token uint64, remote netip.AddrP
 }
 
 func (s *Session) AddFastQUICLane(laneID uint32, token uint64, sock *net.UDPConn, remote netip.AddrPort, isV6 bool, caps SocketCaps, fc *fastQUICCrypto, phase lanePhase, closeFn func()) *laneState {
+	return s.AddFastQUICLaneWithEntry(laneID, token, sock, remote, isV6, 0, 0, caps, fc, phase, closeFn)
+}
+
+func (s *Session) AddFastQUICLaneWithEntry(laneID uint32, token uint64, sock *net.UDPConn, remote netip.AddrPort, isV6 bool, entryID, ifaceID uint16, caps SocketCaps, fc *fastQUICCrypto, phase lanePhase, closeFn func()) *laneState {
 	now := time.Now()
 	cc := s.makePathCC(now)
 	s.stateMu.Lock()
@@ -926,6 +950,8 @@ func (s *Session) AddFastQUICLane(laneID uint32, token uint64, sock *net.UDPConn
 		s.nextLaneID = laneID + 1
 	}
 	l := newLaneState(laneID, token, sock, remote, isV6, caps, cc, phase, now)
+	l.entryID = entryID
+	l.ifaceID = ifaceID
 	l.fastQUIC = fc
 	l.railClose = closeFn
 	s.attachLaneLocked(l, now, laneID > uint32(s.opts.Lanes))

@@ -136,8 +136,10 @@ type streamSplitState struct {
 	aggressive   bool   // Immutable after newStream
 
 	// Lock-free inbound payload-byte tracking for continuous directional anti-affinity (Table 1).
+	// Both per-lane and per-group use dynamic slot tables so multi-entry / multi-interface
+	// bottleneck groups (not just v4/v6/tcp) get full directional decoupling with zero aliasing.
 	rxLanes          [splitInboundSlots]splitInboundLaneSlot
-	rxGroupBytes     [4]atomic.Uint64 // indexed by groupIDV4(1), groupIDV6(2), groupIDTCP(3)
+	rxGroups         [splitInboundSlots]splitInboundLaneSlot
 	rxTotalBytes     atomic.Uint64
 	rxInboundSamples atomic.Uint32
 
@@ -184,53 +186,62 @@ func (st *Stream) noteInboundLane(l *laneState, payloadBytes int) {
 	n := uint64(payloadBytes)
 	sp.rxTotalBytes.Add(n)
 	if l.id != 0 {
-		for i := range splitInboundSlots {
-			id := sp.rxLanes[i].laneID.Load()
-			if id == l.id {
-				sp.rxLanes[i].bytes.Add(n)
-				break
-			}
-			if id == 0 {
-				if sp.rxLanes[i].laneID.CompareAndSwap(0, l.id) || sp.rxLanes[i].laneID.Load() == l.id {
-					sp.rxLanes[i].bytes.Add(n)
-					break
-				}
-			}
+		addInboundSlot(&sp.rxLanes, l.id, n)
+	}
+	gid := l.groupID.Load()
+	if gid == 0 {
+		gid = groupIDV4
+		switch {
+		case l.isTCP:
+			gid = groupIDTCP
+		case l.isV6:
+			gid = groupIDV6
 		}
 	}
-	gid := groupIDV4
-	switch {
-	case l.isTCP:
-		gid = groupIDTCP
-	case l.isV6:
-		gid = groupIDV6
+	addInboundSlot(&sp.rxGroups, gid, n)
+}
+
+func addInboundSlot(slots *[splitInboundSlots]splitInboundLaneSlot, key uint32, delta uint64) {
+	if key == 0 || delta == 0 {
+		return
 	}
-	if gid < uint32(len(sp.rxGroupBytes)) {
-		sp.rxGroupBytes[gid].Add(n)
+	for i := range splitInboundSlots {
+		id := slots[i].laneID.Load()
+		if id == key {
+			slots[i].bytes.Add(delta)
+			return
+		}
+		if id == 0 {
+			if slots[i].laneID.CompareAndSwap(0, key) || slots[i].laneID.Load() == key {
+				slots[i].bytes.Add(delta)
+				return
+			}
+		}
 	}
 }
 
-func (sp *streamSplitState) inboundLaneBytes(laneID uint32) uint64 {
-	if laneID == 0 {
+func lookupInboundSlot(slots *[splitInboundSlots]splitInboundLaneSlot, key uint32) uint64 {
+	if key == 0 {
 		return 0
 	}
 	for i := range splitInboundSlots {
-		id := sp.rxLanes[i].laneID.Load()
+		id := slots[i].laneID.Load()
 		if id == 0 {
 			break
 		}
-		if id == laneID {
-			return sp.rxLanes[i].bytes.Load()
+		if id == key {
+			return slots[i].bytes.Load()
 		}
 	}
 	return 0
 }
 
+func (sp *streamSplitState) inboundLaneBytes(laneID uint32) uint64 {
+	return lookupInboundSlot(&sp.rxLanes, laneID)
+}
+
 func (sp *streamSplitState) inboundGroupBytes(groupID uint32) uint64 {
-	if groupID == 0 || groupID >= uint32(len(sp.rxGroupBytes)) {
-		return 0
-	}
-	return sp.rxGroupBytes[groupID].Load()
+	return lookupInboundSlot(&sp.rxGroups, groupID)
 }
 
 func (st *Stream) inHandshakeSplit(mode HandshakeSplitMode, stealth StealthLevel) bool {

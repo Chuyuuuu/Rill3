@@ -17,34 +17,39 @@ import (
 // It can reference either a traditional 3-file identity directory (Identity) OR embed
 // compact raw Ed25519 keys (ClientKey + ServerPub) so a single file/URI is self-contained.
 type ClientConfig struct {
-	Server      string  `json:"server"`
-	Alternate   string  `json:"alternate,omitempty"`
-	Reality     string  `json:"reality,omitempty"`
-	TCPMode     string  `json:"tcp_rail,omitempty"`
-	SNI         string  `json:"sni,omitempty"`
-	NoRacing    bool    `json:"no_racing,omitempty"`
-	Listen      string  `json:"listen,omitempty"`
-	AllowLAN    bool    `json:"allow_lan,omitempty"`
-	Mixed       *bool   `json:"mixed,omitempty"`
-	Identity    string  `json:"identity,omitempty"`
-	ClientKey   string  `json:"client_key,omitempty"` // base64url 32-byte Ed25519 seed
-	ServerPub   string  `json:"server_pub,omitempty"` // base64url 32-byte Ed25519 public key
-	PSK         string  `json:"psk,omitempty"`
-	PortRange   string  `json:"port_range,omitempty"`
-	Lanes       int     `json:"lanes,omitempty"`
-	InitialMbps float64 `json:"initial_mbps,omitempty"`
-	MaxMbps     float64 `json:"max_mbps,omitempty"`
-	TargetMbps  float64 `json:"target_mbps,omitempty"`
-	Cipher         string  `json:"cipher,omitempty"`
-	Cover          string  `json:"cover,omitempty"`
-	Stealth        string  `json:"stealth,omitempty"`
-	HandshakeSplit string  `json:"handshake_split,omitempty"`
-	Elastic        bool    `json:"elastic,omitempty"`
-	FastOpen    bool    `json:"fast_open,omitempty"`
-	StrictOpen  bool    `json:"strict_open,omitempty"`
-	Rotate      string  `json:"rotate,omitempty"`
-	Interface   string  `json:"interface,omitempty"`
-	Stats       bool    `json:"stats,omitempty"`
+	Server         string          `json:"server"`
+	Alternate      string          `json:"alternate,omitempty"`
+	Reality        string          `json:"reality,omitempty"`
+	Entries        []EntryEndpoint `json:"entries,omitempty"`
+	TCPMode        string          `json:"tcp_rail,omitempty"`
+	SNI            string          `json:"sni,omitempty"`
+	MasquePath     string          `json:"masque_path,omitempty"`
+	CAFile         string          `json:"ca_file,omitempty"`
+	TLSInsecure    bool            `json:"tls_insecure,omitempty"`
+	NoRacing       bool            `json:"no_racing,omitempty"`
+	Listen         string          `json:"listen,omitempty"`
+	AllowLAN       bool            `json:"allow_lan,omitempty"`
+	Mixed          *bool           `json:"mixed,omitempty"`
+	Identity       string          `json:"identity,omitempty"`
+	ClientKey      string          `json:"client_key,omitempty"` // base64url 32-byte Ed25519 seed
+	ServerPub      string          `json:"server_pub,omitempty"` // base64url 32-byte Ed25519 public key
+	PSK            string          `json:"psk,omitempty"`
+	PortRange      string          `json:"port_range,omitempty"`
+	Lanes          int             `json:"lanes,omitempty"`
+	InitialMbps    float64         `json:"initial_mbps,omitempty"`
+	MaxMbps        float64         `json:"max_mbps,omitempty"`
+	TargetMbps     float64         `json:"target_mbps,omitempty"`
+	Cipher         string          `json:"cipher,omitempty"`
+	Cover          string          `json:"cover,omitempty"`
+	Stealth        string          `json:"stealth,omitempty"`
+	HandshakeSplit string          `json:"handshake_split,omitempty"`
+	Elastic        bool            `json:"elastic,omitempty"`
+	FastOpen       bool            `json:"fast_open,omitempty"`
+	StrictOpen     bool            `json:"strict_open,omitempty"`
+	Rotate         string          `json:"rotate,omitempty"`
+	Interface      string          `json:"interface,omitempty"`
+	Interfaces     []string        `json:"interfaces,omitempty"`
+	Stats          bool            `json:"stats,omitempty"`
 }
 
 // ClientBundle represents either a single ClientConfig JSON file or a multi-node
@@ -172,8 +177,14 @@ func FormatClientURI(cfg ClientConfig) (string, error) {
 	if host == "" {
 		host = strings.TrimSpace(cfg.Reality)
 	}
+	if host == "" && len(cfg.Entries) > 0 {
+		host = strings.TrimSpace(cfg.Entries[0].Server)
+		if host == "" {
+			host = strings.TrimSpace(cfg.Entries[0].Reality)
+		}
+	}
 	if host == "" {
-		return "", errors.New("missing server or reality address")
+		return "", errors.New("missing server, reality, or entries address")
 	}
 	seed, err := decodeKey32(cfg.ClientKey)
 	if err != nil {
@@ -200,6 +211,20 @@ func FormatClientURI(cfg ClientConfig) (string, error) {
 	}
 	if cfg.SNI != "" {
 		q.Set("sni", cfg.SNI)
+	}
+	if cfg.MasquePath != "" {
+		q.Set("mpath", cfg.MasquePath)
+	}
+	if cfg.TLSInsecure {
+		q.Set("insecure", "1")
+	}
+	if len(cfg.Entries) > 0 {
+		if el := FormatEntryList(cfg.Entries); el != "" {
+			q.Set("entries", el)
+		}
+	}
+	if len(cfg.Interfaces) > 0 {
+		q.Set("ifaces", strings.Join(cfg.Interfaces, ","))
 	}
 	if cfg.NoRacing {
 		q.Set("noracing", "1")
@@ -277,24 +302,36 @@ func ParseClientURI(raw string) (ClientConfig, error) {
 	}
 	q := u.Query()
 	cfg := ClientConfig{
-		Server:     u.Host,
-		Alternate:  q.Get("alt"),
-		Reality:    q.Get("reality"),
-		TCPMode:    q.Get("tcp"),
-		SNI:        q.Get("sni"),
-		NoRacing:   parseBoolQuery(q.Get("noracing")),
-		PortRange:  q.Get("ports"),
-		PSK:        q.Get("psk"),
+		Server:         u.Host,
+		Alternate:      q.Get("alt"),
+		Reality:        q.Get("reality"),
+		TCPMode:        q.Get("tcp"),
+		SNI:            q.Get("sni"),
+		MasquePath:     q.Get("mpath"),
+		TLSInsecure:    parseBoolQuery(q.Get("insecure")),
+		NoRacing:       parseBoolQuery(q.Get("noracing")),
+		PortRange:      q.Get("ports"),
+		PSK:            q.Get("psk"),
 		Cover:          q.Get("cover"),
 		Stealth:        q.Get("stealth"),
 		HandshakeSplit: q.Get("split"),
 		Cipher:         q.Get("cipher"),
-		Rotate:     q.Get("rotate"),
-		ClientKey:  base64.RawURLEncoding.EncodeToString(blob[:32]),
-		ServerPub:  base64.RawURLEncoding.EncodeToString(blob[32:]),
-		Elastic:    parseBoolQuery(q.Get("elastic")),
-		FastOpen:   parseBoolQuery(q.Get("fastopen")) || parseBoolQuery(q.Get("fast_open")),
-		StrictOpen: parseBoolQuery(q.Get("strict")),
+		Rotate:         q.Get("rotate"),
+		ClientKey:      base64.RawURLEncoding.EncodeToString(blob[:32]),
+		ServerPub:      base64.RawURLEncoding.EncodeToString(blob[32:]),
+		Elastic:        parseBoolQuery(q.Get("elastic")),
+		FastOpen:       parseBoolQuery(q.Get("fastopen")) || parseBoolQuery(q.Get("fast_open")),
+		StrictOpen:     parseBoolQuery(q.Get("strict")),
+	}
+	if v := q.Get("entries"); v != "" {
+		entries, eerr := ParseEntryList(v)
+		if eerr != nil {
+			return ClientConfig{}, fmt.Errorf("invalid entries=%q: %w", v, eerr)
+		}
+		cfg.Entries = entries
+	}
+	if v := q.Get("ifaces"); v != "" {
+		cfg.Interfaces = ParseInterfaceList(v)
 	}
 	if cfg.StrictOpen {
 		cfg.FastOpen = false

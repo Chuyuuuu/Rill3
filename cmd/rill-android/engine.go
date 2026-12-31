@@ -73,13 +73,14 @@ func (b *logRing) Clear() {
 }
 
 type connectRequest struct {
-	NodeName  string            `json:"node_name"`
-	Config    rill.ClientConfig `json:"config"`
-	Listen    string            `json:"listen"`
-	AllowLAN  bool              `json:"allow_lan"`
-	RouteMode string            `json:"route_mode"`
-	RemoteDNS string            `json:"remote_dns"`
-	DirectDNS string            `json:"direct_dns"`
+	NodeName   string            `json:"node_name"`
+	Config     rill.ClientConfig `json:"config"`
+	Listen     string            `json:"listen"`
+	AllowLAN   bool              `json:"allow_lan"`
+	RouteMode  string            `json:"route_mode"`
+	RemoteDNS  string            `json:"remote_dns"`
+	DirectDNS  string            `json:"direct_dns"`
+	Interfaces []string          `json:"interfaces,omitempty"`
 }
 
 type probeResponse struct {
@@ -117,9 +118,11 @@ type AndroidEngine struct {
 	activeNode  string
 	localAddr   string
 	connectedAt time.Time
-	routeMode   routeMode
-	remoteDNS   string
-	directDNS   string
+	routeMode    routeMode
+	remoteDNS    string
+	directDNS    string
+	bindSockPath string
+	activeIfaces []string
 
 	cli *rill.Client
 	ln  net.Listener
@@ -298,9 +301,45 @@ func buildSessionOptions(cfg rill.ClientConfig) (rill.SessionOptions, error) {
 		FastOpen:        cfg.FastOpen && !cfg.StrictOpen,
 		RotateInterval:  rotateDur,
 		MimicServerName: cfg.SNI,
+		MasquePath:      cfg.MasquePath,
+		TLSInsecure:     cfg.TLSInsecure,
+		CAFile:          cfg.CAFile,
 		Interface:       cfg.Interface,
+		Interfaces:      cfg.Interfaces,
 		ServerPorts:     parsedPorts,
 	}, nil
+}
+
+func (e *AndroidEngine) SetBindSocketPath(path string) {
+	e.mu.Lock()
+	e.bindSockPath = strings.TrimSpace(path)
+	e.mu.Unlock()
+}
+
+func (e *AndroidEngine) UpdateMultihome(ifaces []string, bootstrapDNS string) {
+	if bootstrapDNS != "" {
+		setAndroidBootstrapDNS(bootstrapDNS)
+		first := strings.Split(bootstrapDNS, ",")[0]
+		if first != "" {
+			e.mu.Lock()
+			e.directDNS = normalizeDNSAddr(first)
+			e.mu.Unlock()
+		}
+	}
+	cleaned := make([]string, 0, len(ifaces))
+	for _, x := range ifaces {
+		if s := strings.TrimSpace(x); s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	e.mu.Lock()
+	e.activeIfaces = cleaned
+	cli := e.cli
+	e.mu.Unlock()
+	if cli != nil {
+		log.Printf("multihome updated interfaces=%v", cleaned)
+		cli.SetInterfaces(cleaned)
+	}
 }
 
 func (e *AndroidEngine) Connect(req connectRequest) error {
@@ -316,6 +355,16 @@ func (e *AndroidEngine) Connect(req connectRequest) error {
 		return err
 	}
 
+	e.mu.Lock()
+	bindSock := e.bindSockPath
+	dynIfaces := append([]string(nil), e.activeIfaces...)
+	e.mu.Unlock()
+	if len(req.Interfaces) > 0 {
+		opts.Interfaces = append([]string(nil), req.Interfaces...)
+	} else if len(opts.Interfaces) == 0 && len(dynIfaces) > 0 {
+		opts.Interfaces = dynIfaces
+	}
+
 	mixed := true
 	if req.Config.Mixed != nil {
 		mixed = *req.Config.Mixed
@@ -325,10 +374,16 @@ func (e *AndroidEngine) Connect(req connectRequest) error {
 		Server:      req.Config.Server,
 		Alternate:   req.Config.Alternate,
 		RealityAddr: req.Config.Reality,
+		Entries:     req.Config.Entries,
 		TCPMode:     req.Config.TCPMode,
 		Options:     opts,
 		Mixed:       mixed,
 		AllowLAN:    req.AllowLAN,
+	}
+	if bindSock != "" {
+		cli.BindSocketFunc = func(iface, _ string, fd uintptr) error {
+			return androidBindSocket(bindSock, iface, fd)
+		}
 	}
 
 	if err := cli.Start(e.ctx); err != nil {
@@ -700,6 +755,16 @@ func (e *AndroidEngine) httpHandler() http.Handler {
 		}
 		_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
 		e.OnNetworkChanged(req.BootstrapDNS)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/multihome", auth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Interfaces   []string `json:"interfaces"`
+			BootstrapDNS string   `json:"bootstrap_dns"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+		e.UpdateMultihome(req.Interfaces, req.BootstrapDNS)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
 

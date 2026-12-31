@@ -4,16 +4,19 @@
 
 [纯 UDP 示例配置](getting-started.md)用 UDP 承载 QUIC，两端都加 `-no-racing`，客户端另加 `-tcp-rail off`。每段新数据只首发一次。前一段尚未到达时，发送端可以通过另一条 UDP 路径发送后续偏移的数据。接收端按流偏移连续交付。
 
-## 1. QUIC v1 与 TLS 1.3
+## 1. QUIC v1、HTTP/3 MASQUE 与 TLS 1.3
 
-- **QUIC v1（默认 `-cover quic`，兼容 `mimic`）**。每条 UDP 通道用 `github.com/metacubex/quic-go` 与 `github.com/metacubex/tls` 独立完成 TLS 1.3 握手。ALPN 为 `h3`，支持 `X25519MLKEM768` 和 `X25519`。
-- **连接认证与会话准入**。每条连接禁用 TLS 1.3 会话恢复并执行完整握手，客户端核对服务端 Ed25519 公钥，随后在首条双向流发送绑定该连接 TLS Exporter 的签名。服务端通过 `MultiIdentity` 验签，创建时保存匹配的客户端公钥。QUIC 和 TCP 共用准入逻辑，在会话锁内核对创建者、当前实例和存活状态，再消耗加入序号。详见[线协议](protocol.md)与[验证范围](../../formal/README.zh-CN.md)。
-- **Fast1RTT**。使用默认 `-quic-cc rill` 时，两端可在认证后协商启用 [QUIC 原地加解密](../../internal/rill/std_quic_fast1rtt.go)。短包头、DATAGRAM 类型和认证标签合计 26 字节，另计 ACK、Rill 帧、填充以及 UDP 和 IP 头。发送端每隔 64–192 MiB 随机轮换密钥。协商未成功或任一端选择 `-quic-cc cubic` 时，继续使用 `quic-go` 的普通 DATAGRAM 路径。
+- **QUIC v1 与 HTTP/3 MASQUE（`-cover quic|masque`）**。每条 UDP 通道用 `github.com/metacubex/quic-go` 与 `github.com/metacubex/tls` 独立完成 TLS 1.3 握手（默认开启 ClientHello SNI 分片乱序，对抗线速 QUIC Initial SNI 解析），ALPN 为 `h3`，支持 `X25519MLKEM768` 和 `X25519`。
+- **真实 CA / ACME 证书与站点回落（HTTPT + MASQUE）**。服务端配置 `-tls-cert`/`-tls-key`（自动热重载）或内置 ACME `-acme-domain` 时，自动启用标准 **HTTP/3 `Extended CONNECT` (`:protocol=connect-udp`)** 与 **HTTP/2 全双工 `POST`** 引导。所有未认证请求与主动探测由 `-web-fallback` 反向代理、`-web-root` 静态目录或内置默认静态站透明响应，并在 TCP HTTPS 响应中通告 `Alt-Svc: h3`。客户端在完成标准 CA 证书链校验的同时，额外验证服务端以固定 Ed25519 私钥对 `TLS Exporter || 响应字段` 签名的 `X-Capsule-Token`，保留完整的端到端抗中间人安全。
+- **连接认证与会话准入**。每条连接禁用 TLS 1.3 会话恢复并执行完整握手，客户端在首条流或 HTTP/3/HTTP/2 认证头中发送绑定该连接 TLS Exporter 的 Ed25519 签名。服务端通过 `MultiIdentity` 验签，创建时保存匹配的客户端公钥。QUIC 和 TCP 共用准入逻辑，在会话锁内核对创建者、当前实例和存活状态，再消耗加入序号。详见[线协议](protocol.md)与[验证范围](../../formal/README.zh-CN.md)。
+- **Fast1RTT**。使用默认 `-quic-cc rill` 时，两端可在标准 QUIC 或 HTTP/3 MASQUE 认证后无缝切换至 [QUIC 原地加解密](../../internal/rill/std_quic_fast1rtt.go)。短包头、DATAGRAM 类型和认证标签合计 26 字节，另计 ACK、Rill 帧、填充以及 UDP 和 IP 头。发送端每隔 64–192 MiB 随机轮换密钥。协商未成功或任一端选择 `-quic-cc cubic` 时，在 `quic` 模式下使用 RFC 9221 DATAGRAM，在 `masque` 模式下使用 RFC 9297 HTTP/3 Stream DATAGRAM。
 
-## 2. UDP 多路径与可选的 TLS over TCP
+## 2. 多入口聚合、真多归属与 Phase-1 拆流
 
-- **UDP**。设置 UDP 服务端地址后，`-cover quic` 和 `-cover auto` 均先尝试 QUIC。服务端以 `-listen` 指定 UDP 监听地址，客户端可用 `-alternate` 添加另一个地址族。`-cover webrtc` 和 `-cover raw` 保留用于兼容诊断。
-- **TCP**。服务端通过 `-reality-listen` 开启 TLS 监听。客户端同时指定 `-server` 和 `-reality` 时，`-tcp-rail off` 禁用 TCP。默认的 `auto` 可以在 QUIC 握手失败或 UDP 路径退化时启用 TCP。`always` 还会在 QUIC 成功后尝试加入 TCP 通道。只提供 `-reality` 时，[客户端](../../internal/rill/client.go)直接拨号 TCP。可选的 `-reality-fallback` 由服务端单独处理符合条件的未认证连接。
+- **多入口零知识中继（`rill relay` → 共享 Rill Core）**。可在多个独立 ASN/IP 部署无状态 [Entry Relay](../../internal/rill/entry_relay.go)（不持有任何 TLS 私钥或 Rill 主密钥），通过 ChaCha20-Poly1305 认证回程将公网 UDP/TCP 通道汇聚至后端单台 Rill Core（`-core-ingress` / `-core-tcp-ingress`）。客户端配置 `-entries`（或 JSON `entries`）即可在多入口间分散通道，并在单入口失效时无缝切换到存活入口。
+- **客户端多网卡真多归属（`-interfaces` / Android Wi-Fi + 5G）**。桌面/路由端支持按通道将 UDP/TCP 套接字绑定至多张物理网卡（Linux `SO_BINDTODEVICE`、macOS `IP_BOUND_IF` 与无特权源 IP 回落）；Android 端 `RillVpnService` 通过 `ConnectivityManager.requestNetwork` 同时保活 Wi-Fi 与蜂窝网络，并经 `LocalSocket + SCM_RIGHTS` 调用 `Network.bindSocket(fd)` 实现免 Root 真多归属。每个 `(EntryID, InterfaceID, 协议族)` 在 [path_fabric.go](../../internal/rill/path_fabric.go) 中拥有独立的瓶颈组与拥塞控制。
+- **Phase-1 TrafficSliver BWR 握手拆分（`-handshake-split auto|off|bwr`）**。[handshake_split.go](../../internal/rill/handshake_split.go) 在每条流前 10–24 KiB 内按两阶段执行零填充多路径拆流：Stage 1a（前 4–7 KiB）主动切穿 5 字节内层 TLS 记录边界，Stage 1b（后续至预算结束）恢复正常 MTU 避免小包风暴；全程采用注水截断的 Dirichlet 权重（限制单路占比 ≤ 0.60）、可变微突发与按入向字节连续衰减的反向路径避让，同时对抗单流嵌套 TLS 指纹与跨层 RTT 配对，预算结束后无感恢复 Phase-2 GSO 批量与 DAPS 预取。
+- **UDP 与可选 TLS over TCP**。设置 UDP 服务端地址后，`-cover quic|masque|auto` 均先尝试 QUIC。服务端以 `-listen` 指定 UDP 监听地址，客户端可用 `-alternate` 添加另一个地址族，或用 `-entries` 指定多入口。TCP 服务端通过 `-reality-listen` 开启 TLS/HTTP2 监听，客户端通过 `-tcp-rail off|auto|always` 控制启用策略。`-cover webrtc` 和 `-cover raw` 保留用于兼容诊断。
 - **调度**。[path_fabric.go](../../internal/rill/path_fabric.go) 中用来选择交互流和修复路径的专用函数只考虑 UDP。通用选路可以使用 TCP，有健康 UDP 路径时会降低慢速或积压 TCP 的优先级。要确认实际用量，请查阅[遥测](../../internal/rill/telemetry.go)中的各通道字节计数。单凭 TCP 已建连无法确认它承载了流数据。
 
 ## 3. 按符号选择性重传与批量收发

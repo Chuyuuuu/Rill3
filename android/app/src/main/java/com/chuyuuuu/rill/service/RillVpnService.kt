@@ -8,12 +8,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LocalServerSocket
+import android.net.LocalSocket
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.system.Os
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.chuyuuuu.rill.MainActivity
@@ -30,6 +34,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class RillVpnService : VpnService() {
 
@@ -37,6 +42,13 @@ class RillVpnService : VpnService() {
     private var tunPfd: ParcelFileDescriptor? = null
     private var pollJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    // Simultaneous Wi-Fi + Cellular 5G multihoming (TrafficSliver §8.5 unrooted Network.bindSocket).
+    private val boundNetworks = ConcurrentHashMap<String, Network>()
+    private var wifiRequestCb: ConnectivityManager.NetworkCallback? = null
+    private var cellRequestCb: ConnectivityManager.NetworkCallback? = null
+    private var bindServerSocket: LocalServerSocket? = null
+    private var bindServerJob: Job? = null
 
     @Volatile
     private var activeNodeName: String = ""
@@ -87,12 +99,20 @@ class RillVpnService : VpnService() {
 
         try {
             repo.setConnecting(true)
+            startBindSocketServer()
+            if (settings.enableMultihome) {
+                registerMultihomeNetworks()
+            } else {
+                unregisterMultihomeNetworks()
+            }
             val api = CoreProcessManager.ensureStarted(this)
             val directDns = CoreProcessManager.resolveSystemDnsServers(this)
                 .split(",").firstOrNull().orEmpty().ifBlank { "223.5.5.5" }
 
+            val activeIfaces = if (settings.enableMultihome) currentMultihomeTags() else emptyList()
+
             // Connect the Rill/4 session + optional local SOCKS5/HTTP listener.
-            api.connect(nodeName, cfg, settings, directDns)
+            api.connect(nodeName, cfg, settings, directDns, activeIfaces)
             activeNodeName = nodeName
 
             // Recreate TUN interface on fresh start or settings change; keep alive on hitless node switch.
@@ -236,11 +256,143 @@ class RillVpnService : VpnService() {
         runCatching { cm.unregisterNetworkCallback(cb) }
     }
 
+    private fun startBindSocketServer() {
+        if (bindServerSocket != null) return
+        val name = CoreProcessManager.bindSocketName()
+        val srv = runCatching { LocalServerSocket(name) }.getOrNull() ?: return
+        bindServerSocket = srv
+        bindServerJob = serviceScope.launch {
+            while (isActive) {
+                val client = runCatching { srv.accept() }.getOrNull() ?: break
+                handleBindSocketClient(client)
+            }
+        }
+    }
+
+    private fun handleBindSocketClient(client: LocalSocket) {
+        try {
+            client.use { sock ->
+                if (sock.peerCredentials.uid != Process.myUid()) {
+                    sock.outputStream.write(0)
+                    return
+                }
+                val inp = sock.inputStream
+                val nameLen = inp.read()
+                if (nameLen <= 0 || nameLen > 120) {
+                    sock.outputStream.write(0)
+                    return
+                }
+                val buf = ByteArray(nameLen)
+                var off = 0
+                while (off < nameLen) {
+                    val r = inp.read(buf, off, nameLen - off)
+                    if (r <= 0) {
+                        sock.outputStream.write(0)
+                        return
+                    }
+                    off += r
+                }
+                val tag = String(buf, Charsets.UTF_8)
+                val fds = sock.ancillaryFileDescriptors
+                if (fds.isNullOrEmpty()) {
+                    sock.outputStream.write(0)
+                    return
+                }
+                val fd = fds[0]
+                var ok = false
+                try {
+                    val netObj = boundNetworks[tag]
+                    if (netObj != null) {
+                        netObj.bindSocket(fd)
+                        ok = true
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "bindSocket($tag) failed: ${e.message}")
+                } finally {
+                    for (f in fds) {
+                        runCatching { Os.close(f) }
+                    }
+                }
+                sock.outputStream.write(if (ok) 1 else 0)
+                sock.outputStream.flush()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "bind socket client error: ${e.message}")
+        }
+    }
+
+    private fun stopBindSocketServer() {
+        bindServerJob?.cancel()
+        bindServerJob = null
+        runCatching { bindServerSocket?.close() }
+        bindServerSocket = null
+    }
+
+    private fun currentMultihomeTags(): List<String> {
+        val out = mutableListOf<String>()
+        if (boundNetworks.containsKey("wifi")) out.add("wifi")
+        if (boundNetworks.containsKey("cellular")) out.add("cellular")
+        return out
+    }
+
+    private fun pushMultihomeUpdate() {
+        if (!isRunning) return
+        val tags = currentMultihomeTags()
+        serviceScope.launch {
+            runCatching {
+                val dns = CoreProcessManager.resolveSystemDnsServers(this@RillVpnService)
+                CoreProcessManager.ensureStarted(this@RillVpnService).updateMultihome(tags, dns)
+            }
+        }
+    }
+
+    private fun registerMultihomeNetworks() {
+        unregisterMultihomeNetworks()
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val bindTransport = { transport: Int, tag: String ->
+            val req = NetworkRequest.Builder()
+                .addTransportType(transport)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    boundNetworks[tag] = network
+                    cm.getLinkProperties(network)?.interfaceName?.takeIf { it.isNotBlank() }?.let {
+                        boundNetworks[it] = network
+                    }
+                    pushMultihomeUpdate()
+                }
+
+                override fun onLost(network: Network) {
+                    if (boundNetworks[tag] == network) {
+                        boundNetworks.remove(tag)
+                        pushMultihomeUpdate()
+                    }
+                }
+            }
+            runCatching { cm.requestNetwork(req, cb); cb }.getOrNull()
+        }
+        wifiRequestCb = bindTransport(NetworkCapabilities.TRANSPORT_WIFI, "wifi")
+        cellRequestCb = bindTransport(NetworkCapabilities.TRANSPORT_CELLULAR, "cellular")
+    }
+
+    private fun unregisterMultihomeNetworks() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        wifiRequestCb?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
+        cellRequestCb?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
+        wifiRequestCb = null
+        cellRequestCb = null
+        boundNetworks.clear()
+    }
+
     private suspend fun stopTunnel() {
         isRunning = false
         pollJob?.cancel()
         pollJob = null
         unregisterNetworkCallback()
+        unregisterMultihomeNetworks()
+        stopBindSocketServer()
         runCatching {
             CoreProcessManager.ensureStarted(this).disconnect()
         }
@@ -265,6 +417,8 @@ class RillVpnService : VpnService() {
         isRunning = false
         pollJob?.cancel()
         unregisterNetworkCallback()
+        unregisterMultihomeNetworks()
+        stopBindSocketServer()
         runCatching { tunPfd?.close() }
         tunPfd = null
         serviceScope.cancel()

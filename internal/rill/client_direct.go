@@ -13,8 +13,10 @@ func (c *Client) Start(parent context.Context) error {
 		parent = context.Background()
 	}
 	c.Options.normalize()
-	if err := bindInterface(&c.dialer, c.Options.Interface); err != nil {
-		return err
+	if ifaces := c.effectiveInterfaces(); len(ifaces) == 1 && c.BindSocketFunc == nil {
+		if err := bindInterface(&c.dialer, ifaces[0]); err != nil {
+			return err
+		}
 	}
 	c.dialer.Timeout = 6 * time.Second
 

@@ -34,6 +34,16 @@ object CoreProcessManager {
     @Volatile
     private var tunSocketPath: String = ""
 
+    @Volatile
+    private var bindSocketAbstractName: String = ""
+
+    fun bindSocketName(): String {
+        if (bindSocketAbstractName.isBlank()) {
+            bindSocketAbstractName = "rill-bind-${android.os.Process.myPid()}"
+        }
+        return bindSocketAbstractName
+    }
+
     suspend fun ensureStarted(context: Context): CoreApiClient = mutex.withLock {
         val existing = apiClient
         val proc = process
@@ -57,10 +67,12 @@ object CoreProcessManager {
         tunSock.delete()
 
         val bootstrapDns = resolveSystemDnsServers(appCtx)
+        val bindSockArg = "@" + bindSocketName()
         val cmd = listOf(
             bin.absolutePath,
             "-ctrl", "127.0.0.1:0",
             "-tun-sock", tunSock.absolutePath,
+            "-bind-sock", bindSockArg,
             "-ready-file", readyFile.absolutePath,
             "-bootstrap-dns", bootstrapDns,
         )

@@ -39,9 +39,13 @@ type Server struct {
 	Peers        *MultiIdentity  // Optional multi-user isolated key ring (falls back to Identity)
 	Options      SessionOptions
 	Fixture      bool
-	OriginBuffer int
-	OriginFamily int
-	FallbackAddr string          // Optional UDP fallback target (e.g. real HTTP/3 site or local Caddy/Nginx)
+	OriginBuffer    int
+	OriginFamily    int
+	FallbackAddr    string            // Optional UDP fallback target (e.g. real HTTP/3 site or local Caddy/Nginx)
+	TLS             TLSServerConfig   // Optional genuine CA PEM / built-in ACME TLS 1.3 certificate config
+	WebFallback     WebFallbackConfig // Legitimate HTTP/3 & HTTP/2 fallback site served to unauthenticated probes
+	MasquePath      string            // Optional explicit HTTP/3 MASQUE / HTTP/2 HTTPT secret path
+	AllowLegacyAuth bool              // Allow legacy raw RL3Q/RL3T auth alongside HTTP/3 MASQUE / HTTP/2 HTTPT
 
 	// Custom dialer hook (mainly for testing); defaults to Server.dialOrigin.
 	DialFunc func(ctx context.Context, addr string) (net.Conn, error)
@@ -59,8 +63,24 @@ type Server struct {
 	cancel         context.CancelFunc
 	closed         bool
 	fallback       atomic.Pointer[FallbackRelay]
+	certMu         sync.Mutex
+	certProv       *certProvider
 	quicListeners  []*quic.Listener
 	quicTransports []*quic.Transport
+}
+
+func (s *Server) getCertProvider() (*certProvider, error) {
+	s.certMu.Lock()
+	defer s.certMu.Unlock()
+	if s.certProv != nil {
+		return s.certProv, nil
+	}
+	cp, err := newCertProvider(s.TLS, s.primaryIdentity(), s.Options.MimicServerName)
+	if err != nil {
+		return nil, err
+	}
+	s.certProv = cp
+	return cp, nil
 }
 
 func (s *Server) peerRegistry() *MultiIdentity {
@@ -104,7 +124,11 @@ func (s *Server) cancelRuntime() {
 // 标准 QUIC 和 TCP 共用准入逻辑。创建不占用序号，加入成功后挂接或响应失败也不退回序号。
 func (s *Server) admitStdSession(req stdAuthReq) (*Session, uint32) {
 	if !req.isJoin() {
-		sess := s.spawnSession(randomUint64(), nil, req.clientKey, CoverStdQUIC, int(req.Lanes))
+		cm := CoverStdQUIC
+		if s.Options.Cover.IsMasque() || s.useMasqueQUIC() {
+			cm = CoverMasque
+		}
+		sess := s.spawnSession(randomUint64(), nil, req.clientKey, cm, int(req.Lanes))
 		if sess == nil {
 			return nil, 0
 		}

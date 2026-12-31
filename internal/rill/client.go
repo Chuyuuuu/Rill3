@@ -49,22 +49,27 @@ func ParsePortSpec(spec string) ([]uint16, error) {
 // mixed-port) proxy backed by a persistent multi-lane Rill v2/v3 tunnel (UDP + optional REALITY TCP).
 type Client struct {
 	Identity    *Identity
-	Server      string // host:port (primary IPv4 or IPv6 UDP server address)
-	Alternate   string // optional second-family host:port for simultaneous IPv4+IPv6 dual-stack lanes
-	RealityAddr string // optional genuine kernel TLS 1.3 REALITY TCP endpoint (UDP-block survival / cross-protocol agg)
-	TCPMode     string // "off", "auto" (default), or "always" when RealityAddr is set
+	Server      string          // host:port (primary IPv4 or IPv6 UDP server address)
+	Alternate   string          // optional second-family host:port for simultaneous IPv4+IPv6 dual-stack lanes
+	RealityAddr string          // optional genuine kernel TLS 1.3 REALITY / HTTP2 TCP endpoint
+	Entries     []EntryEndpoint // optional multi-entry edge endpoints (distinct ASNs/IPs -> shared Rill Core)
+	TCPMode     string          // "off", "auto" (default), or "always" when RealityAddr/Entry.Reality is set
 	Options     SessionOptions
 	Mixed       bool // when true, auto-detect SOCKS5 and HTTP/HTTPS on the same listener port
 	AllowLAN    bool // when true, permit binding non-loopback listen addresses
 
-	dialer      net.Dialer
-	ctx         context.Context
-	cancel      context.CancelFunc
-	closed      bool
-	mu          sync.Mutex
-	session     *Session
-	dialing     *clientDial
-	laneDialSeq atomic.Uint32
+	// Optional platform socket-binding hook (e.g. Android VpnService Network.bindSocket via SCM_RIGHTS).
+	BindSocketFunc func(iface string, network string, fd uintptr) error
+
+	dialer        net.Dialer
+	ctx           context.Context
+	cancel        context.CancelFunc
+	closed        bool
+	mu            sync.Mutex
+	session       *Session
+	dialing       *clientDial
+	dynInterfaces []string
+	laneDialSeq   atomic.Uint32
 
 	// Active SOCKS5 UDP ASSOCIATE local relays keyed by flowID.
 	udpMu    sync.RWMutex
@@ -91,8 +96,10 @@ func (c *Client) Serve(l net.Listener) error {
 		return errors.New("proxy listener must be loopback unless AllowLAN is set")
 	}
 	c.Options.normalize()
-	if err := bindInterface(&c.dialer, c.Options.Interface); err != nil {
-		return err
+	if ifaces := c.effectiveInterfaces(); len(ifaces) == 1 && c.BindSocketFunc == nil {
+		if err := bindInterface(&c.dialer, ifaces[0]); err != nil {
+			return err
+		}
 	}
 	c.dialer.Timeout = 6 * time.Second
 	c.mu.Lock()
@@ -278,21 +285,25 @@ func (c *Client) getSession() (*Session, error) {
 }
 
 func (c *Client) handshakeSession() (*Session, error) {
-	// Standalone REALITY TCP mode when no UDP server is configured.
-	if c.Server == "" && c.RealityAddr != "" {
+	hasUDP := len(c.buildUDPDialCandidates(0, 0)) > 0
+	hasTCP := len(c.buildTCPDialCandidates(c.RealityAddr, 0)) > 0
+
+	// Standalone REALITY / HTTP2 TCP mode when no UDP server is configured.
+	if !hasUDP && hasTCP {
 		return c.DialRealitySession(c.RealityAddr)
 	}
 
-	// Standard RFC 9000/9001/9221 quic-go + Go crypto/tls TLS 1.3 (X25519MLKEM768) stack.
+	// Standard RFC 9000/9001/9221 quic-go + Go crypto/tls TLS 1.3 (X25519MLKEM768) stack
+	// (including HTTP/3 MASQUE + HTTP/2 HTTPT).
 	if c.Options.Cover.IsStandardQUIC() {
-		hasTCPFallback := c.RealityAddr != "" && !strings.EqualFold(c.TCPMode, "off")
+		hasTCPFallback := hasTCP && !strings.EqualFold(c.TCPMode, "off")
 		attempts := 6
 		attemptTimeout := 4 * time.Second
 		if hasTCPFallback {
 			// Bound total QUIC wait to ~4s when TLS TCP fallback is configured (accounting for
 			// dual-stack Server+Alternate dialing inside each attempt) so high-RTT QUIC nodes
-			// complete handshakes cleanly while still leaving headroom for REALITY TCP takeover.
-			if c.Alternate != "" {
+			// complete handshakes cleanly while still leaving headroom for TCP rail takeover.
+			if c.Alternate != "" || len(c.Entries) > 1 {
 				attempts = 1
 				attemptTimeout = 2 * time.Second
 			} else {
@@ -497,7 +508,7 @@ func (c *Client) handshakeSession() (*Session, error) {
 }
 
 func (c *Client) maybeStartRealityRail(sess *Session) {
-	if sess == nil || c.RealityAddr == "" || strings.EqualFold(c.TCPMode, "off") {
+	if sess == nil || len(c.buildTCPDialCandidates(c.RealityAddr, 0)) == 0 || strings.EqualFold(c.TCPMode, "off") {
 		return
 	}
 	if strings.EqualFold(c.TCPMode, "always") {

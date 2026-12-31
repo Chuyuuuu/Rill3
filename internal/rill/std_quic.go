@@ -230,15 +230,25 @@ func verifyStdAuthReq(
 	exportFn func(label string, context []byte, length int) ([]byte, error),
 	raw []byte,
 ) (stdAuthReq, error) {
+	req, _, err := verifyStdAuthReqWithPeer(magic, peers, exportFn, raw)
+	return req, err
+}
+
+func verifyStdAuthReqWithPeer(
+	magic [4]byte,
+	peers *MultiIdentity,
+	exportFn func(label string, context []byte, length int) ([]byte, error),
+	raw []byte,
+) (stdAuthReq, *PeerIdentity, error) {
 	var req stdAuthReq
 	if len(raw) != stdAuthReqLen || peers == nil {
-		return req, errCrypto
+		return req, nil, errCrypto
 	}
 	if raw[0] != magic[0] || raw[1] != magic[1] || raw[2] != magic[2] || raw[3] != magic[3] {
-		return req, errCrypto
+		return req, nil, errCrypto
 	}
 	if raw[4] != stdAuthVersion {
-		return req, errVersion
+		return req, nil, errVersion
 	}
 	req.Version = raw[4]
 	req.Flags = raw[5]
@@ -262,10 +272,10 @@ func verifyStdAuthReq(
 		key := clientPublicKey(p.ID.PeerPub)
 		if ed25519.Verify(key[:], msg[:], sig) {
 			req.clientKey = key
-			return req, nil
+			return req, p, nil
 		}
 	}
-	return req, errCrypto
+	return req, nil, errCrypto
 }
 
 func encodeStdAuthResp(status, flags byte, sessionID uint64, laneID uint32) [stdAuthRespLen]byte {
@@ -378,6 +388,7 @@ type quicLanePump struct {
 	conn      *quic.Conn
 	transport *quic.Transport // non-nil for client-owned per-lane transport
 	udpSock   *net.UDPConn    // non-nil for client-owned per-lane socket
+	h3IO      h3DatagramIO    // non-nil for RFC 9297 HTTP/3 MASQUE datagram streams
 	lane      *laneState
 	sess      *Session
 	cubicMode bool
@@ -388,10 +399,15 @@ type quicLanePump struct {
 }
 
 func newQuicLanePump(conn *quic.Conn, tr *quic.Transport, sock *net.UDPConn, sess *Session, lane *laneState, cubicMode bool) *quicLanePump {
+	return newH3LanePump(conn, tr, sock, nil, sess, lane, cubicMode)
+}
+
+func newH3LanePump(conn *quic.Conn, tr *quic.Transport, sock *net.UDPConn, h3IO h3DatagramIO, sess *Session, lane *laneState, cubicMode bool) *quicLanePump {
 	p := &quicLanePump{
 		conn:      conn,
 		transport: tr,
 		udpSock:   sock,
+		h3IO:      h3IO,
 		lane:      lane,
 		sess:      sess,
 		cubicMode: cubicMode,
@@ -401,6 +417,20 @@ func newQuicLanePump(conn *quic.Conn, tr *quic.Transport, sock *net.UDPConn, ses
 		p.txCh = make(chan quicTxBatch, stdQUICTxBatchCap)
 	}
 	return p
+}
+
+func (p *quicLanePump) sendRawDatagram(b []byte) error {
+	if p.h3IO != nil {
+		return p.h3IO.SendDatagram(b)
+	}
+	return p.conn.SendDatagram(b)
+}
+
+func (p *quicLanePump) recvRawDatagram(ctx context.Context) ([]byte, error) {
+	if p.h3IO != nil {
+		return p.h3IO.ReceiveDatagram(ctx)
+	}
+	return p.conn.ReceiveDatagram(ctx)
 }
 
 func (p *quicLanePump) start() {
@@ -427,7 +457,7 @@ func (p *quicLanePump) probeCubicMTU() {
 		}
 		// Trigger a zero-wire-cost payload limit query via DatagramTooLargeError (never sent on wire).
 		var probe [stdQUICMaxMTU + 64]byte
-		err := p.conn.SendDatagram(probe[:])
+		err := p.sendRawDatagram(probe[:])
 		var tooLarge *quic.DatagramTooLargeError
 		if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
 			liveMTU := int(tooLarge.MaxDatagramPayloadSize) + 40
@@ -480,7 +510,7 @@ func (p *quicLanePump) sendBatch(pkts []TxPacket) error {
 			if len(pkt) == 0 || len(pkt) > MaxWireDatagram {
 				continue
 			}
-			if err := p.conn.SendDatagram(pkt); err != nil {
+			if err := p.sendRawDatagram(pkt); err != nil {
 				var tooLarge *quic.DatagramTooLargeError
 				if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
 					safeMTU := int(tooLarge.MaxDatagramPayloadSize) + StdQUICWireOverhead - StdPlainHdrLen
@@ -542,7 +572,7 @@ func (p *quicLanePump) txLoop() {
 			wasFull := len(p.txCh) >= 2
 			for i := 0; i < batch.n; i++ {
 				item := batch.items[i]
-				err := p.conn.SendDatagram(item.buf[:item.n])
+				err := p.sendRawDatagram(item.buf[:item.n])
 				putWireBuf(item.buf)
 				if err != nil {
 					var tooLarge *quic.DatagramTooLargeError
@@ -594,7 +624,7 @@ func (p *quicLanePump) rxLoop() {
 	}()
 	ctx := p.sess.Context()
 	for {
-		data, err := p.conn.ReceiveDatagram(ctx)
+		data, err := p.recvRawDatagram(ctx)
 		if err != nil {
 			return
 		}
@@ -808,10 +838,14 @@ func (s *Server) serveStdQUIC(sockets ...*net.UDPConn) error {
 	}
 	cubicMode := strings.EqualFold(s.Options.QuicCC, "cubic")
 	maybeDisableUnusedQuicECN(s.Options.QuicCC)
-	baseTLSConf, err := buildQUICServerTLSConfig(id, s.Options.MimicServerName)
+	cp, err := s.getCertProvider()
 	if err != nil {
 		return fmt.Errorf("build server TLS config: %w", err)
 	}
+	if err := cp.StartACMEHTTP(s.ctx); err != nil {
+		return err
+	}
+	baseTLSConf := cp.buildQUICTLSConfig()
 	tlsConf := baseTLSConf.Clone()
 	quicConf := defaultStdQUICConfig()
 	if !cubicMode {
@@ -828,6 +862,10 @@ func (s *Server) serveStdQUIC(sockets ...*net.UDPConn) error {
 			}
 			return nil
 		}
+	}
+	var masqueSrv *masqueQUICServer
+	if s.useMasqueQUIC() {
+		masqueSrv = newMasqueQUICServer(s)
 	}
 
 	s.lifeMu.Lock()
@@ -906,7 +944,11 @@ func (s *Server) serveStdQUIC(sockets ...*net.UDPConn) error {
 				if aerr != nil {
 					return
 				}
-				go s.handleStdQUICConn(ctx, conn, e.mux, e.isV6)
+				if masqueSrv != nil {
+					go masqueSrv.serveConn(ctx, conn, e.mux, e.isV6, 0)
+				} else {
+					go s.handleStdQUICConn(ctx, conn, e.mux, e.isV6)
+				}
 			}
 		}(ent)
 	}
@@ -929,6 +971,11 @@ func (s *Server) handleStdQUICConn(ctx context.Context, conn *quic.Conn, mux *st
 		_ = conn.CloseWithError(h3ErrNoError, "")
 		return
 	}
+	s.handleStdQUICAuthStream(ctx, conn, str, mux, sockIsV6, qcc, 0)
+}
+
+func (s *Server) handleStdQUICAuthStream(ctx context.Context, conn *quic.Conn, str *quic.Stream, mux *stdQUICMuxConn, sockIsV6 bool, qcc *rillQuicCC, entryID uint16) {
+	cubicMode := strings.EqualFold(s.Options.QuicCC, "cubic")
 	_ = str.SetDeadline(time.Now().Add(5 * time.Second))
 
 	var raw [stdAuthReqLen]byte
@@ -979,6 +1026,16 @@ func (s *Server) handleStdQUICConn(ctx context.Context, conn *quic.Conn, mux *st
 			isV6 = true
 		} else {
 			isV6 = false
+		}
+	}
+	if entryID == 0 {
+		if ep, ok := conn.RemoteAddr().(interface {
+			EntryID() uint16
+			ClientAddrPort() netip.AddrPort
+		}); ok {
+			entryID = ep.EntryID()
+			remoteAP = ep.ClientAddrPort()
+			isV6 = remoteAP.Addr().Unmap().Is6()
 		}
 	}
 
@@ -1057,7 +1114,7 @@ func (s *Server) handleStdQUICConn(ctx context.Context, conn *quic.Conn, mux *st
 						})
 					}
 
-					lane := sess.AddFastQUICLane(laneID, laneToken, mux.UDPConn, remoteAP, isV6, mux.caps, fc, laneJoining, fastClose)
+					lane := sess.AddFastQUICLaneWithEntry(laneID, laneToken, mux.UDPConn, remoteAP, isV6, entryID, 0, mux.caps, fc, laneJoining, fastClose)
 					if lane == nil {
 						mux.UnregisterFastEntry(serverDCID, fastEntry)
 						mux.forgetPeerLocalIP(remoteAP)
@@ -1111,7 +1168,7 @@ func (s *Server) handleStdQUICConn(ctx context.Context, conn *quic.Conn, mux *st
 
 	// Fallback / -quic-cc cubic: keep 1-RTT data on standard quic-go RFC 9221 DATAGRAM pump.
 	pump := newQuicLanePump(conn, nil, nil, sess, nil, cubicMode)
-	lane := sess.AddStdQUICLane(laneID, laneToken, remoteAP, isV6, stdQUICInitialMTU, pump.send, pump.sendBatch, pump.canSend, pump.close)
+	lane := sess.AddStdQUICLaneWithEntry(laneID, laneToken, remoteAP, isV6, entryID, 0, stdQUICInitialMTU, pump.send, pump.sendBatch, pump.canSend, pump.close)
 	if lane == nil {
 		pump.close()
 		_ = str.Close()
@@ -1152,27 +1209,11 @@ func (s *Server) handleStdQUICConn(ctx context.Context, conn *quic.Conn, mux *st
 // --- Client-Side Standard quic-go + TLS 1.3 Dialer & Sibling Lane Join ---
 
 func (c *Client) listenClientQUICSocket(isV6 bool) (*net.UDPConn, error) {
-	network := "udp4"
-	bindAddr := "0.0.0.0:0"
-	if isV6 {
-		network = "udp6"
-		bindAddr = "[::]:0"
-	}
-	lc := net.ListenConfig{}
-	if c.Options.Interface != "" {
-		d := net.Dialer{}
-		if err := bindInterface(&d, c.Options.Interface); err != nil {
-			return nil, err
-		}
-		lc.Control = d.Control
-	}
-	pc, err := lc.ListenPacket(c.ctx, network, bindAddr)
-	if err != nil {
-		return nil, err
-	}
-	u := pc.(*net.UDPConn)
-	tuneStdQUICSocket(u)
-	return u, nil
+	return c.listenClientQUICSocketForIface(isV6, c.Options.Interface)
+}
+
+func (c *Client) listenClientQUICSocketForIface(isV6 bool, ifaceName string) (*net.UDPConn, error) {
+	return c.listenUDPBoundToIface(isV6, ifaceName)
 }
 
 func (c *Client) pickTargetEndpoint(preferFamily int, attempt int) (primary, fallback string) {
@@ -1204,7 +1245,26 @@ func (c *Client) dialStdQUICConn(
 	laneID uint32,
 	joinSeq uint64,
 	timeout time.Duration,
-) (resp stdAuthResp, conn *quic.Conn, tr *quic.Transport, sock *net.UDPConn, qcc *rillQuicCC, fastFC *fastQUICCrypto, caps SocketCaps, isV6 bool, remote netip.AddrPort, hsRTT time.Duration, err error) {
+) (resp stdAuthResp, conn *quic.Conn, tr *quic.Transport, sock *net.UDPConn, h3IO h3DatagramIO, qcc *rillQuicCC, fastFC *fastQUICCrypto, caps SocketCaps, isV6 bool, remote netip.AddrPort, hsRTT time.Duration, err error) {
+	return c.dialStdQUICConnWithTarget(parentCtx, endpoint, "", "", c.Options.Interface, portOverride, flags, sessionID, laneID, joinSeq, timeout)
+}
+
+func (c *Client) dialStdQUICConnWithTarget(
+	parentCtx context.Context,
+	endpoint string,
+	sniOverride string,
+	masquePathOverride string,
+	ifaceName string,
+	portOverride uint16,
+	flags byte,
+	sessionID uint64,
+	laneID uint32,
+	joinSeq uint64,
+	timeout time.Duration,
+) (resp stdAuthResp, conn *quic.Conn, tr *quic.Transport, sock *net.UDPConn, h3IO h3DatagramIO, qcc *rillQuicCC, fastFC *fastQUICCrypto, caps SocketCaps, isV6 bool, remote netip.AddrPort, hsRTT time.Duration, err error) {
+	if c.Options.Cover.IsMasque() {
+		return c.dialMasqueQUICConn(parentCtx, endpoint, sniOverride, masquePathOverride, ifaceName, portOverride, flags, sessionID, laneID, joinSeq, timeout)
+	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -1214,7 +1274,7 @@ func (c *Client) dialStdQUICConn(
 	}
 	cubicMode := strings.EqualFold(c.Options.QuicCC, "cubic")
 	maybeDisableUnusedQuicECN(c.Options.QuicCC)
-	sock, err = c.listenClientQUICSocket(isV6)
+	sock, err = c.listenClientQUICSocketForIface(isV6, ifaceName)
 	if err != nil {
 		return
 	}
@@ -1224,7 +1284,11 @@ func (c *Client) dialStdQUICConn(
 		cidLen = stdFast1RTTCIDLen
 	}
 	tr = &quic.Transport{Conn: mux, ConnectionIDLength: cidLen}
-	tlsConf := buildQUICClientTLSConfig(c.Identity, c.Options.MimicServerName)
+	sni := strings.TrimSpace(sniOverride)
+	if sni == "" {
+		sni = c.Options.MimicServerName
+	}
+	tlsConf := buildQUICClientTLSConfig(c.Identity, sni)
 	quicConf := defaultStdQUICConfig()
 	var cliMeta *stdQUICConnMeta
 	if !cubicMode {
@@ -1377,10 +1441,13 @@ func (c *Client) attachClientStdQUICLane(
 	conn *quic.Conn,
 	tr *quic.Transport,
 	sock *net.UDPConn,
+	h3IO h3DatagramIO,
 	qcc *rillQuicCC,
 	fastFC *fastQUICCrypto,
 	caps SocketCaps,
 	isV6 bool,
+	entryID uint16,
+	ifaceID uint16,
 	remote netip.AddrPort,
 	hsRTT time.Duration,
 ) *laneState {
@@ -1408,7 +1475,7 @@ func (c *Client) attachClientStdQUICLane(
 				_ = sock.Close()
 			})
 		}
-		lane := sess.AddFastQUICLane(laneID, randomUint64(), sock, remote, isV6, caps, fastFC, laneActive, fastClose)
+		lane := sess.AddFastQUICLaneWithEntry(laneID, randomUint64(), sock, remote, isV6, entryID, ifaceID, caps, fastFC, laneActive, fastClose)
 		if lane == nil {
 			fastClose()
 			return nil
@@ -1418,8 +1485,8 @@ func (c *Client) attachClientStdQUICLane(
 		sess.enqueueConfirmPing(lane.id)
 		return lane
 	}
-	pump := newQuicLanePump(conn, tr, sock, sess, nil, qcc == nil)
-	lane := sess.AddStdQUICLane(laneID, randomUint64(), remote, isV6, stdQUICInitialMTU, pump.send, pump.sendBatch, pump.canSend, pump.close)
+	pump := newH3LanePump(conn, tr, sock, h3IO, sess, nil, qcc == nil)
+	lane := sess.AddStdQUICLaneWithEntry(laneID, randomUint64(), remote, isV6, entryID, ifaceID, stdQUICInitialMTU, pump.send, pump.sendBatch, pump.canSend, pump.close)
 	if lane == nil {
 		pump.close()
 		return nil
@@ -1461,30 +1528,58 @@ func (c *Client) handshakeStdQUIC(maxAttempts int, attemptTimeout time.Duration)
 		if n := len(c.Options.ServerPorts); n > 0 {
 			port = c.Options.ServerPorts[int(randomUint32()%uint32(n))]
 		}
-		primary, fallback := c.pickTargetEndpoint(0, attempt)
-		resp, conn, tr, sock, qcc, fastFC, caps, isV6, remote, hsRTT, err := c.dialStdQUICConn(c.ctx, primary, port, 0, 0, 1, 1, attemptTimeout)
-		if err != nil && fallback != "" {
-			resp, conn, tr, sock, qcc, fastFC, caps, isV6, remote, hsRTT, err = c.dialStdQUICConn(c.ctx, fallback, port, 0, 0, 1, 1, attemptTimeout)
+		cands := c.buildUDPDialCandidates(0, attempt)
+		if len(cands) == 0 {
+			return nil, errors.New("rill: no UDP entry endpoints configured")
 		}
-		if err != nil {
-			lastErr = err
+		var (
+			picked  laneDialTarget
+			resp    stdAuthResp
+			conn    *quic.Conn
+			tr      *quic.Transport
+			sock    *net.UDPConn
+			h3IO    h3DatagramIO
+			qcc     *rillQuicCC
+			fastFC  *fastQUICCrypto
+			caps    SocketCaps
+			isV6    bool
+			remote  netip.AddrPort
+			hsRTT   time.Duration
+			dialErr error
+		)
+		for _, cand := range cands {
+			resp, conn, tr, sock, h3IO, qcc, fastFC, caps, isV6, remote, hsRTT, dialErr = c.dialStdQUICConnWithTarget(
+				c.ctx, cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, port, 0, 0, 1, 1, attemptTimeout,
+			)
+			if dialErr == nil {
+				picked = cand
+				break
+			}
+			lastErr = dialErr
+		}
+		if dialErr != nil {
 			continue
 		}
 
 		opts := c.Options
-		opts.Cover = CoverStdQUIC
-		opts.HasAlternate = c.Alternate != ""
-		if len(opts.ServerPorts) == 0 {
+		if !opts.Cover.IsMasque() {
+			opts.Cover = CoverStdQUIC
+		}
+		opts.HasAlternate = c.Alternate != "" || len(c.effectiveEntries()) > 1 || len(c.effectiveInterfaces()) > 1
+		if len(opts.ServerPorts) == 0 && len(c.effectiveEntries()) <= 1 {
 			opts.ServerPorts = []uint16{remote.Port()}
 		}
 		sess := NewPlainSession(c.ctx, false, resp.SessionID, opts)
 		sess.dialClientQUIC = c.makeClientQUICDialer(sess)
 		sess.onDatagram = c.dispatchServerDatagram
 
-		if c.attachClientStdQUICLane(sess, resp.LaneID, conn, tr, sock, qcc, fastFC, caps, isV6, remote, hsRTT) == nil {
+		if c.attachClientStdQUICLane(sess, resp.LaneID, conn, tr, sock, h3IO, qcc, fastFC, caps, isV6, picked.entryID, picked.ifaceID, remote, hsRTT) == nil {
 			sess.Close()
 			return nil, errSessionClosed
 		}
+		// Advance laneDialSeq past the initial lane's (entry, interface) slot so sibling lanes
+		// spread evenly across all configured Entries & Interfaces (e.g., 2+2 across Wi-Fi & 5G).
+		c.laneDialSeq.Store(uint32(attempt + 1))
 		sess.Start()
 		sess.SpawnClientSiblingLanes()
 		return sess, nil
@@ -1497,17 +1592,41 @@ func (c *Client) handshakeStdQUIC(maxAttempts int, attemptTimeout time.Duration)
 
 func (c *Client) makeClientQUICDialer(sess *Session) func(port uint16, preferFamily int, laneID uint32, joinSeq uint64) (*laneState, error) {
 	return func(port uint16, preferFamily int, laneID uint32, joinSeq uint64) (*laneState, error) {
-		primary, fallback := c.pickTargetEndpoint(preferFamily, -1)
-		resp, conn, tr, sock, qcc, fastFC, caps, isV6, remote, hsRTT, err := c.dialStdQUICConn(
-			sess.Context(), primary, port, stdAuthFlagPathJoin, sess.sessionID, laneID, joinSeq, 4*time.Second,
-		)
-		if err != nil && fallback != "" {
-			resp, conn, tr, sock, qcc, fastFC, caps, isV6, remote, hsRTT, err = c.dialStdQUICConn(
-				sess.Context(), fallback, port, stdAuthFlagPathJoin, sess.sessionID, laneID, joinSeq, 4*time.Second,
-			)
+		cands := c.buildUDPDialCandidates(preferFamily, -1)
+		if len(cands) == 0 {
+			return nil, errors.New("rill: no UDP entry endpoints configured")
 		}
-		if err != nil {
-			return nil, err
+		// Never override distinct entry ports when multiple Entries have their own ports.
+		dialPort := port
+		if len(c.effectiveEntries()) > 1 {
+			dialPort = 0
+		}
+		var (
+			picked  laneDialTarget
+			resp    stdAuthResp
+			conn    *quic.Conn
+			tr      *quic.Transport
+			sock    *net.UDPConn
+			h3IO    h3DatagramIO
+			qcc     *rillQuicCC
+			fastFC  *fastQUICCrypto
+			caps    SocketCaps
+			isV6    bool
+			remote  netip.AddrPort
+			hsRTT   time.Duration
+			dialErr error
+		)
+		for _, cand := range cands {
+			resp, conn, tr, sock, h3IO, qcc, fastFC, caps, isV6, remote, hsRTT, dialErr = c.dialStdQUICConnWithTarget(
+				sess.Context(), cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, dialPort, stdAuthFlagPathJoin, sess.sessionID, laneID, joinSeq, 4*time.Second,
+			)
+			if dialErr == nil {
+				picked = cand
+				break
+			}
+		}
+		if dialErr != nil {
+			return nil, dialErr
 		}
 		if resp.SessionID != sess.sessionID {
 			if conn != nil {
@@ -1521,7 +1640,7 @@ func (c *Client) makeClientQUICDialer(sess *Session) func(port uint16, preferFam
 			}
 			return nil, errCrypto
 		}
-		lane := c.attachClientStdQUICLane(sess, resp.LaneID, conn, tr, sock, qcc, fastFC, caps, isV6, remote, hsRTT)
+		lane := c.attachClientStdQUICLane(sess, resp.LaneID, conn, tr, sock, h3IO, qcc, fastFC, caps, isV6, picked.entryID, picked.ifaceID, remote, hsRTT)
 		if lane == nil {
 			return nil, errSessionClosed
 		}

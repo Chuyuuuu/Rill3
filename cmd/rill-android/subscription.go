@@ -318,8 +318,8 @@ func parseImportPayload(raw, customName, userSalt string, allowBase64 bool) (par
 }
 
 func validateNodeConfig(cfg rill.ClientConfig) error {
-	if strings.TrimSpace(cfg.Server) == "" && strings.TrimSpace(cfg.Reality) == "" {
-		return errors.New("缺少服务器地址 (server 或 reality)")
+	if strings.TrimSpace(cfg.Server) == "" && strings.TrimSpace(cfg.Reality) == "" && len(cfg.Entries) == 0 {
+		return errors.New("缺少服务器地址 (server、reality 或 entries)")
 	}
 	if _, err := rill.BuildClientIdentity(cfg); err != nil {
 		return fmt.Errorf("身份密钥无效: %w", err)
@@ -331,6 +331,12 @@ func deriveNodeName(cfg rill.ClientConfig) string {
 	ep := cfg.Server
 	if ep == "" {
 		ep = cfg.Reality
+	}
+	if ep == "" && len(cfg.Entries) > 0 {
+		ep = cfg.Entries[0].Server
+		if ep == "" {
+			ep = cfg.Entries[0].Reality
+		}
 	}
 	if h, _, err := net.SplitHostPort(ep); err == nil && h != "" {
 		return h

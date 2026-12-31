@@ -108,10 +108,15 @@ type flagBag struct {
 	elastic        bool
 	fastOpen      bool
 	strictOpen    bool
-	rotate        time.Duration
-	iface         string
-	stats         bool
-	noUpdateCheck bool
+	rotate         time.Duration
+	iface          string
+	ifaces         string
+	entries        string
+	masquePath     string
+	caFile         string
+	tlsInsecure    bool
+	stats          bool
+	noUpdateCheck  bool
 }
 
 func registerFlags(fs *flag.FlagSet, b *flagBag) {
@@ -137,14 +142,19 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.Float64Var(&b.mbps, "mbps", 1000, "maximum aggregate UDP send rate in Mbps")
 	fs.Float64Var(&b.targetMbps, "target-mbps", 0, "optional Brutal-style floor bandwidth in Mbps (0 = pure adaptive)")
 	fs.StringVar(&b.cipher, "cipher", "auto", "cipher: auto, aes, or chacha")
-	fs.StringVar(&b.cover, "cover", "quic", "outer protocol stack: quic (standard RFC 9000/9001/9221 quic-go + TLS 1.3 ML-KEM-768), auto, webrtc, or raw (mimic accepted as alias)")
+	fs.StringVar(&b.cover, "cover", "quic", "outer protocol stack: quic, masque (HTTP/3 MASQUE + HTTP/2 HTTPT), auto, webrtc, or raw")
 	fs.StringVar(&b.stealth, "stealth", "standard", "traffic shaping level: off, standard, or high")
 	fs.StringVar(&b.handshakeSplit, "handshake-split", "auto", "phase-1 handshake anti-affinity split: auto, off, or bwr")
+	fs.StringVar(&b.entries, "entries", "", "comma-separated multi-entry edge endpoints (e.g. e1.example.com:443,e2.example.com:443)")
+	fs.StringVar(&b.masquePath, "masque-path", "", "optional explicit HTTP/3 MASQUE / HTTP/2 HTTPT secret URL path")
+	fs.StringVar(&b.caFile, "ca", "", "optional custom root CA PEM file for -cover masque TLS verification")
+	fs.BoolVar(&b.tlsInsecure, "tls-insecure", false, "skip X.509 CA verification in -cover masque (mutual Ed25519 pinning still enforced)")
 	fs.BoolVar(&b.elastic, "elastic", false, "elastic lazy lane scaling (1-2 lanes idle, scales on demand)")
 	fs.BoolVar(&b.fastOpen, "fast-open", false, "optimistically reply before upstream connect confirmation (0-RTT)")
 	fs.BoolVar(&b.strictOpen, "strict-open", false, "wait for upstream connect confirmation before proxy reply (default; overrides -fast-open)")
 	fs.DurationVar(&b.rotate, "rotate", 0, "optional proactive staggered lane rotation interval (e.g. 30s)")
-	fs.StringVar(&b.iface, "interface", "", "bind outbound UDP sockets to a specific network interface")
+	fs.StringVar(&b.iface, "interface", "", "bind outbound sockets to a specific network interface")
+	fs.StringVar(&b.ifaces, "interfaces", "", "comma-separated egress interfaces for multihoming (e.g. en0,pdp_ip0)")
 	fs.BoolVar(&b.stats, "stats", false, "print periodic transport stats")
 	fs.BoolVar(&b.noUpdateCheck, "no-update-check", false, "skip automatic GitHub Release update check on startup")
 }
@@ -322,8 +332,8 @@ func buildClientRunner(label string, cfg rill.ClientConfig) (net.Listener, *rill
 		if _, _, err := net.SplitHostPort(cfg.Server); err != nil {
 			log.Fatalf("[%s] invalid -server %q (expected host:port)", label, cfg.Server)
 		}
-	} else if cfg.Reality == "" {
-		log.Fatalf("[%s] missing -server or -reality (expected host:port)", label)
+	} else if cfg.Reality == "" && len(cfg.Entries) == 0 {
+		log.Fatalf("[%s] missing -server, -reality, or -entries (expected host:port)", label)
 	}
 	if cfg.Alternate != "" {
 		if _, _, err := net.SplitHostPort(cfg.Alternate); err != nil {
@@ -394,6 +404,7 @@ func buildClientRunner(label string, cfg rill.ClientConfig) (net.Listener, *rill
 		Server:      cfg.Server,
 		Alternate:   cfg.Alternate,
 		RealityAddr: cfg.Reality,
+		Entries:     cfg.Entries,
 		TCPMode:     cfg.TCPMode,
 		Mixed:       mixed,
 		AllowLAN:    cfg.AllowLAN,
@@ -411,8 +422,12 @@ func buildClientRunner(label string, cfg rill.ClientConfig) (net.Listener, *rill
 			FastOpen:        cfg.FastOpen && !cfg.StrictOpen,
 			RotateInterval:  rotateDur,
 			MimicServerName: cfg.SNI,
+			MasquePath:      cfg.MasquePath,
+			TLSInsecure:     cfg.TLSInsecure,
+			CAFile:          cfg.CAFile,
 			Stats:           cfg.Stats,
 			Interface:       cfg.Interface,
+			Interfaces:      cfg.Interfaces,
 			ServerPorts:     parsedPorts,
 		},
 	}
@@ -497,11 +512,22 @@ func runExport(args []string, asJSON bool) {
 		Cover:          b.cover,
 		Stealth:        b.stealth,
 		HandshakeSplit: b.handshakeSplit,
+		MasquePath:     b.masquePath,
+		CAFile:         b.caFile,
+		TLSInsecure:    b.tlsInsecure,
 		Elastic:        b.elastic,
-		FastOpen:    b.fastOpen && !b.strictOpen,
-		StrictOpen:  b.strictOpen,
-		Interface:   b.iface,
-		Stats:       b.stats,
+		FastOpen:       b.fastOpen && !b.strictOpen,
+		StrictOpen:     b.strictOpen,
+		Interface:      b.iface,
+		Interfaces:     rill.ParseInterfaceList(b.ifaces),
+		Stats:          b.stats,
+	}
+	if b.entries != "" {
+		entries, eerr := rill.ParseEntryList(b.entries)
+		if eerr != nil {
+			log.Fatal(eerr)
+		}
+		cfg.Entries = entries
 	}
 	if b.rotate > 0 {
 		cfg.Rotate = b.rotate.String()
@@ -593,6 +619,21 @@ func mergeConfig(dst *rill.ClientConfig, src rill.ClientConfig) {
 	if src.HandshakeSplit != "" {
 		dst.HandshakeSplit = src.HandshakeSplit
 	}
+	if len(src.Entries) > 0 {
+		dst.Entries = src.Entries
+	}
+	if len(src.Interfaces) > 0 {
+		dst.Interfaces = src.Interfaces
+	}
+	if src.MasquePath != "" {
+		dst.MasquePath = src.MasquePath
+	}
+	if src.CAFile != "" {
+		dst.CAFile = src.CAFile
+	}
+	if src.TLSInsecure {
+		dst.TLSInsecure = true
+	}
 	if src.Elastic {
 		dst.Elastic = true
 	}
@@ -669,6 +710,25 @@ func applyFlagOverrides(cfg *rill.ClientConfig, b *flagBag, set map[string]bool)
 	}
 	if set["handshake-split"] {
 		cfg.HandshakeSplit = b.handshakeSplit
+	}
+	if set["entries"] {
+		entries, eerr := rill.ParseEntryList(b.entries)
+		if eerr != nil {
+			log.Fatal(eerr)
+		}
+		cfg.Entries = entries
+	}
+	if set["interfaces"] {
+		cfg.Interfaces = rill.ParseInterfaceList(b.ifaces)
+	}
+	if set["masque-path"] {
+		cfg.MasquePath = b.masquePath
+	}
+	if set["ca"] {
+		cfg.CAFile = b.caFile
+	}
+	if set["tls-insecure"] {
+		cfg.TLSInsecure = b.tlsInsecure
 	}
 	if set["elastic"] {
 		cfg.Elastic = b.elastic

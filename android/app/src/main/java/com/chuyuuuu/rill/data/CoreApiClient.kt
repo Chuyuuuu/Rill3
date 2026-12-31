@@ -2,6 +2,7 @@ package com.chuyuuuu.rill.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -36,6 +37,7 @@ class CoreApiClient(
         config: NodeConfig,
         settings: AppSettings,
         directDns: String,
+        interfaces: List<String> = emptyList(),
     ): CoreStatus = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("node_name", nodeName)
@@ -45,6 +47,9 @@ class CoreApiClient(
             put("route_mode", settings.routeMode.wireValue)
             put("remote_dns", settings.remoteDns)
             put("direct_dns", directDns)
+            if (interfaces.isNotEmpty()) {
+                put("interfaces", JSONArray(interfaces))
+            }
         }
         val res = request("POST", "/api/connect", body, timeoutMs = 18000)
         CoreStatus.fromJson(res)
@@ -61,6 +66,14 @@ class CoreApiClient(
     suspend fun notifyNetworkChanged(bootstrapDns: String) = withContext(Dispatchers.IO) {
         val body = JSONObject().put("bootstrap_dns", bootstrapDns)
         request("POST", "/api/network-changed", body, timeoutMs = 4000)
+    }
+
+    suspend fun updateMultihome(interfaces: List<String>, bootstrapDns: String = "") = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("interfaces", JSONArray(interfaces))
+            if (bootstrapDns.isNotBlank()) put("bootstrap_dns", bootstrapDns)
+        }
+        request("POST", "/api/multihome", body, timeoutMs = 4000)
     }
 
     suspend fun clearLogs() = withContext(Dispatchers.IO) {

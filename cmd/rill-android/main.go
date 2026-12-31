@@ -81,6 +81,7 @@ func main() {
 
 	ctrlAddr := flag.String("ctrl", "127.0.0.1:0", "loopback HTTP control API listen address")
 	tunSock := flag.String("tun-sock", "", "Unix domain socket path for Android VpnService SCM_RIGHTS TUN fd handoff")
+	bindSock := flag.String("bind-sock", "", "Unix domain socket path for Android VpnService Network.bindSocket multihoming")
 	readyFile := flag.String("ready-file", "", "optional path to write JSON {addr, token, pid} once ready")
 	tokenFlag := flag.String("token", "", "optional shared auth token (auto-generated if empty)")
 	bootDNS := flag.String("bootstrap-dns", "", "comma-separated Android link DNS servers")
@@ -110,6 +111,7 @@ func main() {
 		}
 	}
 	eng := newAndroidEngine(ctx, tok, logs, firstDirectDNS)
+	eng.SetBindSocketPath(*bindSock)
 
 	if *tunSock != "" {
 		if _, err := startTunFDServer(ctx, *tunSock, eng); err != nil {

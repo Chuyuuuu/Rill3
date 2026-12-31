@@ -1,11 +1,18 @@
 package rill
 
 import (
+	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
 	"crypto/sha256"
 	"errors"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/metacubex/quic-go"
 )
 
 // RFC 9001 Section 5.2 QUIC v1 Initial salt (test-only wire inspector).
@@ -117,4 +124,140 @@ func testOpenQUICv1ClientInitial(raw, keyDCID []byte) ([]byte, error) {
 		nonce[11-i] ^= byte(pn >> (8 * i))
 	}
 	return aead.Open(nil, nonce[:], raw[hdr.pnPos+pnLen:hdr.end], aad)
+}
+
+type testCryptoChunk struct {
+	offset uint64
+	data   []byte
+}
+
+func testExtractQUICCryptoFrames(payload []byte) []testCryptoChunk {
+	var out []testCryptoChunk
+	for pos := 0; pos < len(payload); {
+		ft := payload[pos]
+		pos++
+		switch ft {
+		case 0x00, 0x01: // PADDING or PING
+			continue
+		case 0x06: // CRYPTO frame: offset(varint), length(varint), data
+			off, n1, ok1 := consumeQUICVarint(payload[pos:])
+			if !ok1 {
+				return out
+			}
+			pos += n1
+			ln, n2, ok2 := consumeQUICVarint(payload[pos:])
+			if !ok2 || pos+n2+int(ln) > len(payload) {
+				return out
+			}
+			pos += n2
+			out = append(out, testCryptoChunk{
+				offset: off,
+				data:   append([]byte(nil), payload[pos:pos+int(ln)]...),
+			})
+			pos += int(ln)
+		default:
+			return out
+		}
+	}
+	return out
+}
+
+// TestStdQUIC_InitialSNIScrambling_USENIX25 verifies at the wire packet level that
+// metacubex/quic-go's QUIC v1 Initial ClientHello scrambling (USENIX Security '25) is
+// active on Rill/4 dials: the SNI bytes are split out-of-order across multiple CRYPTO
+// frames so stateless line-rate Initial SNI inspectors cannot match the contiguous SNI,
+// while reassembling CRYPTO frames by offset recovers the full TLS 1.3 ClientHello.
+func TestStdQUIC_InitialSNIScrambling_USENIX25(t *testing.T) {
+	const testSNI = "sni-scramble-verify.rill.example"
+	cliID, srvID := testIdentities(t, "sni-scramble")
+
+	srvSock, err := listenUDPPlatform("udp4", "127.0.0.1:0", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvSock.Close()
+
+	srv := &Server{
+		Identity: srvID,
+		Options: SessionOptions{
+			Lanes:           1,
+			Cover:           CoverStdQUIC,
+			MimicServerName: testSNI,
+		},
+	}
+	go func() { _ = srv.Serve(srvSock) }()
+	defer srv.Close()
+
+	proxy := startUDPCaptureProxy(t, srvSock.LocalAddr().(*net.UDPAddr).Port, nil)
+
+	localSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localSock.Close()
+	tr := &quic.Transport{Conn: localSock}
+	defer tr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: proxy.Port()}, buildQUICClientTLSConfig(cliID, testSNI), defaultStdQUICConfig())
+	if err != nil {
+		t.Fatalf("QUIC dial failed: %v", err)
+	}
+	_ = conn.CloseWithError(0, "")
+
+	c2s, _ := proxy.snapshot()
+	var (
+		chunks       []testCryptoChunk
+		firstDCID    []byte
+		maxEnd       uint64
+		outOfOrder   bool
+		prevEnd      uint64
+		initPktCount int
+	)
+	for _, p := range c2s {
+		hdr, herr := testParseQUICv1InitialHeader(p.data)
+		if herr != nil {
+			continue
+		}
+		// RFC 9001 Section 5.2: client Initial keys are ALWAYS derived from the very first
+		// Client Initial DCID, even after subsequent Initial packets switch DCID to server SCID.
+		if firstDCID == nil {
+			firstDCID = append([]byte(nil), hdr.dcid...)
+		}
+		initPktCount++
+		plain, oerr := testOpenQUICv1ClientInitial(p.data, firstDCID)
+		if oerr != nil {
+			t.Fatalf("decrypt QUIC v1 client Initial failed: %v", oerr)
+		}
+		for _, ch := range testExtractQUICCryptoFrames(plain) {
+			if bytes.Contains(ch.data, []byte(testSNI)) {
+				t.Fatalf("SNI %q appeared contiguously inside a single QUIC Initial CRYPTO frame (offset=%d len=%d); USENIX'25 scrambling not active!",
+					testSNI, ch.offset, len(ch.data))
+			}
+			if ch.offset < prevEnd {
+				outOfOrder = true
+			}
+			if end := ch.offset + uint64(len(ch.data)); end > maxEnd {
+				maxEnd = end
+			}
+			prevEnd = ch.offset + uint64(len(ch.data))
+			chunks = append(chunks, ch)
+		}
+	}
+	if initPktCount == 0 || len(chunks) < 2 {
+		t.Fatalf("expected >=1 QUIC Initial packets with >=2 CRYPTO frames, got pkts=%d frames=%d", initPktCount, len(chunks))
+	}
+	if !outOfOrder {
+		t.Fatalf("expected out-of-order scrambled CRYPTO frame offsets across ClientHello SNI, got %+v", chunks)
+	}
+	reassembled := make([]byte, maxEnd)
+	for _, ch := range chunks {
+		copy(reassembled[ch.offset:], ch.data)
+	}
+	if !bytes.Contains(reassembled, []byte(testSNI)) {
+		t.Fatalf("reassembled ClientHello (%d bytes) did not contain SNI %q", len(reassembled), testSNI)
+	}
+	t.Logf("USENIX'25 QUIC Initial SNI scrambling verified on wire: initPkts=%d cryptoFrames=%d outOfOrder=%v reassembled=%dB",
+		initPktCount, len(chunks), outOfOrder, len(reassembled))
 }

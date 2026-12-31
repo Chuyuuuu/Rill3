@@ -3,12 +3,44 @@ package com.chuyuuuu.rill.data
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class EntryEndpointConfig(
+    val server: String = "",
+    val alternate: String = "",
+    val reality: String = "",
+    val sni: String = "",
+    val masquePath: String = "",
+    val iface: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        if (server.isNotBlank()) put("server", server)
+        if (alternate.isNotBlank()) put("alternate", alternate)
+        if (reality.isNotBlank()) put("reality", reality)
+        if (sni.isNotBlank()) put("sni", sni)
+        if (masquePath.isNotBlank()) put("masque_path", masquePath)
+        if (iface.isNotBlank()) put("interface", iface)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): EntryEndpointConfig = EntryEndpointConfig(
+            server = obj.optString("server", ""),
+            alternate = obj.optString("alternate", ""),
+            reality = obj.optString("reality", ""),
+            sni = obj.optString("sni", ""),
+            masquePath = obj.optString("masque_path", ""),
+            iface = obj.optString("interface", ""),
+        )
+    }
+}
+
 data class NodeConfig(
     val server: String = "",
     val alternate: String = "",
     val reality: String = "",
+    val entries: List<EntryEndpointConfig> = emptyList(),
     val tcpRail: String = "auto",
     val sni: String = "www.apple.com",
+    val masquePath: String = "",
+    val tlsInsecure: Boolean = false,
     val noRacing: Boolean = false,
     val clientKey: String = "",
     val serverPub: String = "",
@@ -21,19 +53,28 @@ data class NodeConfig(
     val cipher: String = "auto",
     val cover: String = "mimic",
     val stealth: String = "standard",
+    val handshakeSplit: String = "auto",
     val elastic: Boolean = false,
     val fastOpen: Boolean = false,
     val strictOpen: Boolean = false,
     val rotate: String = "",
+    val interfaces: List<String> = emptyList(),
 ) {
-    fun displayEndpoint(): String = server.ifBlank { reality }
+    fun displayEndpoint(): String = server.ifBlank { reality }.ifBlank { entries.firstOrNull()?.server.orEmpty() }
 
     fun toJson(): JSONObject = JSONObject().apply {
         if (server.isNotBlank()) put("server", server)
         if (alternate.isNotBlank()) put("alternate", alternate)
         if (reality.isNotBlank()) put("reality", reality)
+        if (entries.isNotEmpty()) {
+            val arr = JSONArray()
+            entries.forEach { arr.put(it.toJson()) }
+            put("entries", arr)
+        }
         if (tcpRail.isNotBlank() && tcpRail != "auto") put("tcp_rail", tcpRail)
         if (sni.isNotBlank()) put("sni", sni)
+        if (masquePath.isNotBlank()) put("masque_path", masquePath)
+        if (tlsInsecure) put("tls_insecure", true)
         if (noRacing) put("no_racing", true)
         if (clientKey.isNotBlank()) put("client_key", clientKey)
         if (serverPub.isNotBlank()) put("server_pub", serverPub)
@@ -46,36 +87,60 @@ data class NodeConfig(
         if (cipher.isNotBlank() && cipher != "auto") put("cipher", cipher)
         if (cover.isNotBlank()) put("cover", cover)
         if (stealth.isNotBlank() && stealth != "standard") put("stealth", stealth)
+        if (handshakeSplit.isNotBlank() && handshakeSplit != "auto") put("handshake_split", handshakeSplit)
         if (elastic) put("elastic", true)
         if (fastOpen) put("fast_open", true)
         if (strictOpen) put("strict_open", true)
         if (rotate.isNotBlank()) put("rotate", rotate)
+        if (interfaces.isNotEmpty()) put("interfaces", JSONArray(interfaces))
     }
 
     companion object {
-        fun fromJson(obj: JSONObject): NodeConfig = NodeConfig(
-            server = obj.optString("server", ""),
-            alternate = obj.optString("alternate", ""),
-            reality = obj.optString("reality", ""),
-            tcpRail = obj.optString("tcp_rail", "auto").ifBlank { "auto" },
-            sni = obj.optString("sni", "www.apple.com").ifBlank { "www.apple.com" },
-            noRacing = obj.optBoolean("no_racing", false),
-            clientKey = obj.optString("client_key", ""),
-            serverPub = obj.optString("server_pub", ""),
-            psk = obj.optString("psk", ""),
-            portRange = obj.optString("port_range", ""),
-            lanes = obj.optInt("lanes", 4).let { if (it <= 0) 4 else it },
-            initialMbps = obj.optDouble("initial_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-            maxMbps = obj.optDouble("max_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-            targetMbps = obj.optDouble("target_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-            cipher = obj.optString("cipher", "auto").ifBlank { "auto" },
-            cover = obj.optString("cover", "mimic").ifBlank { "mimic" },
-            stealth = obj.optString("stealth", "standard").ifBlank { "standard" },
-            elastic = obj.optBoolean("elastic", false),
-            fastOpen = obj.optBoolean("fast_open", false),
-            strictOpen = obj.optBoolean("strict_open", false),
-            rotate = obj.optString("rotate", ""),
-        )
+        fun fromJson(obj: JSONObject): NodeConfig {
+            val entriesList = buildList {
+                obj.optJSONArray("entries")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(EntryEndpointConfig.fromJson(it)) }
+                    }
+                }
+            }
+            val ifacesList = buildList {
+                obj.optJSONArray("interfaces")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotBlank()) add(s)
+                    }
+                }
+            }
+            return NodeConfig(
+                server = obj.optString("server", ""),
+                alternate = obj.optString("alternate", ""),
+                reality = obj.optString("reality", ""),
+                entries = entriesList,
+                tcpRail = obj.optString("tcp_rail", "auto").ifBlank { "auto" },
+                sni = obj.optString("sni", "www.apple.com").ifBlank { "www.apple.com" },
+                masquePath = obj.optString("masque_path", ""),
+                tlsInsecure = obj.optBoolean("tls_insecure", false),
+                noRacing = obj.optBoolean("no_racing", false),
+                clientKey = obj.optString("client_key", ""),
+                serverPub = obj.optString("server_pub", ""),
+                psk = obj.optString("psk", ""),
+                portRange = obj.optString("port_range", ""),
+                lanes = obj.optInt("lanes", 4).let { if (it <= 0) 4 else it },
+                initialMbps = obj.optDouble("initial_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                maxMbps = obj.optDouble("max_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                targetMbps = obj.optDouble("target_mbps", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                cipher = obj.optString("cipher", "auto").ifBlank { "auto" },
+                cover = obj.optString("cover", "mimic").ifBlank { "mimic" },
+                stealth = obj.optString("stealth", "standard").ifBlank { "standard" },
+                handshakeSplit = obj.optString("handshake_split", "auto").ifBlank { "auto" },
+                elastic = obj.optBoolean("elastic", false),
+                fastOpen = obj.optBoolean("fast_open", false),
+                strictOpen = obj.optBoolean("strict_open", false),
+                rotate = obj.optString("rotate", ""),
+                interfaces = ifacesList,
+            )
+        }
     }
 }
 
@@ -206,6 +271,7 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
     val autoConnectOnBoot: Boolean = false,
+    val enableMultihome: Boolean = false,
     val ignoredUpdateTag: String = "",
 ) {
     fun listenAddress(): String {
@@ -228,6 +294,7 @@ data class AppSettings(
         put("theme_mode", themeMode.wireValue)
         put("dynamic_color", dynamicColor)
         put("auto_connect_on_boot", autoConnectOnBoot)
+        if (enableMultihome) put("enable_multihome", true)
         if (ignoredUpdateTag.isNotBlank()) put("ignored_update_tag", ignoredUpdateTag)
     }
 
@@ -253,6 +320,7 @@ data class AppSettings(
                 themeMode = ThemeMode.fromWire(obj.optString("theme_mode", "system")),
                 dynamicColor = obj.optBoolean("dynamic_color", true),
                 autoConnectOnBoot = obj.optBoolean("auto_connect_on_boot", false),
+                enableMultihome = obj.optBoolean("enable_multihome", false),
                 ignoredUpdateTag = obj.optString("ignored_update_tag", ""),
             )
         }

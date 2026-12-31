@@ -527,7 +527,7 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 		mixed = *cfg.Mixed
 	}
 
-	if cfg.Server == "" && cfg.Reality == "" {
+	if cfg.Server == "" && cfg.Reality == "" && len(cfg.Entries) == 0 {
 		return nil, fmt.Errorf("节点 %s 缺少 server 或 reality 地址", name)
 	}
 	if cfg.Server != "" {
@@ -594,6 +594,7 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 		Server:      cfg.Server,
 		Alternate:   cfg.Alternate,
 		RealityAddr: cfg.Reality,
+		Entries:     cfg.Entries,
 		TCPMode:     cfg.TCPMode,
 		Mixed:       mixed,
 		AllowLAN:    cfg.AllowLAN,
@@ -611,8 +612,12 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 			FastOpen:        cfg.FastOpen && !cfg.StrictOpen,
 			RotateInterval:  rotateDur,
 			MimicServerName: cfg.SNI,
+			MasquePath:      cfg.MasquePath,
+			TLSInsecure:     cfg.TLSInsecure,
+			CAFile:          cfg.CAFile,
 			Stats:           false,
 			Interface:       cfg.Interface,
+			Interfaces:      cfg.Interfaces,
 			ServerPorts:     parsedPorts,
 		},
 	}

@@ -19,6 +19,7 @@ const (
 	CoverMimicQUIC                  // Alias mapped to standard QUIC on this branch
 	CoverWebRTC                     // RFC 6347 DTLS 1.2 + RTP/SRTP (legacy diagnostics)
 	CoverAuto                       // Standard QUIC with automatic standard TLS 1.3 TCP fallback
+	CoverMasque                     // RFC 9114/9297/9298 HTTP/3 MASQUE + HTTP/2 HTTPT with real CA cert & web fallback
 )
 
 func (m CoverMode) String() string {
@@ -33,6 +34,8 @@ func (m CoverMode) String() string {
 		return "webrtc"
 	case CoverAuto:
 		return "auto"
+	case CoverMasque:
+		return "masque"
 	default:
 		return "quic"
 	}
@@ -42,6 +45,8 @@ func ParseCoverMode(s string) (CoverMode, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "", "quic", "std", "stdquic", "standard", "mimic", "h3", "http3", "quic-mimic", "chrome":
 		return CoverStdQUIC, nil
+	case "masque", "h3-masque", "http3-masque", "httpt", "web":
+		return CoverMasque, nil
 	case "auto":
 		return CoverAuto, nil
 	case "webrtc", "dtls", "srtp":
@@ -49,13 +54,18 @@ func ParseCoverMode(s string) (CoverMode, error) {
 	case "raw":
 		return CoverRaw, nil
 	default:
-		return CoverStdQUIC, fmt.Errorf("unknown cover mode %q (use quic, auto, webrtc, or raw)", s)
+		return CoverStdQUIC, fmt.Errorf("unknown cover mode %q (use quic, masque, auto, webrtc, or raw)", s)
 	}
 }
 
 // IsStandardQUIC reports whether this cover mode uses the standard quic-go + crypto/tls stack.
 func (m CoverMode) IsStandardQUIC() bool {
-	return m == CoverStdQUIC || m == CoverMimicQUIC || m == CoverAuto
+	return m == CoverStdQUIC || m == CoverMimicQUIC || m == CoverAuto || m == CoverMasque
+}
+
+// IsMasque reports whether this cover mode uses RFC 9298 HTTP/3 MASQUE + HTTP/2 HTTPT framing.
+func (m CoverMode) IsMasque() bool {
+	return m == CoverMasque
 }
 
 // StealthLevel controls traffic-shaping aggressiveness (padding, jitter, stream-open padding).
@@ -92,6 +102,8 @@ const (
 // CoverDataOverhead returns the wire overhead subtracted from lane.mtu to size Rill plaintext frames.
 func CoverDataOverhead(mode CoverMode) int {
 	switch mode {
+	case CoverMasque:
+		return StdQUICWireOverhead + 1 // +1B RFC 9297 Quarter-Stream-ID varint (stream 0) on non-Fast1RTT H3 datagrams
 	case CoverStdQUIC, CoverMimicQUIC, CoverAuto:
 		return StdQUICWireOverhead
 	case CoverWebRTC:

@@ -2,6 +2,7 @@ package rill
 
 import (
 	"bufio"
+	"context"
 	stdtls "crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -232,10 +233,14 @@ func (s *Server) ServeRealityTCP(ln net.Listener, fallbackAddr string) error {
 	if id == nil {
 		return errors.New("rill reality server requires Identity or Peers")
 	}
-	tlsConf, err := buildStdTCPServerTLSConfig(id, s.Options.MimicServerName)
+	if s.useMasqueTCP() {
+		return s.serveMasqueTCP(ln, fallbackAddr)
+	}
+	cp, err := s.getCertProvider()
 	if err != nil {
 		return err
 	}
+	tlsConf := cp.buildTCPTLSConfig()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -330,6 +335,24 @@ func (s *Server) handleStdTCPConn(rawConn net.Conn, tlsConf *stdtls.Config, fall
 		_ = tlsConn.Close()
 		return
 	}
+	var entryID uint16
+	if ec, ok := rawConn.(interface{ EntryID() uint16 }); ok {
+		entryID = ec.EntryID()
+	}
+	s.handleStdTCPAuthReq(rawConn, tlsConn, reqRaw, entryID, fallbackAddr)
+}
+
+func (s *Server) handleStdTCPLegacyStream(rawConn net.Conn, tlsConn *stdtls.Conn, br *bufio.Reader, entryID uint16, fallbackAddr string) {
+	_ = tlsConn.SetDeadline(time.Now().Add(6 * time.Second))
+	var reqRaw [stdAuthReqLen]byte
+	if _, err := io.ReadFull(br, reqRaw[:]); err != nil {
+		_ = tlsConn.Close()
+		return
+	}
+	s.handleStdTCPAuthReq(rawConn, tlsConn, reqRaw, entryID, fallbackAddr)
+}
+
+func (s *Server) handleStdTCPAuthReq(rawConn net.Conn, tlsConn *stdtls.Conn, reqRaw [stdAuthReqLen]byte, entryID uint16, fallbackAddr string) {
 	state := tlsConn.ConnectionState()
 	if state.DidResume {
 		_ = tlsConn.Close()
@@ -355,7 +378,7 @@ func (s *Server) handleStdTCPConn(rawConn net.Conn, tlsConf *stdtls.Config, fall
 	}
 
 	pump := newTLSRailPump(tlsConn, sess, nil)
-	lane := sess.AddPlainRail(laneID, randomUint64(), isV6, WideProbeDatagram, pump.send, pump.canSend, pump.close)
+	lane := sess.AddPlainRailWithEntry(laneID, randomUint64(), isV6, entryID, 0, WideProbeDatagram, pump.send, pump.canSend, pump.close)
 	if lane == nil {
 		pump.close()
 		return
@@ -374,10 +397,53 @@ func (s *Server) handleStdTCPConn(rawConn net.Conn, tlsConf *stdtls.Config, fall
 	pump.start()
 }
 
+func (c *Client) dialTCPForIface(ctx context.Context, addr, ifaceName string) (net.Conn, error) {
+	return c.dialTCPBoundToIface(ctx, addr, ifaceName)
+}
+
 // DialRealitySession establishes a standalone post-quantum Rill session over standard Go
-// crypto/tls TLS 1.3 (X25519MLKEM768) when UDP is blocked or -tcp-rail always is selected.
+// crypto/tls TLS 1.3 (X25519MLKEM768) or HTTP/2 HTTPT when UDP is blocked or -tcp-rail always is selected.
 func (c *Client) DialRealitySession(addr string) (*Session, error) {
-	rawConn, err := c.dialer.DialContext(c.ctx, "tcp", addr)
+	cands := c.buildTCPDialCandidates(addr, 0)
+	if len(cands) == 0 {
+		return nil, errors.New("rill: no TCP endpoint configured")
+	}
+	if c.Options.Cover.IsMasque() {
+		var (
+			picked laneDialTarget
+			resp   stdAuthResp
+			pump   *h2RailPump
+			isV6   bool
+			err    error
+		)
+		for _, cand := range cands {
+			resp, pump, isV6, err = c.dialMasqueTCP(c.ctx, cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, 0, 0, 1, 1)
+			if err == nil {
+				picked = cand
+				break
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		opts := c.Options
+		opts.Cover = CoverMasque
+		sess := NewPlainSession(c.ctx, false, resp.SessionID, opts)
+		sess.onDatagram = c.dispatchServerDatagram
+		pump.sess = sess
+		lane := sess.AddPlainRailWithEntry(resp.LaneID, randomUint64(), isV6, picked.entryID, picked.ifaceID, WideProbeDatagram, pump.send, pump.canSend, pump.close)
+		if lane == nil {
+			pump.close()
+			sess.Close()
+			return nil, errSessionClosed
+		}
+		pump.lane = lane
+		pump.start()
+		sess.Start()
+		return sess, nil
+	}
+	target := cands[0]
+	rawConn, err := c.dialTCPBoundToIface(c.ctx, target.endpoint, target.ifaceName)
 	if err != nil {
 		return nil, err
 	}
@@ -444,7 +510,49 @@ func (c *Client) AttachRealityRail(sess *Session, addr string) (*laneState, erro
 	if sess == nil || sess.Context().Err() != nil {
 		return nil, errSessionClosed
 	}
-	rawConn, err := c.dialer.DialContext(sess.Context(), "tcp", addr)
+	cands := c.buildTCPDialCandidates(addr, -1)
+	if len(cands) == 0 {
+		return nil, errors.New("rill: no TCP endpoint configured")
+	}
+	if c.Options.Cover.IsMasque() {
+		sess.stateMu.Lock()
+		laneID := sess.nextLaneID
+		sess.nextLaneID++
+		sess.stateMu.Unlock()
+		joinSeq := sess.nextJoinSeq.Add(1)
+		var (
+			picked laneDialTarget
+			resp   stdAuthResp
+			pump   *h2RailPump
+			isV6   bool
+			err    error
+		)
+		for _, cand := range cands {
+			resp, pump, isV6, err = c.dialMasqueTCP(sess.Context(), cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, stdAuthFlagPathJoin, sess.sessionID, laneID, joinSeq)
+			if err == nil {
+				picked = cand
+				break
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if resp.SessionID != sess.sessionID {
+			pump.close()
+			return nil, errCrypto
+		}
+		pump.sess = sess
+		lane := sess.AddPlainRailWithEntry(resp.LaneID, randomUint64(), isV6, picked.entryID, picked.ifaceID, WideProbeDatagram, pump.send, pump.canSend, pump.close)
+		if lane == nil {
+			pump.close()
+			return nil, errSessionClosed
+		}
+		pump.lane = lane
+		pump.start()
+		return lane, nil
+	}
+	target := cands[0]
+	rawConn, err := c.dialTCPBoundToIface(sess.Context(), target.endpoint, target.ifaceName)
 	if err != nil {
 		return nil, err
 	}

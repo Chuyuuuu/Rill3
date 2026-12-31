@@ -21,11 +21,15 @@ import (
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.LUTC)
 	if len(os.Args) < 2 {
-		log.Fatal("usage: rill keygen|server|client|update [options]")
+		log.Fatal("usage: rill keygen|server|relay|client|update [options]")
 	}
 	mode := os.Args[1]
 	if mode == "update" {
 		runRillUpdate(os.Args[2:])
+		return
+	}
+	if mode == "relay" {
+		runRillRelay(os.Args[2:])
 		return
 	}
 	if mode == "version" || mode == "-v" || mode == "--version" {
@@ -45,14 +49,16 @@ func main() {
 		return
 	}
 	if mode != "server" && mode != "client" {
-		log.Fatal("usage: rill keygen|server|client|update [options]")
+		log.Fatal("usage: rill keygen|server|relay|client|update [options]")
 	}
 
 	server := mode == "server"
-	var remote, alternate, iface, realityAddr, tcpRail string
+	var remote, alternate, iface, ifacesSpec, entriesSpec, realityAddr, tcpRail, caFile string
 	var fallbackAddr, realityListen, realityFallback string
+	var tlsCert, tlsKey, acmeDomain, acmeEmail, acmeCache, acmeHTTP string
+	var webFallback, webRoot, masquePath, coreIngress, coreTCPIngress, relayPSK string
 	var lanes, workers, bufferMiB, originFamily int
-	var fixture, dual, elastic, fastOpen, strictOpen, noUpdateCheck bool
+	var fixture, dual, elastic, fastOpen, strictOpen, noUpdateCheck, tlsInsecure, allowLegacyAuth bool
 
 	defListen := "0.0.0.0:443"
 	if !server {
@@ -60,9 +66,14 @@ func main() {
 		fs.BoolVar(&noUpdateCheck, "no-update-check", false, "skip automatic GitHub Release update check on startup")
 		fs.StringVar(&remote, "server", "", "server IPv4:port or [IPv6]:port")
 		fs.StringVar(&alternate, "alternate", "", "optional second address family endpoint for dual-stack UDP lanes")
-		fs.StringVar(&realityAddr, "reality", "", "optional REALITY TCP server endpoint for UDP-block survival & cross-protocol aggregation")
-		fs.StringVar(&tcpRail, "tcp-rail", "auto", "REALITY TCP rail mode when -reality is set: off, auto, or always")
+		fs.StringVar(&entriesSpec, "entries", "", "comma-separated multi-entry endpoints (e.g. e1.example.com:443,e2.example.com:443)")
+		fs.StringVar(&realityAddr, "reality", "", "optional REALITY/HTTP2 TLS 1.3 TCP server endpoint")
+		fs.StringVar(&tcpRail, "tcp-rail", "auto", "TCP rail mode when -reality is set: off, auto, or always")
 		fs.StringVar(&iface, "interface", "", "bind outbound sockets to a network interface")
+		fs.StringVar(&ifacesSpec, "interfaces", "", "comma-separated egress interfaces for multihoming (e.g. en0,pdp_ip0)")
+		fs.StringVar(&masquePath, "masque-path", "", "optional explicit HTTP/3 MASQUE / HTTP/2 HTTPT secret URL path")
+		fs.StringVar(&caFile, "ca", "", "optional custom root CA PEM file for -cover masque TLS verification")
+		fs.BoolVar(&tlsInsecure, "tls-insecure", false, "skip X.509 CA verification in -cover masque (mutual Ed25519 pinning still enforced)")
 		fs.IntVar(&lanes, "lanes", 4, "concurrent UDP lanes (1..16)")
 		fs.BoolVar(&elastic, "elastic", false, "elastic lazy lane scaling (1-2 lanes idle, scales to -lanes on demand)")
 		fs.BoolVar(&fastOpen, "fast-open", false, "optimistically reply SOCKS5 OK before upstream connect confirmation (0-RTT)")
@@ -70,8 +81,21 @@ func main() {
 	} else {
 		fs.BoolVar(&dual, "dual", false, "also listen on [::] at the IPv4 wildcard port")
 		fs.StringVar(&fallbackAddr, "fallback", "", "UDP fallback target for unrecognized QUIC/DTLS probes (e.g. www.apple.com:443 or 127.0.0.1:8443)")
-		fs.StringVar(&realityListen, "reality-listen", "", "genuine kernel TLS 1.3 REALITY TCP listen address (e.g. 0.0.0.0:443)")
-		fs.StringVar(&realityFallback, "reality-fallback", "", "REALITY TCP transparent HTTPS fallback target (defaults to -fallback)")
+		fs.StringVar(&realityListen, "reality-listen", "", "TLS 1.3 TCP (HTTP/2 HTTPT or REALITY) listen address (e.g. 0.0.0.0:443)")
+		fs.StringVar(&realityFallback, "reality-fallback", "", "TCP fallback target (defaults to -web-fallback or -fallback)")
+		fs.StringVar(&tlsCert, "tls-cert", "", "genuine CA PEM certificate chain file (auto hot-reloads; enables HTTP/3 MASQUE & HTTP/2 HTTPT)")
+		fs.StringVar(&tlsKey, "tls-key", "", "genuine CA PEM private key file")
+		fs.StringVar(&acmeDomain, "acme-domain", "", "comma-separated domains for built-in ACME / Let's Encrypt auto-TLS")
+		fs.StringVar(&acmeEmail, "acme-email", "", "optional ACME contact email")
+		fs.StringVar(&acmeCache, "acme-cache", "rill-acme-cache", "directory to cache ACME certificates")
+		fs.StringVar(&acmeHTTP, "acme-http", "", "optional HTTP-01 ACME challenge & HTTPS redirect listen addr (e.g. :80)")
+		fs.StringVar(&webFallback, "web-fallback", "", "legitimate HTTP/HTTPS reverse-proxy upstream for unauthenticated HTTP/3 & HTTP/2 probes")
+		fs.StringVar(&webRoot, "web-root", "", "static website root directory served to unauthenticated HTTP/3 & HTTP/2 probes")
+		fs.StringVar(&masquePath, "masque-path", "", "optional explicit HTTP/3 MASQUE / HTTP/2 HTTPT secret URL path")
+		fs.BoolVar(&allowLegacyAuth, "allow-legacy-auth", false, "also accept legacy raw RL3Q/RL3T handshakes alongside HTTP/3 MASQUE")
+		fs.StringVar(&coreIngress, "core-ingress", "", "authenticated multi-entry UDP backhaul listen address (e.g. 0.0.0.0:9443)")
+		fs.StringVar(&coreTCPIngress, "core-tcp-ingress", "", "authenticated multi-entry TCP backhaul listen address (e.g. 0.0.0.0:9444)")
+		fs.StringVar(&relayPSK, "relay-psk", "", "shared ChaCha20-Poly1305 PSK authenticating Entry Relay <-> Core backhaul")
 		fs.IntVar(&workers, "workers", 1, "SO_REUSEPORT UDP reader workers per port")
 		fs.BoolVar(&fixture, "allow-fixture", false, "enable loopback benchmark origin at 127.0.0.1:38479")
 		fs.IntVar(&bufferMiB, "origin-buffer", 0, "per-origin TCP receive buffer in MiB (0 for OS defaults)")
@@ -85,7 +109,7 @@ func main() {
 	targetMbps := fs.Float64("target-mbps", 0, "optional Brutal-style floor bandwidth in Mbps (0 = pure adaptive)")
 	noRacing := fs.Bool("no-racing", false, "disable cross-path racing for initial packets, datagrams and tail retries")
 	cipherName := fs.String("cipher", "auto", "cipher: auto, aes, or chacha")
-	coverName := fs.String("cover", "quic", "outer protocol stack: quic (standard RFC 9000/9001/9221 quic-go + TLS 1.3 ML-KEM-768), auto, webrtc, or raw")
+	coverName := fs.String("cover", "quic", "outer protocol stack: quic, masque (HTTP/3 MASQUE + HTTP/2 HTTPT), auto, webrtc, or raw")
 	quicCC := fs.String("quic-cc", "rill", "standard quic-go congestion control: rill (Rill/4 Coupled Elasticity CC) or cubic (quic-go default Cubic)")
 	stealthName := fs.String("stealth", "standard", "traffic shaping level: off, standard, or high")
 	handshakeSplitName := fs.String("handshake-split", "auto", "phase-1 handshake anti-affinity split: auto, off, or bwr")
@@ -150,9 +174,13 @@ func main() {
 		FastOpen:        fastOpen && !strictOpen,
 		RotateInterval:  *rotateInterval,
 		MimicServerName: *sni,
+		MasquePath:      masquePath,
+		TLSInsecure:     tlsInsecure,
+		CAFile:          caFile,
 		QuicCC:          strings.ToLower(strings.TrimSpace(*quicCC)),
 		Stats:           *stats,
 		Interface:       iface,
+		Interfaces:      rill.ParseInterfaceList(ifacesSpec),
 		ServerPorts:     parsedPorts,
 	}
 
@@ -164,6 +192,12 @@ func main() {
 		for _, u := range sockets {
 			defer u.Close()
 		}
+		var altSvcPort int
+		if len(sockets) > 0 {
+			if ua, ok := sockets[0].LocalAddr().(*net.UDPAddr); ok {
+				altSvcPort = ua.Port
+			}
+		}
 		svc := &rill.Server{
 			Identity:     id,
 			Options:      opts,
@@ -171,8 +205,26 @@ func main() {
 			OriginBuffer: bufferMiB << 20,
 			OriginFamily: originFamily,
 			FallbackAddr: fallbackAddr,
+			TLS: rill.TLSServerConfig{
+				CertFile:   tlsCert,
+				KeyFile:    tlsKey,
+				ACMEDomain: acmeDomain,
+				ACMEEmail:  acmeEmail,
+				ACMECache:  acmeCache,
+				ACMEHTTP:   acmeHTTP,
+			},
+			WebFallback: rill.WebFallbackConfig{
+				ProxyURL:   webFallback,
+				RootDir:    webRoot,
+				AltSvcPort: altSvcPort,
+			},
+			MasquePath:      masquePath,
+			AllowLegacyAuth: allowLegacyAuth,
 		}
-		if coverMode.IsStandardQUIC() {
+		if coverMode.IsMasque() || svc.TLS.HasRealCert() {
+			log.Printf("Rill HTTP/3 MASQUE + HTTP/2 HTTPT server (TLS 1.3 X25519MLKEM768, realCert=%v, quic-cc=%s, fallback=%q, webRoot=%q)",
+				svc.TLS.HasRealCert(), opts.QuicCC, webFallback, webRoot)
+		} else if coverMode.IsStandardQUIC() {
 			log.Printf("Rill standard QUIC v1 (quic-go RFC 9000/9001/9221 + Go crypto/tls TLS 1.3 X25519MLKEM768, quic-cc=%s)", opts.QuicCC)
 		} else if fallbackAddr != "" {
 			log.Printf("Rill stealth fallback relay enabled -> %s (RFC 9000 3x anti-amp; accepting mimic/webrtc/raw)", fallbackAddr)
@@ -185,20 +237,53 @@ func main() {
 			defer rln.Close()
 			rfb := realityFallback
 			if rfb == "" {
+				rfb = webFallback
+			}
+			if rfb == "" {
 				rfb = fallbackAddr
 			}
-			log.Printf("Rill REALITY TLS 1.3 TCP rail listening on %s (fallback -> %q)", rln.Addr(), rfb)
+			log.Printf("Rill TLS 1.3 TCP rail listening on %s (fallback -> %q)", rln.Addr(), rfb)
 			go func() { _ = svc.ServeRealityTCP(rln, rfb) }()
+		}
+		if coreIngress != "" {
+			csock, cerr := rill.ListenUDPServers(coreIngress, "", 1, false)
+			if cerr != nil {
+				log.Fatal(cerr)
+			}
+			defer csock[0].Close()
+			log.Printf("Rill Core multi-entry UDP backhaul ingress listening on %s", csock[0].LocalAddr())
+			go func() {
+				if err := svc.ServeCoreIngressUDP(csock[0], relayPSK); err != nil {
+					log.Printf("core UDP ingress error: %v", err)
+				}
+			}()
+		}
+		if coreTCPIngress != "" {
+			cln, cerr := net.Listen("tcp", coreTCPIngress)
+			if cerr != nil {
+				log.Fatal(cerr)
+			}
+			defer cln.Close()
+			log.Printf("Rill Core multi-entry TCP backhaul ingress listening on %s", cln.Addr())
+			go func() {
+				if err := svc.ServeCoreIngressTCP(cln, relayPSK, webFallback); err != nil {
+					log.Printf("core TCP ingress error: %v", err)
+				}
+			}()
 		}
 		log.Fatal(svc.Serve(sockets...))
 	}
 
+	entries, err := rill.ParseEntryList(entriesSpec)
+	if err != nil {
+		log.Fatal(err)
+	}
 	if remote != "" {
 		if _, _, err := net.SplitHostPort(remote); err != nil {
 			log.Fatal("invalid -server address")
 		}
-	} else if realityAddr == "" {
-		log.Fatal("missing -server or -reality")
+	} else if realityAddr == "" && len(entries) == 0 {
+		log.Fatal("missing -server, -reality, or -entries")
 	}
 	if alternate != "" {
 		if _, _, err := net.SplitHostPort(alternate); err != nil {
@@ -225,6 +310,7 @@ func main() {
 		Server:      remote,
 		Alternate:   alternate,
 		RealityAddr: realityAddr,
+		Entries:     entries,
 		TCPMode:     tcpRail,
 		Options:     opts,
 	}
@@ -295,4 +381,62 @@ func runRillUpdate(args []string) {
 		}
 		fmt.Printf("下载完成：%s\n", dst)
 	}
+}
+
+func runRillRelay(args []string) {
+	fs := flag.NewFlagSet("relay", flag.ExitOnError)
+	entryID := fs.Int("entry-id", 1, "unique non-zero entry relay identifier (1..65535)")
+	listenUDP := fs.String("listen", "0.0.0.0:443", "public UDP listen address (empty to disable UDP relay)")
+	dual := fs.Bool("dual", false, "also listen on [::] for public UDP")
+	listenTCP := fs.String("tcp-listen", "", "optional public TCP listen address (e.g. 0.0.0.0:443)")
+	coreUDP := fs.String("core-udp", "", "backend Rill Core UDP ingress address (e.g. core.internal:9443)")
+	coreTCP := fs.String("core-tcp", "", "backend Rill Core TCP ingress address (e.g. core.internal:9444)")
+	relayPSK := fs.String("relay-psk", "", "shared ChaCha20-Poly1305 PSK matching Core -relay-psk")
+	fs = compatflags.Parse(fs, args)
+
+	if *entryID < 1 || *entryID > 65535 {
+		log.Fatal("invalid -entry-id (must be 1..65535)")
+	}
+	relay, err := rill.NewEntryRelay(rill.EntryRelayConfig{
+		EntryID:     uint16(*entryID),
+		RelayPSK:    *relayPSK,
+		CoreUDPAddr: *coreUDP,
+		CoreTCPAddr: *coreTCP,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ctx := context.Background()
+	errCh := make(chan error, 4)
+	started := 0
+
+	if strings.TrimSpace(*listenUDP) != "" && strings.TrimSpace(*coreUDP) != "" {
+		socks, serr := rill.ListenUDPServers(*listenUDP, "", 1, *dual)
+		if serr != nil {
+			log.Fatal(serr)
+		}
+		for _, u := range socks {
+			started++
+			log.Printf("Rill zero-knowledge Entry Relay #%d UDP %s -> Core %s", *entryID, u.LocalAddr(), *coreUDP)
+			go func(sock *net.UDPConn) {
+				errCh <- relay.ServeUDP(ctx, sock)
+			}(u)
+		}
+	}
+	if strings.TrimSpace(*listenTCP) != "" && strings.TrimSpace(*coreTCP) != "" {
+		ln, lerr := net.Listen("tcp", *listenTCP)
+		if lerr != nil {
+			log.Fatal(lerr)
+		}
+		started++
+		log.Printf("Rill zero-knowledge Entry Relay #%d TCP %s -> Core %s", *entryID, ln.Addr(), *coreTCP)
+		go func() {
+			errCh <- relay.ServeTCP(ctx, ln)
+		}()
+	}
+	if started == 0 {
+		log.Fatal("relay requires (-listen + -core-udp) and/or (-tcp-listen + -core-tcp)")
+	}
+	log.Fatal(<-errCh)
 }

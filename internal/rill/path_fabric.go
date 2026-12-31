@@ -82,21 +82,30 @@ func (f *PathFabric) InitialTargetLanes(elasticIdle bool) int {
 }
 
 // AssignGroup assigns a newly added lane to the appropriate BottleneckGroup.
+// Distinct (entryID, ifaceID, family/proto) combinations receive distinct bottleneck groups
+// so independent Entry ASNs and multihomed client access interfaces never falsely couple CC
+// and receive full directional/group diversity in Phase-1 TrafficSliver splitting.
 func (f *PathFabric) AssignGroup(l *laneState, now time.Time) *GroupCC {
-	var gid uint32
+	var base uint32
 	switch {
 	case l.isTCP:
-		gid = groupIDTCP
+		base = groupIDTCP
 	case l.isV6:
-		gid = groupIDV6
+		base = groupIDV6
 	default:
-		gid = groupIDV4
+		base = groupIDV4
+	}
+	// Preserve exact legacy group IDs (1/2/3) when entryID==0 && ifaceID==0; encode non-zero
+	// entry/interface coordinates cleanly into upper bits so every physical path is isolated.
+	gid := base
+	if l.entryID != 0 || l.ifaceID != 0 {
+		gid = base | (uint32(l.ifaceID&0xFF) << 4) | (uint32(l.entryID&0xFFF) << 12)
 	}
 	g, ok := f.groups[gid]
 	if !ok {
 		initMbps := f.initialMbps
-		// Exact dual-stack initial rate conservation: split initialMbps across v4+v6 so cold start
-		// never overshoots a shared home router uplink by 2x!
+		// Exact dual-stack / multi-path initial rate conservation: split initialMbps across
+		// concurrent independent families so cold start never overshoots a shared uplink.
 		if f.hasAlternate && !l.isTCP {
 			initMbps = max(4.0, initMbps*0.5)
 		}
@@ -104,6 +113,7 @@ func (f *PathFabric) AssignGroup(l *laneState, now time.Time) *GroupCC {
 		f.groups[gid] = g
 	}
 	l.cc.GroupID = gid
+	l.groupID.Store(gid)
 	return g
 }
 
