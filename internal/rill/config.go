@@ -35,10 +35,11 @@ type ClientConfig struct {
 	InitialMbps float64 `json:"initial_mbps,omitempty"`
 	MaxMbps     float64 `json:"max_mbps,omitempty"`
 	TargetMbps  float64 `json:"target_mbps,omitempty"`
-	Cipher      string  `json:"cipher,omitempty"`
-	Cover       string  `json:"cover,omitempty"`
-	Stealth     string  `json:"stealth,omitempty"`
-	Elastic     bool    `json:"elastic,omitempty"`
+	Cipher         string  `json:"cipher,omitempty"`
+	Cover          string  `json:"cover,omitempty"`
+	Stealth        string  `json:"stealth,omitempty"`
+	HandshakeSplit string  `json:"handshake_split,omitempty"`
+	Elastic        bool    `json:"elastic,omitempty"`
 	FastOpen    bool    `json:"fast_open,omitempty"`
 	StrictOpen  bool    `json:"strict_open,omitempty"`
 	Rotate      string  `json:"rotate,omitempty"`
@@ -218,6 +219,9 @@ func FormatClientURI(cfg ClientConfig) (string, error) {
 	if cfg.Stealth != "" && cfg.Stealth != "standard" {
 		q.Set("stealth", cfg.Stealth)
 	}
+	if cfg.HandshakeSplit != "" && cfg.HandshakeSplit != "auto" {
+		q.Set("split", cfg.HandshakeSplit)
+	}
 	if cfg.Cipher != "" && cfg.Cipher != "auto" {
 		q.Set("cipher", cfg.Cipher)
 	}
@@ -281,9 +285,10 @@ func ParseClientURI(raw string) (ClientConfig, error) {
 		NoRacing:   parseBoolQuery(q.Get("noracing")),
 		PortRange:  q.Get("ports"),
 		PSK:        q.Get("psk"),
-		Cover:      q.Get("cover"),
-		Stealth:    q.Get("stealth"),
-		Cipher:     q.Get("cipher"),
+		Cover:          q.Get("cover"),
+		Stealth:        q.Get("stealth"),
+		HandshakeSplit: q.Get("split"),
+		Cipher:         q.Get("cipher"),
 		Rotate:     q.Get("rotate"),
 		ClientKey:  base64.RawURLEncoding.EncodeToString(blob[:32]),
 		ServerPub:  base64.RawURLEncoding.EncodeToString(blob[32:]),

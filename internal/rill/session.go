@@ -54,9 +54,10 @@ type SessionOptions struct {
 	TargetMbps      float64       // Optional Brutal-like floor Mbps (0 = pure adaptive)
 	DisableRacing   bool          // Disable cross-path racing for first flights, datagrams and tail retries
 	Cipher          byte          // CipherAuto, CipherAES128GCM, CipherChaCha20Poly1305
-	Cover           CoverMode     // Outer cover framing: CoverStdQUIC, CoverAuto, CoverWebRTC, CoverRaw
-	Stealth         StealthLevel  // Traffic shaping: StealthStandard (default), StealthOff, StealthHigh
-	ElasticLanes    bool          // Scale idle lanes back down when unused
+	Cover           CoverMode          // Outer cover framing: CoverStdQUIC, CoverAuto, CoverWebRTC, CoverRaw
+	Stealth         StealthLevel       // Traffic shaping: StealthStandard (default), StealthOff, StealthHigh
+	HandshakeSplit  HandshakeSplitMode // Phase-1 Dirichlet BWR + directional anti-affinity split: auto (default), off, or bwr
+	ElasticLanes    bool               // Scale idle lanes back down when unused
 	HasAlternate    bool          // Dual-stack alternate endpoint configured
 	FastOpen        bool          // Optional 0-RTT optimistic stream open
 	RotateInterval  time.Duration // Optional proactive Make-Before-Break rotation interval (0 = reactive/QoS-driven)
@@ -390,8 +391,11 @@ type SessionStats struct {
 	PktsLost       atomic.Uint64
 	UDPUnsent      atomic.Uint64 // 本地发送未提交的报文，不计入路径丢包
 	UDPTooLarge    atomic.Uint64 // 其中因 EMSGSIZE 被拒的批次后缀
-	PktsAcked      atomic.Uint64
-	PeakOOBytes    atomic.Int64
+	PktsAcked         atomic.Uint64
+	PeakOOBytes       atomic.Int64
+	SplitFragments    atomic.Uint64
+	SplitPathSwitches atomic.Uint64
+	SplitDirAvoided   atomic.Uint64
 }
 
 // Session is a Rill/4 persistent multi-rail encrypted tunnel engine.
@@ -658,29 +662,47 @@ func (s *Session) SendDatagram(flowID uint32, addr string, payload []byte) error
 	return nil
 }
 
+func (s *Session) hasHealthySplitLanesNow() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.fabric.hasHealthySplitLanes(s.lanes, time.Now(), s.server)
+}
+
 func (s *Session) OpenStream(addr string, initialData []byte) (*Stream, error) {
 	if s.ctx.Err() != nil {
 		return nil, errSessionClosed
+	}
+	openData := initialData
+	var tailData []byte
+	splitEnabled, _ := effectiveHandshakeSplit(s.opts.HandshakeSplit, s.opts.Stealth)
+	if len(initialData) >= handshakeSplitFirstMinInput && splitEnabled && s.hasHealthySplitLanesNow() {
+		openData, tailData = splitInitialOpenData(initialData, s.opts.HandshakeSplit, s.opts.Stealth)
 	}
 	s.streamMu.Lock()
 	id := s.nextStreamID
 	s.nextStreamID += 2
 	st := newStream(s, id, s.opts.FastOpen)
-	if len(initialData) > 0 {
-		st.headOff = uint64(len(initialData))
-		st.totalSent = uint64(len(initialData))
-		s.Stats.PayloadTxBytes.Add(uint64(len(initialData)))
+	if len(openData) > 0 {
+		st.headOff = uint64(len(openData))
+		st.totalSent = uint64(len(openData))
+		s.Stats.PayloadTxBytes.Add(uint64(len(openData)))
 	}
 	s.streams[id] = st
 	s.streamOrder = append(s.streamOrder, st)
 	s.streamMu.Unlock()
 
 	var initCopy []byte
-	if len(initialData) > 0 {
-		initCopy = make([]byte, len(initialData))
-		copy(initCopy, initialData)
+	if len(openData) > 0 {
+		initCopy = make([]byte, len(openData))
+		copy(initCopy, openData)
 	}
 	s.queueControl(txItem{kind: FrameStreamOpen, streamID: id, addr: addr, data: initCopy})
+	if len(tailData) > 0 {
+		if _, err := st.Write(tailData); err != nil {
+			st.onReset(err)
+			return nil, err
+		}
+	}
 	s.maybeTriggerElasticScaleUp()
 	return st, nil
 }
@@ -697,7 +719,8 @@ func (s *Session) maybeTriggerElasticScaleUp() {
 	scnt := len(s.streams)
 	s.streamMu.RUnlock()
 	totBytes := s.Stats.WireTxBytes.Load() + s.Stats.WireRxBytes.Load()
-	if scnt < 2 && totBytes < 32<<10 && s.opts.TargetMbps <= 0 {
+	splitEnabled, _ := effectiveHandshakeSplit(s.opts.HandshakeSplit, s.opts.Stealth)
+	if scnt < 2 && totBytes < 32<<10 && s.opts.TargetMbps <= 0 && !(splitEnabled && scnt >= 1) {
 		return
 	}
 	if !s.elasticScaled.CompareAndSwap(false, true) {
@@ -1592,6 +1615,7 @@ func (s *Session) dispatchInnerFrame(l *laneState, f Frame) {
 		}
 		s.streamMu.Unlock()
 		if len(f.Data) > 0 {
+			st.noteInboundLane(l, len(f.Data))
 			st.onData(0, f.Data, false)
 		}
 		if !alreadyDialed && s.onStreamOpen != nil {
@@ -1607,6 +1631,9 @@ func (s *Session) dispatchInnerFrame(l *laneState, f Frame) {
 	case FrameStreamData:
 		st := s.getOrPrecreatePeerStream(f.StreamID)
 		if st != nil {
+			if len(f.Data) > 0 {
+				st.noteInboundLane(l, len(f.Data))
+			}
 			st.onData(f.Offset, f.Data, f.Flags&StreamFlagFIN != 0)
 		}
 	case FrameStreamWindow:
@@ -2118,7 +2145,7 @@ schedule:
 			continue
 		}
 
-		// 4. Select stream priority & target path (Stream-Affinity vs DAPS Flowlet Alignment).
+		// 4. Select stream priority & target path (Phase-1 Dirichlet BWR Split vs Phase-2 Stream-Affinity/DAPS).
 		ctrlUrgent := s.hasPureControl()
 		urgentQ := s.hasUrgentQueue()
 		preferLowLat := ctrlUrgent || urgentQ || isInteractive
@@ -2126,12 +2153,18 @@ schedule:
 		var groupRate float64
 		minDgramNeed := s.minDatagramNeed()
 		overhead := s.wireOverhead()
+		splitEnabled, _ := effectiveHandshakeSplit(s.opts.HandshakeSplit, s.opts.Stealth)
+		wantHandshakeSplit := splitEnabled && !urgentQ && retryID == 0 && minDgramNeed == 0 &&
+			pickedStream != nil && pickedStream.inHandshakeSplit(s.opts.HandshakeSplit, s.opts.Stealth)
+		wantSplitCtrl := splitEnabled && urgentQ && retryID == 0 && minDgramNeed == 0 && s.onlyStreamOpenOrAcceptCtrl()
 
 		// Combined pre-batch stateMu snapshot: pick lane, DAPS offset, MTU, batch pacing & sealing parameters in ONE lock!
 		var (
 			lane            *laneState
 			earliestNext    time.Time
 			dapsAhead       uint64
+			handshakeSplit  bool
+			splitGroupID    uint32
 			caps            SocketCaps
 			isTCPRail       bool
 			laneLoss        float64
@@ -2161,7 +2194,12 @@ schedule:
 		if filtered {
 			eligible, released = backlog.candidates(s.lanes, eligibleBuf[:0], now)
 		}
-		if !urgentQ && pickedStream != nil && isInteractive && minDgramNeed == 0 {
+		if wantHandshakeSplit {
+			lane, earliestNext, handshakeSplit = s.fabric.selectSplitLane(eligible, now, pickedStream, activeBulkCnt > 0, s.server)
+		} else if wantSplitCtrl {
+			lane = s.fabric.selectSplitControlLane(eligible, now, s.server)
+		}
+		if !handshakeSplit && !urgentQ && pickedStream != nil && isInteractive && minDgramNeed == 0 {
 			lane, earliestNext, groupRate = s.fabric.pickStreamPath(eligible, now, activeBulkCnt == 0, s.server)
 		}
 		if retryID != 0 {
@@ -2184,9 +2222,12 @@ schedule:
 			if runtime.GOOS == "linux" && backlog.active && urgentQ && !backlog.held(lane, now).IsZero() {
 				pickedStream = nil
 			}
-			if !urgentQ && pickedStream != nil && !isInteractive && activeBulkCnt > 0 {
+			if !urgentQ && !handshakeSplit && pickedStream != nil && !isInteractive && activeBulkCnt > 0 {
 				// 快路径可发送的提前量由所有活跃大流共享。
 				dapsAhead = ComputeDapsAheadOffset(lane, s.lanes, now) / uint64(activeBulkCnt)
+			}
+			if lane.cc != nil {
+				splitGroupID = lane.cc.GroupID
 			}
 			caps = lane.caps
 			isTCPRail = lane.isTCP
@@ -2251,7 +2292,7 @@ schedule:
 		// 5. Uniform-length GSO / sendmmsg batch packing on chosen lane (zero stateMu locks inside loop!).
 		maxBatch := 1
 		lookahead := time.Duration(0)
-		if !isTCPRail {
+		if !isTCPRail && !handshakeSplit {
 			if caps.HasGSO || caps.HasTxTime || caps.HasBatch {
 				maxBatch, lookahead = udpQuantum(lanePaceRate, laneMTU, laneLoss, batchInfCap)
 			}
@@ -2263,7 +2304,7 @@ schedule:
 			}
 		}
 		targetPlainLen := min(MaxPlaintext, laneMTU-overhead)
-		if s.server && isInteractive && !urgentQ && pickedStream != nil && !isTCPRail && previousStreamID != pickedStream.id {
+		if s.server && isInteractive && !urgentQ && !handshakeSplit && pickedStream != nil && !isTCPRail && previousStreamID != pickedStream.id {
 			previousStreamID = pickedStream.id
 			if !ackDue && activeBulkCnt == 0 && s.activeOutStreams.Load() == 1 && !s.arqTx.HasLostPending() && pickedStream.coalescePrefix(targetPlainLen) {
 				// 只给相邻写入一个报文的串行化时间。后续数据、控制信号和
@@ -2415,6 +2456,10 @@ schedule:
 			return n
 		}
 
+		var ctrlSplitBuf [8]ctrlSplitEvent
+		ctrlSplitEvents := ctrlSplitBuf[:0]
+		emittedSplitBytes := 0
+
 		moreStreamData := false
 		for bIdx := 0; bIdx < maxBatch; bIdx++ {
 			if bIdx > 0 {
@@ -2440,8 +2485,17 @@ schedule:
 				}
 				if s.dropWin != nil && !isTCPRail {
 					// 在帧前填充，保持尾帧的长度省略语义，不改变重传的原始数据。
-					if pad, _ := s.dropWin.PlanAvoidance(len(frame)+overhead, laneMTU); pad > 0 && len(frame)+pad <= targetPlainLen {
-						frame = append(frame[:pad], frame...)
+					pad, _ := s.dropWin.PlanAvoidance(len(frame)+overhead, laneMTU)
+					if repeated && len(frame)+overhead < laneMTU-128 {
+						// Repeated loss of a sub-MTU packet (including a Phase-1 split fragment)
+						// can stall across an unmapped middlebox length drop window; jump to
+						// targetPlainLen (already capped by PlanAvoidance splitCap) to escape in 1 PTO.
+						pad = max(pad, targetPlainLen-len(frame))
+					}
+					if pad > 0 && len(frame)+pad <= targetPlainLen {
+						n := len(frame)
+						frame = frame[:n+pad]
+						copy(frame[pad:], frame[:n])
 						clear(frame[:pad])
 					}
 				}
@@ -2477,7 +2531,7 @@ schedule:
 			if s.txQUrgent.Load() {
 				if s.arqTx.CanAcceptUrgent() {
 					before := len(inner)
-					inner, hasOpen, hasWindow = s.packQueue(&s.ctrlQ, inner, avail)
+					inner, hasOpen, hasWindow, ctrlSplitEvents = s.packQueueTrack(&s.ctrlQ, inner, avail, ctrlSplitEvents)
 					hasCtrl = len(inner) > before
 					before = len(inner)
 					inner, _, _ = s.packQueue(&s.retryQ, inner, avail)
@@ -2492,13 +2546,23 @@ schedule:
 				}
 			}
 
+			skipPiggyback := pickedStream != nil && hasMultiLanes && splitEnabled && !handshakeSplit &&
+				(hasCtrl || hasRetry) && pickedStream.inHandshakeSplit(s.opts.HandshakeSplit, s.opts.Stealth)
+
 			moreStreamData = false
 			streamStart := len(inner)
-			if pickedStream != nil && !hasDgram && streamStart < avail-24 && s.arqTx.CanAccept() {
+			if pickedStream != nil && !skipPiggyback && !hasDgram && streamStart < avail-24 && s.arqTx.CanAccept() {
 				var dLen int
 				var more, ok bool
-				inner, dLen, _, more, ok = pickedStream.popStreamFrameInto(inner, avail-streamStart, dapsAhead, streamStart == 0)
+				streamAvail := avail - streamStart
+				if handshakeSplit {
+					streamAvail = pickedStream.handshakeSplitCap(streamAvail, s.opts.HandshakeSplit, s.opts.Stealth)
+				}
+				inner, dLen, _, more, ok = pickedStream.popStreamFrameInto(inner, streamAvail, dapsAhead, streamStart == 0)
 				if ok {
+					if handshakeSplit && dLen > 0 {
+						emittedSplitBytes += dLen
+					}
 					if dapsAhead > 0 {
 						dapsAhead += uint64(dLen)
 					}
@@ -2549,9 +2613,9 @@ schedule:
 
 			// Speculative 1-packet racing for tiny StreamOpen & tiny interactive requests (e.g. HTTP GET
 			// <= 512B -> <0.0004% wire cost, cuts 1-RTT PTO stalls from p to p^2 on lossy/cold links!)
-			// and StreamWindow on lossy links. Auto-disabled on proven 0%-loss or draining links!
-			openRace := hasOpen && (fastLoss >= 0.015 || laneFastDecided < 32)
-			reqRace := isInteractive && len(inner) <= 512 && !hasCtrl && (fastLoss >= 0.015 || laneFastDecided < 32)
+			// and StreamWindow on lossy links. Auto-disabled on proven 0%-loss, draining, or Phase-1 split frames!
+			openRace := hasOpen && !(splitEnabled && s.opts.FastOpen) && (fastLoss >= 0.015 || laneFastDecided < 32)
+			reqRace := !handshakeSplit && isInteractive && len(inner) <= 512 && !hasCtrl && (fastLoss >= 0.015 || laneFastDecided < 32)
 			winRace := hasWindow && fastLoss >= 0.03
 			if !s.opts.DisableRacing && !draining && (openRace || reqRace || winRace) && hasMultiLanes {
 				var rbuf [MaxPlaintext]byte
@@ -2559,7 +2623,7 @@ schedule:
 				racePayloads = append(racePayloads, append([]byte(nil), rplain...))
 			}
 
-			if hasCtrl || hasOpen || !moreStreamData {
+			if hasCtrl || hasOpen || handshakeSplit || !moreStreamData {
 				break
 			}
 		}
@@ -2568,6 +2632,34 @@ schedule:
 		emitted := flushBatch()
 		if emitted != 0 {
 			lastRepair = retryID != 0
+			if len(ctrlSplitEvents) > 0 && splitEnabled {
+				s.streamMu.RLock()
+				for _, ev := range ctrlSplitEvents {
+					if cst := s.streams[ev.streamID]; cst != nil && cst.split.budget > 0 {
+						switched, dirAvoided := cst.recordSplitSend(lane.id, splitGroupID, ev.dataLen, ev.dataLen > 0)
+						if ev.dataLen > 0 {
+							s.Stats.SplitFragments.Add(1)
+							if switched {
+								s.Stats.SplitPathSwitches.Add(1)
+							}
+							if dirAvoided {
+								s.Stats.SplitDirAvoided.Add(1)
+							}
+						}
+					}
+				}
+				s.streamMu.RUnlock()
+			}
+			if handshakeSplit && emittedSplitBytes > 0 && pickedStream != nil {
+				switched, dirAvoided := pickedStream.recordSplitSend(lane.id, splitGroupID, emittedSplitBytes, true)
+				s.Stats.SplitFragments.Add(1)
+				if switched {
+					s.Stats.SplitPathSwitches.Add(1)
+				}
+				if dirAvoided {
+					s.Stats.SplitDirAvoided.Add(1)
+				}
+			}
 		}
 		if emitted != prepared {
 			racePayloads = nil
@@ -2912,12 +3004,41 @@ func (s *Session) minDatagramNeed() int {
 	return itemWireSize(it)
 }
 
+type ctrlSplitEvent struct {
+	streamID uint32
+	dataLen  int
+}
+
+// onlyStreamOpenOrAcceptCtrl reports whether urgent queues contain ONLY FrameStreamOpen or
+// FrameStreamAccept items (no retryQ, dgramQ, StreamWindow, StreamReset, or LaneRetire).
+func (s *Session) onlyStreamOpenOrAcceptCtrl() bool {
+	if !s.txQHasCtrl.Load() || s.txQHasDgram.Load() {
+		return false
+	}
+	s.txQMu.Lock()
+	defer s.txQMu.Unlock()
+	if len(s.ctrlQ) == 0 || len(s.retryQ) > 0 || len(s.dgramQ) > 0 {
+		return false
+	}
+	for _, it := range s.ctrlQ {
+		if it.kind != FrameStreamOpen && it.kind != FrameStreamAccept {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Session) packQueue(q *[]txItem, dst []byte, limit int) (out []byte, hasOpen, hasWindow bool) {
+	out, hasOpen, hasWindow, _ = s.packQueueTrack(q, dst, limit, nil)
+	return out, hasOpen, hasWindow
+}
+
+func (s *Session) packQueueTrack(q *[]txItem, dst []byte, limit int, splitEvents []ctrlSplitEvent) (out []byte, hasOpen, hasWindow bool, outSplitEvents []ctrlSplitEvent) {
 	s.txQMu.Lock()
 	defer s.txQMu.Unlock()
 	cur := *q
 	if len(cur) == 0 {
-		return dst, false, false
+		return dst, false, false, splitEvents
 	}
 	consumed := 0
 	for _, it := range cur {
@@ -2938,6 +3059,13 @@ func (s *Session) packQueue(q *[]txItem, dst []byte, limit int) (out []byte, has
 		dst = appendItem(dst, it)
 		if it.kind == FrameStreamOpen {
 			hasOpen = true
+			if splitEvents != nil && len(splitEvents) < cap(splitEvents) {
+				splitEvents = append(splitEvents, ctrlSplitEvent{streamID: it.streamID, dataLen: len(it.data)})
+			}
+		} else if it.kind == FrameStreamAccept {
+			if splitEvents != nil && len(splitEvents) < cap(splitEvents) {
+				splitEvents = append(splitEvents, ctrlSplitEvent{streamID: it.streamID, dataLen: 0})
+			}
 		} else if it.kind == FrameStreamWindow {
 			hasWindow = true
 		}
@@ -2951,7 +3079,7 @@ func (s *Session) packQueue(q *[]txItem, dst []byte, limit int) (out []byte, has
 		*q = cur[:rem]
 		s.syncTxQFlagsLocked()
 	}
-	return dst, hasOpen, hasWindow
+	return dst, hasOpen, hasWindow, splitEvents
 }
 
 func (s *Session) packDatagrams(dst []byte, limit, maxPacketLimit, maxSessLimit int) []byte {
@@ -3041,6 +3169,10 @@ func (s *Session) computeStealthPad(lane *laneState, curPlainLen int, hasOpen, h
 		return 0
 	}
 	if hasOpen && curPlainLen < 240 {
+		// Avoid inflating already-split FastOpen handshake fragments with extra dummy padding.
+		if splitEnabled, _ := effectiveHandshakeSplit(s.opts.HandshakeSplit, s.opts.Stealth); splitEnabled && curPlainLen >= handshakeSplitFloor {
+			return 0
+		}
 		target := 120 + int(fastRandomUint32()%140)
 		if s.opts.Stealth == StealthHigh {
 			target = 220 + int(fastRandomUint32()%280)
@@ -3555,11 +3687,12 @@ func (s *Session) logStats() {
 			}
 		}
 	}
-	log.Printf("rill4 state=%s lanes=%d mtu=%d pace=%.1f deliv=%.1f base_loss=%.1f%% wire_tx=%d pay_tx=%d wire_rx=%d pay_rx=%d retx=%d syminf=%d peak_oo=%d unsent=%d emsgsize=%d",
+	log.Printf("rill4 state=%s lanes=%d mtu=%d pace=%.1f deliv=%.1f base_loss=%.1f%% wire_tx=%d pay_tx=%d wire_rx=%d pay_rx=%d retx=%d split=%d/%d/%d syminf=%d peak_oo=%d unsent=%d emsgsize=%d",
 		ccState, len(s.lanes), maxMTU, aggPace, aggDeliv, bulkLoss*100,
 		s.Stats.WireTxBytes.Load(), s.Stats.PayloadTxBytes.Load(),
 		s.Stats.WireRxBytes.Load(), s.Stats.PayloadRxBytes.Load(),
 		s.Stats.Retransmits.Load(),
+		s.Stats.SplitFragments.Load(), s.Stats.SplitPathSwitches.Load(), s.Stats.SplitDirAvoided.Load(),
 		s.arqTx.InflightCount(), s.Stats.PeakOOBytes.Load(),
 		s.Stats.UDPUnsent.Load(), s.Stats.UDPTooLarge.Load())
 }

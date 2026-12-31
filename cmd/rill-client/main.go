@@ -102,9 +102,10 @@ type flagBag struct {
 	mbps          float64
 	targetMbps    float64
 	cipher        string
-	cover         string
-	stealth       string
-	elastic       bool
+	cover          string
+	stealth        string
+	handshakeSplit string
+	elastic        bool
 	fastOpen      bool
 	strictOpen    bool
 	rotate        time.Duration
@@ -138,6 +139,7 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.StringVar(&b.cipher, "cipher", "auto", "cipher: auto, aes, or chacha")
 	fs.StringVar(&b.cover, "cover", "quic", "outer protocol stack: quic (standard RFC 9000/9001/9221 quic-go + TLS 1.3 ML-KEM-768), auto, webrtc, or raw (mimic accepted as alias)")
 	fs.StringVar(&b.stealth, "stealth", "standard", "traffic shaping level: off, standard, or high")
+	fs.StringVar(&b.handshakeSplit, "handshake-split", "auto", "phase-1 handshake anti-affinity split: auto, off, or bwr")
 	fs.BoolVar(&b.elastic, "elastic", false, "elastic lazy lane scaling (1-2 lanes idle, scales on demand)")
 	fs.BoolVar(&b.fastOpen, "fast-open", false, "optimistically reply before upstream connect confirmation (0-RTT)")
 	fs.BoolVar(&b.strictOpen, "strict-open", false, "wait for upstream connect confirmation before proxy reply (default; overrides -fast-open)")
@@ -350,6 +352,10 @@ func buildClientRunner(label string, cfg rill.ClientConfig) (net.Listener, *rill
 	if err != nil {
 		log.Fatal(err)
 	}
+	handshakeSplitMode, err := rill.ParseHandshakeSplitMode(cfg.HandshakeSplit)
+	if err != nil {
+		log.Fatal(err)
+	}
 	parsedPorts, err := rill.ParsePortSpec(cfg.PortRange)
 	if err != nil {
 		log.Fatal(err)
@@ -400,6 +406,7 @@ func buildClientRunner(label string, cfg rill.ClientConfig) (net.Listener, *rill
 			Cipher:          cipherID,
 			Cover:           coverMode,
 			Stealth:         stealthLevel,
+			HandshakeSplit:  handshakeSplitMode,
 			ElasticLanes:    cfg.Elastic,
 			FastOpen:        cfg.FastOpen && !cfg.StrictOpen,
 			RotateInterval:  rotateDur,
@@ -487,9 +494,10 @@ func runExport(args []string, asJSON bool) {
 		MaxMbps:     b.mbps,
 		TargetMbps:  b.targetMbps,
 		Cipher:      b.cipher,
-		Cover:       b.cover,
-		Stealth:     b.stealth,
-		Elastic:     b.elastic,
+		Cover:          b.cover,
+		Stealth:        b.stealth,
+		HandshakeSplit: b.handshakeSplit,
+		Elastic:        b.elastic,
 		FastOpen:    b.fastOpen && !b.strictOpen,
 		StrictOpen:  b.strictOpen,
 		Interface:   b.iface,
@@ -582,6 +590,9 @@ func mergeConfig(dst *rill.ClientConfig, src rill.ClientConfig) {
 	if src.Stealth != "" {
 		dst.Stealth = src.Stealth
 	}
+	if src.HandshakeSplit != "" {
+		dst.HandshakeSplit = src.HandshakeSplit
+	}
 	if src.Elastic {
 		dst.Elastic = true
 	}
@@ -655,6 +666,9 @@ func applyFlagOverrides(cfg *rill.ClientConfig, b *flagBag, set map[string]bool)
 	}
 	if set["stealth"] {
 		cfg.Stealth = b.stealth
+	}
+	if set["handshake-split"] {
+		cfg.HandshakeSplit = b.handshakeSplit
 	}
 	if set["elastic"] {
 		cfg.Elastic = b.elastic

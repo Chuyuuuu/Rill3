@@ -33,8 +33,9 @@ type PathFabric struct {
 	initialMbps  float64
 	ceilingMbps  float64
 	targetMbps   float64
-	maxLanes     int
-	hasAlternate bool
+	maxLanes       int
+	hasAlternate   bool
+	forceSplitWarm bool
 
 	// Flowlet lease state for single-stream DAPS scheduling.
 	lastFlowletLane uint32
@@ -59,18 +60,20 @@ func NewPathFabric(opts SessionOptions, now time.Time) *PathFabric {
 		initialMbps:  opts.InitialMbps,
 		ceilingMbps:  opts.MaxMbps,
 		targetMbps:   opts.TargetMbps,
-		maxLanes:     opts.Lanes,
-		hasAlternate: opts.HasAlternate,
+		maxLanes:       opts.Lanes,
+		hasAlternate:   opts.HasAlternate,
+		forceSplitWarm: opts.HandshakeSplit == HandshakeSplitBWR,
 	}
 }
 
-// InitialTargetLanes keeps one lane per available address family while idle.
+// InitialTargetLanes keeps one lane per available address family while idle,
+// or at least two hot lanes when explicit HandshakeSplitBWR demands first-stream splitting.
 func (f *PathFabric) InitialTargetLanes(elasticIdle bool) int {
 	if f.maxLanes <= 1 {
 		return 1
 	}
 	if elasticIdle {
-		if f.hasAlternate {
+		if f.hasAlternate || f.forceSplitWarm {
 			return min(2, f.maxLanes)
 		}
 		return 1
@@ -419,7 +422,7 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 			c.LastDelivBW > 0 && c.LastDelivBW < famBestBw*0.28 && c.LastDelivBW <= 600*1024 &&
 			c.Inflight >= c.InflightCap*25/100 && (el >= 0.12 || c.EffectiveQueueDelay() >= 60*time.Millisecond) &&
 			(g == nil || g.State != CCDrain):
-			// Uncorrelated single-lane stateful per-5-tuple ISP QoS throttle (MUST show active distress
+			// Uncorrelated single-lane stateful per-5-tuple stateful rate limiting (MUST show active distress
 			// while loaded, never triggered by lightly-scheduled or inter-request idle lanes!).
 			score = 5.0 + (1.0 - c.LastDelivBW/famBestBw)
 			isQoS = true

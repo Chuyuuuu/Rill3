@@ -265,6 +265,10 @@ func buildSessionOptions(cfg rill.ClientConfig) (rill.SessionOptions, error) {
 	if err != nil {
 		return rill.SessionOptions{}, err
 	}
+	handshakeSplitMode, err := rill.ParseHandshakeSplitMode(cfg.HandshakeSplit)
+	if err != nil {
+		return rill.SessionOptions{}, err
+	}
 	parsedPorts, err := rill.ParsePortSpec(cfg.PortRange)
 	if err != nil {
 		return rill.SessionOptions{}, err
@@ -289,6 +293,7 @@ func buildSessionOptions(cfg rill.ClientConfig) (rill.SessionOptions, error) {
 		Cipher:          cipherID,
 		Cover:           coverMode,
 		Stealth:         stealthLevel,
+		HandshakeSplit:  handshakeSplitMode,
 		ElasticLanes:    cfg.Elastic,
 		FastOpen:        cfg.FastOpen && !cfg.StrictOpen,
 		RotateInterval:  rotateDur,

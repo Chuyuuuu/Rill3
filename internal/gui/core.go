@@ -558,6 +558,10 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 	if err != nil {
 		return nil, err
 	}
+	handshakeSplitMode, err := rill.ParseHandshakeSplitMode(cfg.HandshakeSplit)
+	if err != nil {
+		return nil, err
+	}
 	parsedPorts, err := rill.ParsePortSpec(cfg.PortRange)
 	if err != nil {
 		return nil, err
@@ -602,6 +606,7 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 			Cipher:          cipherID,
 			Cover:           coverMode,
 			Stealth:         stealthLevel,
+			HandshakeSplit:  handshakeSplitMode,
 			ElasticLanes:    cfg.Elastic,
 			FastOpen:        cfg.FastOpen && !cfg.StrictOpen,
 			RotateInterval:  rotateDur,

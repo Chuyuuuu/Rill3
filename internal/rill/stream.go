@@ -184,6 +184,9 @@ type Stream struct {
 	txEnd   uint64
 	txReady bool
 
+	// Phase-1 handshake Dirichlet BWR + directional anti-affinity state (zero heap alloc).
+	split streamSplitState
+
 	// Incoming stream data (in-order ready queue + out-of-order reassembly).
 	inChunks    []*streamChunk
 	inBytes     int
@@ -204,17 +207,27 @@ type Stream struct {
 
 func newStream(s *Session, id uint32, accepted bool) *Stream {
 	ctx, cancel := context.WithCancel(s.ctx)
+	var splitSubMTU, splitBudget uint64
+	var splitAgg bool
+	if s != nil {
+		splitSubMTU, splitBudget, splitAgg = initStreamSplitState(s.opts.HandshakeSplit, s.opts.Stealth)
+	}
 	st := &Stream{
-		session:     s,
-		id:          id,
-		ctx:         ctx,
-		cancel:      cancel,
-		accepted:    accepted,
-		acceptCh:    make(chan struct{}),
-		readWake:    make(chan struct{}, 1),
-		writeWake:   make(chan struct{}, 1),
-		peerMaxOff:  streamInitWindow,
-		recvWindow:  streamInitWindow,
+		session:    s,
+		id:         id,
+		ctx:        ctx,
+		cancel:     cancel,
+		accepted:   accepted,
+		acceptCh:   make(chan struct{}),
+		readWake:   make(chan struct{}, 1),
+		writeWake:  make(chan struct{}, 1),
+		peerMaxOff: streamInitWindow,
+		recvWindow: streamInitWindow,
+		split: streamSplitState{
+			subMTUBudget: splitSubMTU,
+			budget:       splitBudget,
+			aggressive:   splitAgg,
+		},
 	}
 	if accepted {
 		close(st.acceptCh)

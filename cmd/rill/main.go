@@ -88,6 +88,7 @@ func main() {
 	coverName := fs.String("cover", "quic", "outer protocol stack: quic (standard RFC 9000/9001/9221 quic-go + TLS 1.3 ML-KEM-768), auto, webrtc, or raw")
 	quicCC := fs.String("quic-cc", "rill", "standard quic-go congestion control: rill (Rill/4 Coupled Elasticity CC) or cubic (quic-go default Cubic)")
 	stealthName := fs.String("stealth", "standard", "traffic shaping level: off, standard, or high")
+	handshakeSplitName := fs.String("handshake-split", "auto", "phase-1 handshake anti-affinity split: auto, off, or bwr")
 	sni := fs.String("sni", "www.apple.com", "standard QUIC / REALITY TLS 1.3 SNI server name")
 	rotateInterval := fs.Duration("rotate", 0, "optional proactive staggered lane rotation interval (e.g. 24s)")
 	psk := fs.String("psk", "", "optional extra pre-shared obfuscation key")
@@ -122,6 +123,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	handshakeSplitMode, err := rill.ParseHandshakeSplitMode(*handshakeSplitName)
+	if err != nil {
+		log.Fatal(err)
+	}
 	parsedPorts, err := rill.ParsePortSpec(*portRange)
 	if err != nil {
 		log.Fatal(err)
@@ -140,6 +145,7 @@ func main() {
 		Cipher:          cipherID,
 		Cover:           coverMode,
 		Stealth:         stealthLevel,
+		HandshakeSplit:  handshakeSplitMode,
 		ElasticLanes:    elastic,
 		FastOpen:        fastOpen && !strictOpen,
 		RotateInterval:  *rotateInterval,
