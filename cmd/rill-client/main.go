@@ -142,7 +142,7 @@ func registerFlags(fs *flag.FlagSet, b *flagBag) {
 	fs.Float64Var(&b.mbps, "mbps", 1000, "maximum aggregate UDP send rate in Mbps")
 	fs.Float64Var(&b.targetMbps, "target-mbps", 0, "optional Brutal-style floor bandwidth in Mbps (0 = pure adaptive)")
 	fs.StringVar(&b.cipher, "cipher", "auto", "cipher: auto, aes, or chacha")
-	fs.StringVar(&b.cover, "cover", "quic", "outer protocol stack: quic, masque (HTTP/3 MASQUE + HTTP/2 HTTPT), auto, webrtc, or raw")
+	fs.StringVar(&b.cover, "cover", "reality", "outer protocol stack: reality (default), masque, upgen, quic (legacy), auto, webrtc, or raw")
 	fs.StringVar(&b.stealth, "stealth", "standard", "traffic shaping level: off, standard, or high")
 	fs.StringVar(&b.handshakeSplit, "handshake-split", "auto", "phase-1 handshake anti-affinity split: auto, off, or bwr")
 	fs.StringVar(&b.entries, "entries", "", "comma-separated multi-entry edge endpoints (e.g. e1.example.com:443,e2.example.com:443)")
@@ -767,7 +767,7 @@ func applyConfigDefaults(cfg *rill.ClientConfig) {
 		cfg.MaxMbps = 1000
 	}
 	if cfg.Cover == "" {
-		cfg.Cover = "quic"
+		cfg.Cover = "reality"
 	}
 	if cfg.SNI == "" {
 		cfg.SNI = "www.apple.com"

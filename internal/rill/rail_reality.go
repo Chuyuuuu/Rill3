@@ -233,6 +233,9 @@ func (s *Server) ServeRealityTCP(ln net.Listener, fallbackAddr string) error {
 	if id == nil {
 		return errors.New("rill reality server requires Identity or Peers")
 	}
+	if s.Options.Cover.IsUPGen() {
+		return s.serveUPGenTCP(ln)
+	}
 	if s.useMasqueTCP() {
 		return s.serveMasqueTCP(ln, fallbackAddr)
 	}
@@ -404,6 +407,9 @@ func (c *Client) dialTCPForIface(ctx context.Context, addr, ifaceName string) (n
 // DialRealitySession establishes a standalone post-quantum Rill session over standard Go
 // crypto/tls TLS 1.3 (X25519MLKEM768) or HTTP/2 HTTPT when UDP is blocked or -tcp-rail always is selected.
 func (c *Client) DialRealitySession(addr string) (*Session, error) {
+	if c.Options.Cover.IsUPGen() {
+		return c.dialUPGenTCPSession(addr)
+	}
 	cands := c.buildTCPDialCandidates(addr, 0)
 	if len(cands) == 0 {
 		return nil, errors.New("rill: no TCP endpoint configured")
@@ -427,7 +433,9 @@ func (c *Client) DialRealitySession(addr string) (*Session, error) {
 			return nil, err
 		}
 		opts := c.Options
-		opts.Cover = CoverMasque
+		if !opts.Cover.IsMasque() {
+			opts.Cover = CoverMasque
+		}
 		sess := NewPlainSession(c.ctx, false, resp.SessionID, opts)
 		sess.onDatagram = c.dispatchServerDatagram
 		pump.sess = sess

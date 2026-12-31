@@ -25,13 +25,14 @@ import (
 // Rill/4 serves a genuine CA-signed X.509 certificate chain instead of a self-signed
 // Ed25519 leaf, eliminating the primary active-probing fingerprint on public servers.
 type TLSServerConfig struct {
-	CertFile   string              // Static PEM certificate chain path (auto hot-reloads on mtime change)
-	KeyFile    string              // Static PEM private key path
-	ACMEDomain string              // Comma-separated domains for built-in ACME / Let's Encrypt autocert
-	ACMEEmail  string              // Optional contact email for ACME registration
-	ACMECache  string              // Persistent ACME cert cache directory (defaults to ./rill-acme-cache)
-	ACMEHTTP   string              // Optional HTTP-01 challenge listen address (e.g. ":80")
-	StaticCert *stdtls.Certificate // Optional in-memory certificate (tests & embedded servers)
+	CertFile       string              // Static PEM certificate chain path (auto hot-reloads on mtime change)
+	KeyFile        string              // Static PEM private key path
+	ACMEDomain     string              // Comma-separated domains for built-in ACME / Let's Encrypt autocert
+	ACMEEmail      string              // Optional contact email for ACME registration
+	ACMECache      string              // Persistent ACME cert cache directory (defaults to ./rill-acme-cache)
+	ACMEHTTP       string              // Optional HTTP-01 challenge listen address (e.g. ":80")
+	StaticCert     *stdtls.Certificate // Optional in-memory certificate (tests & embedded servers)
+	RealityCertPad int                 // Optional target leaf DER length (bytes) to align encrypted REALITY handshake size
 }
 
 // HasRealCert reports whether the server is configured with a non-self-signed certificate source.
@@ -106,11 +107,11 @@ func newCertProvider(cfg TLSServerConfig, id *Identity, fallbackSNI string) (*ce
 		return p, nil
 	}
 
-	// Legacy self-signed Ed25519 leaf fallback (when no real cert/ACME is configured).
+	// Legacy / REALITY self-signed Ed25519 leaf fallback (when no real cert/ACME is configured).
 	if id == nil {
 		return nil, errors.New("rill tls: missing server identity and certificate configuration")
 	}
-	der, err := id.serverCertDER(fallbackSNI)
+	der, err := id.serverCertDERWithPad(fallbackSNI, cfg.RealityCertPad)
 	if err != nil {
 		return nil, err
 	}
@@ -123,6 +124,26 @@ func newCertProvider(cfg TLSServerConfig, id *Identity, fallbackSNI string) (*ce
 	p.cachedStd.Store(sc)
 	p.cachedMeta.Store(toMetaTLSCert(sc))
 	return p, nil
+}
+
+// AlignRealityCertSize regenerates the REALITY Ed25519 leaf certificate padded to targetBytes
+// (measured from the genuine donor website) and atomically swaps it in for future handshakes.
+func (p *certProvider) AlignRealityCertSize(targetBytes int) {
+	if p == nil || p.HasRealCert() || p.id == nil || targetBytes < 800 || targetBytes > realityCertLenCap {
+		return
+	}
+	der, err := p.id.serverCertDERWithPad(p.fallbackSNI, targetBytes)
+	if err != nil {
+		return
+	}
+	leaf, _ := x509.ParseCertificate(der)
+	sc := &stdtls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  p.id.LocalPriv,
+		Leaf:        leaf,
+	}
+	p.cachedStd.Store(sc)
+	p.cachedMeta.Store(toMetaTLSCert(sc))
 }
 
 func (p *certProvider) HasRealCert() bool {

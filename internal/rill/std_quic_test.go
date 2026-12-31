@@ -747,8 +747,8 @@ func TestStdQUIC_Fast1RTT_MetadataBindingAndTableIsolation(t *testing.T) {
 	var aliceServerDCID, aliceClientDCID [stdFast1RTTCIDLen]byte
 	for _, l := range aliceSess.lanes {
 		if l.fastQUIC != nil {
-			aliceServerDCID = l.fastQUIC.txDCID
-			aliceClientDCID = l.fastQUIC.rxDCID
+			copy(aliceServerDCID[:], l.fastQUIC.txDCID[:stdFast1RTTCIDLen])
+			copy(aliceClientDCID[:], l.fastQUIC.rxDCID[:stdFast1RTTCIDLen])
 			break
 		}
 	}
@@ -883,7 +883,7 @@ func TestStdQUIC_Fast1RTT_BootstrapPNBoundAndClosedSessionAttach(t *testing.T) {
 	sDCID := [stdFast1RTTCIDLen]byte{5, 6, 7, 8}
 	meta := newStdQUICConnMeta(true)
 	meta.mu.Lock()
-	meta.clientDCIDs[cDCID] = struct{}{}
+	meta.clientDCIDs[makeCIDKey(cDCID[:])] = struct{}{}
 	meta.serverDCIDs[sDCID] = struct{}{}
 	meta.max1RTTTxPN, meta.has1RTTTxPN = stdFast1RTTBootstrapMaxPN-1, true
 	meta.max1RTTRxPN, meta.has1RTTRxPN = stdFast1RTTBootstrapMaxPN-1, true

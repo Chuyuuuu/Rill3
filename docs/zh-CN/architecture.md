@@ -4,12 +4,17 @@
 
 [纯 UDP 示例配置](getting-started.md)用 UDP 承载 QUIC，两端都加 `-no-racing`，客户端另加 `-tcp-rail off`。每段新数据只首发一次。前一段尚未到达时，发送端可以通过另一条 UDP 路径发送后续偏移的数据。接收端按流偏移连续交付。
 
-## 1. QUIC v1、HTTP/3 MASQUE 与 TLS 1.3
+## 1. 默认双栈 REALITY、HTTP/3 MASQUE 与可选 UPGen
 
-- **QUIC v1 与 HTTP/3 MASQUE（`-cover quic|masque`）**。每条 UDP 通道用 `github.com/metacubex/quic-go` 与 `github.com/metacubex/tls` 独立完成 TLS 1.3 握手（默认开启 ClientHello SNI 分片乱序，对抗线速 QUIC Initial SNI 解析），ALPN 为 `h3`，支持 `X25519MLKEM768` 和 `X25519`。
-- **真实 CA / ACME 证书与站点回落（HTTPT + MASQUE）**。服务端配置 `-tls-cert`/`-tls-key`（自动热重载）或内置 ACME `-acme-domain` 时，自动启用标准 **HTTP/3 `Extended CONNECT` (`:protocol=connect-udp`)** 与 **HTTP/2 全双工 `POST`** 引导。所有未认证请求与主动探测由 `-web-fallback` 反向代理、`-web-root` 静态目录或内置默认静态站透明响应，并在 TCP HTTPS 响应中通告 `Alt-Svc: h3`。客户端在完成标准 CA 证书链校验的同时，额外验证服务端以固定 Ed25519 私钥对 `TLS Exporter || 响应字段` 签名的 `X-Capsule-Token`，保留完整的端到端抗中间人安全。
+- **默认开箱即用双栈 REALITY（`-cover reality`，零域名/零证书）**。针对无自购域名与 CA 证书的裸 IP 部署，[reality_knock.go](../../internal/rill/reality_knock.go) 在握手触发之前完成防重放密码学门禁：
+  - **QUIC-REALITY（UDP）**：合法客户端经 `quic.Transport.ConnectionIDGenerator` 在标准 QUIC v1 Initial 报头的 16 字节 `SCID` 中携带 `salt[8] || HMAC-SHA256(knockKey, 30s时间窗 || salt)[:8]`（保持 `TokenLen=0`）。服务端在 [std_quic_mux.go](../../internal/rill/std_quic_mux.go)（以及多入口 `coreIngressPacketConn`）进入 `quic-go` 之前纳秒级验签；所有主动探测与重放首包均由 RFC 9000 §8.1 3x 抗放大 [fallback.go](../../internal/rill/fallback.go) 全程 L4 透明转发至回落目标 HTTP/3 站（`-reality-dest`），绝不暴露自签证书。
+  - **TCP-REALITY（TCP）**：合法客户端经标准 `crypto/tls.Config.Rand` 将 `salt[16] || HMAC-SHA256(knockKey, 30s时间窗 || ClientRandom || salt)[:16]` 写入 TLS 1.3 `ClientHello.SessionID`（保持 `ClientRandom` 完整随机熵且零 TLS 摘要失配）。服务端在 `tls.Server` 握手前 Peek 原始字节，未通过或重放的探针直接 L4 透传至真实目标 HTTPS 站。
+  - **被动握手长度对齐与内层协议**：认证通过后服务端使用 X25519MLKEM768 加密下发按回落目标站证书链长度自动填充对齐的 Ed25519 证书，并统一运行 HTTP/3 MASQUE + HTTP/2 HTTPT + `Fast1RTT`（支持 16B 下行 `ClientDCID` 零拷贝短包头）+ 客户端 Ed25519 钉扎（防止误转目标站时泄露凭据）。
+- **真实 CA / ACME 证书与站点回落（`-cover masque`）**。服务端配置 `-tls-cert`/`-tls-key`（自动热重载）或内置 ACME `-acme-domain` 时，自动启用标准 **HTTP/3 `Extended CONNECT` (`:protocol=connect-udp`)** 与 **HTTP/2 全双工 `POST`** 引导。所有未认证请求与主动探测由 `-web-fallback` 反向代理、`-web-root` 静态目录或内置默认静态站透明响应，并在 TCP HTTPS 响应中通告 `Alt-Svc: h3`。客户端在完成标准 CA 证书链校验的同时，额外验证服务端以固定 Ed25519 私钥对 `TLS Exporter || 响应字段` 签名的 `X-Capsule-Token`，保留完整的端到端抗中间人安全。
+- **可选 UPGen 不可识别协议生成（`-cover upgen`，按对端派生帧格式与 `Ex1`–`Ex4` 封装规则）**。[upgen.go](../../internal/rill/upgen.go) 为每套部署密钥通过 HKDF 确定性派生独一无二的协议规范（从 4 类满足 `Ex1`–`Ex4` 结构规则的首包封装及独立 2–6B 数据面二进制头/掩码中采样），无须域名、证书与回落目标站即可在任意 UDP/TCP 端口零回包静默抵抗主动探测与全加密熵检测。
+- **QUIC v1 与兼容模式（`-cover quic`）**。保留标准 `quic-go` + `metacubex/tls`（默认开启 USENIX ’25 ClientHello SNI 乱序分片与 `X25519MLKEM768`）及 `-allow-legacy-auth` 滚动迁移兼容。
 - **连接认证与会话准入**。每条连接禁用 TLS 1.3 会话恢复并执行完整握手，客户端在首条流或 HTTP/3/HTTP/2 认证头中发送绑定该连接 TLS Exporter 的 Ed25519 签名。服务端通过 `MultiIdentity` 验签，创建时保存匹配的客户端公钥。QUIC 和 TCP 共用准入逻辑，在会话锁内核对创建者、当前实例和存活状态，再消耗加入序号。详见[线协议](protocol.md)与[验证范围](../../formal/README.zh-CN.md)。
-- **Fast1RTT**。使用默认 `-quic-cc rill` 时，两端可在标准 QUIC 或 HTTP/3 MASQUE 认证后无缝切换至 [QUIC 原地加解密](../../internal/rill/std_quic_fast1rtt.go)。短包头、DATAGRAM 类型和认证标签合计 26 字节，另计 ACK、Rill 帧、填充以及 UDP 和 IP 头。发送端每隔 64–192 MiB 随机轮换密钥。协商未成功或任一端选择 `-quic-cc cubic` 时，在 `quic` 模式下使用 RFC 9221 DATAGRAM，在 `masque` 模式下使用 RFC 9297 HTTP/3 Stream DATAGRAM。
+- **Fast1RTT**。使用默认 `-quic-cc rill` 时，两端可在标准 QUIC、QUIC-REALITY 或 HTTP/3 MASQUE 认证后无缝切换至 [QUIC 原地加解密](../../internal/rill/std_quic_fast1rtt.go)。发送端每隔 64–192 MiB 随机轮换 RFC 9001 §6 KeyPhase 密钥。协商未成功或任一端选择 `-quic-cc cubic` 时，在 `quic` 模式下使用 RFC 9221 DATAGRAM，在 `reality`/`masque` 模式下使用 RFC 9297 HTTP/3 Stream DATAGRAM。
 
 ## 2. 多入口聚合、真多归属与 Phase-1 拆流
 

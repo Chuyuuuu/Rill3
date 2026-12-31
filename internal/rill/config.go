@@ -238,7 +238,7 @@ func FormatClientURI(cfg ClientConfig) (string, error) {
 	if cfg.Lanes > 0 {
 		q.Set("lanes", strconv.Itoa(cfg.Lanes))
 	}
-	if cfg.Cover != "" && cfg.Cover != "mimic" && cfg.Cover != "quic" {
+	if cfg.Cover != "" && cfg.Cover != "reality" {
 		q.Set("cover", cfg.Cover)
 	}
 	if cfg.Stealth != "" && cfg.Stealth != "standard" {

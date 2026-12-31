@@ -125,6 +125,7 @@ type Identity struct {
 
 	tlsCertMu sync.Mutex
 	tlsCerts  map[string][]byte // cached self-signed X.509 DER cert per SNI for standard TLS 1.3
+	upgenProf atomic.Pointer[upgenProfile]
 }
 
 // LoadIdentity loads client/server Ed25519 certificates and private key from dir.

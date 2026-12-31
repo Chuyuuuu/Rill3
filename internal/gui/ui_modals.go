@@ -84,7 +84,7 @@ func (g *guiApp) openEditModal(name string, cfg *rill.ClientConfig) {
 		g.edServerPub.SetText("")
 		g.edListen.SetText("127.0.0.1:18785")
 		g.edSNI.SetText("www.apple.com")
-		g.edCover.SetText("masque")
+		g.edCover.SetText("reality")
 		g.edTcpRail.SetText("auto")
 		g.edStealth.SetText("standard")
 		g.edSplit.SetText("auto")
@@ -456,7 +456,7 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 			}
 			cover := strings.TrimSpace(g.edCover.Text())
 			if cover == "" {
-				cover = "quic"
+				cover = "reality"
 			}
 			var cfg rill.ClientConfig
 			if g.editBaseCfg != nil {
@@ -551,7 +551,7 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 	if g.editShowAdv {
 		items = append(items,
 			rowPair("独立端口（并发模式）", &g.edListen, "127.0.0.1:18785", true, "TLS SNI", &g.edSNI, "edge.example.com", true),
-			rowPair("外层协议 (masque/quic)", &g.edCover, "masque", true, "TCP 轨道 (auto/always/off)", &g.edTcpRail, "auto", true),
+			rowPair("外层协议 (reality/masque/upgen/quic)", &g.edCover, "reality", true, "TCP 轨道 (auto/always/off)", &g.edTcpRail, "auto", true),
 			rowPair("整形等级 (standard/high)", &g.edStealth, "standard", true, "首包拆分 (auto/bwr/off)", &g.edSplit, "auto", true),
 			rowPair("通道数 (1-16)", &g.edLanes, "4", true, "起步速率 Mbps", &g.edInitial, "80", true),
 			rowPair("上限速率 Mbps", &g.edMax, "400", true, "目标底噪 Mbps", &g.edTarget, "0", true),

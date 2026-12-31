@@ -1528,7 +1528,15 @@ func (s *Session) laneLocalIP(l *laneState) netip.Addr {
 }
 
 func (s *Session) HandleClientDatagram(l *laneState, pkt []byte) {
-	if s.opts.Cover == CoverWebRTC {
+	if s.opts.Cover == CoverUPGen {
+		if _, ok := s.crypto.id.ParseUPGenDataToken(pkt); ok {
+			s.HandleDataDatagramCovered(l, CoverUPGen, pkt, nil, netip.AddrPort{})
+			return
+		}
+		if raw, _, ok := s.crypto.id.UnwrapControlCover(pkt); ok {
+			pkt = raw
+		}
+	} else if s.opts.Cover == CoverWebRTC {
 		if _, ok := ParseWebRTCDataToken(pkt); ok {
 			s.HandleDataDatagramCovered(l, CoverWebRTC, pkt, nil, netip.AddrPort{})
 			return
@@ -1567,7 +1575,9 @@ func (s *Session) HandleDataDatagramCovered(l *laneState, mode CoverMode, pkt []
 	var plain []byte
 	var pktNum uint64
 	var err error
-	if mode == CoverWebRTC {
+	if mode == CoverUPGen {
+		plain, pktNum, err = s.crypto.OpenDataUPGen(buf[:0], pkt, l.token, l.id, largest)
+	} else if mode == CoverWebRTC {
 		plain, pktNum, err = s.crypto.OpenDataWebRTC(buf[:0], pkt, l.token, l.id, largest)
 	} else {
 		pktNum = ReconstructPktNum(largest, be.Uint32(hdr[9:13]))

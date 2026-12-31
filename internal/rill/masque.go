@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	stdtls "crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -188,7 +189,7 @@ func extractBearerToken(hdr string) ([]byte, bool) {
 	return raw, true
 }
 
-func buildMasqueQUICClientTLSConfig(sni string, opts SessionOptions) (*mtls.Config, error) {
+func buildMasqueQUICClientTLSConfig(id *Identity, sni string, opts SessionOptions) (*mtls.Config, error) {
 	if sni == "" {
 		sni = "www.apple.com"
 	}
@@ -196,7 +197,7 @@ func buildMasqueQUICClientTLSConfig(sni string, opts SessionOptions) (*mtls.Conf
 	if err != nil {
 		return nil, err
 	}
-	return &mtls.Config{
+	cfg := &mtls.Config{
 		ServerName:             sni,
 		RootCAs:                roots,
 		InsecureSkipVerify:     opts.TLSInsecure,
@@ -205,10 +206,20 @@ func buildMasqueQUICClientTLSConfig(sni string, opts SessionOptions) (*mtls.Conf
 		NextProtos:             []string{"h3"},
 		CurvePreferences:       []mtls.CurveID{mtls.X25519MLKEM768, mtls.X25519},
 		SessionTicketsDisabled: true,
-	}, nil
+	}
+	// In bare-IP REALITY mode (no custom CA provided), pin the server's Ed25519 certificate
+	// during TLS 1.3 handshake so bearer auth tokens are NEVER leaked if redirected to a donor site.
+	if opts.Cover.IsReality() && opts.CAFile == "" && len(opts.CAPEM) == 0 && !opts.TLSInsecure && id != nil && len(id.PeerPub) == ed25519.PublicKeySize {
+		peerPub := id.PeerPub
+		cfg.InsecureSkipVerify = true
+		cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			return verifyPinnedEd25519Cert(peerPub, rawCerts)
+		}
+	}
+	return cfg, nil
 }
 
-func buildMasqueTCPClientTLSConfig(sni string, opts SessionOptions) (*stdtls.Config, error) {
+func buildMasqueTCPClientTLSConfig(id *Identity, sni string, opts SessionOptions) (*stdtls.Config, error) {
 	if sni == "" {
 		sni = "www.apple.com"
 	}
@@ -216,7 +227,7 @@ func buildMasqueTCPClientTLSConfig(sni string, opts SessionOptions) (*stdtls.Con
 	if err != nil {
 		return nil, err
 	}
-	return &stdtls.Config{
+	cfg := &stdtls.Config{
 		ServerName:             sni,
 		RootCAs:                roots,
 		InsecureSkipVerify:     opts.TLSInsecure,
@@ -225,7 +236,20 @@ func buildMasqueTCPClientTLSConfig(sni string, opts SessionOptions) (*stdtls.Con
 		NextProtos:             []string{"h2"},
 		CurvePreferences:       []stdtls.CurveID{stdtls.X25519MLKEM768, stdtls.X25519},
 		SessionTicketsDisabled: true,
-	}, nil
+	}
+	if opts.Cover.IsReality() && id != nil && len(id.PeerPub) == ed25519.PublicKeySize {
+		// Embed time-bound replay-resistant knock into TLS 1.3 ClientHello.SessionID (via stdlib Rand)
+		// while keeping ClientRandom 100% unmodified crypto/rand.
+		cfg.Rand = newTCPRealityRand(deriveRealityKnockKey(id.PeerPub, id.PSK))
+		if opts.CAFile == "" && len(opts.CAPEM) == 0 && !opts.TLSInsecure {
+			peerPub := id.PeerPub
+			cfg.InsecureSkipVerify = true
+			cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				return verifyPinnedEd25519Cert(peerPub, rawCerts)
+			}
+		}
+	}
+	return cfg, nil
 }
 
 // --- Server-Side HTTP/3 MASQUE (RFC 9114 / 9297 / 9298) + Fast1RTT Handoff ---
@@ -353,7 +377,7 @@ func (m *masqueQUICServer) handleHTTP3(w mhttp.ResponseWriter, r *mhttp.Request)
 		return
 	}
 	rawAuth, ok := extractBearerToken(r.Header.Get("Proxy-Authorization"))
-	if !ok || (len(rawAuth) != stdAuthReqLen && len(rawAuth) != stdAuthReqLen+stdFast1RTTMetaLen) {
+	if !ok || len(rawAuth) < stdAuthReqLen || len(rawAuth) > stdAuthReqLen+32+1+20+stdFast1RTTCIDLen {
 		m.fallback.ServeHTTP(w, r)
 		return
 	}
@@ -375,15 +399,28 @@ func (m *masqueQUICServer) handleHTTP3(w mhttp.ResponseWriter, r *mhttp.Request)
 	var (
 		hasFastMeta bool
 		clientRand  [32]byte
-		clientDCID  [stdFast1RTTCIDLen]byte
+		clientDCID  []byte
 		serverDCID  [stdFast1RTTCIDLen]byte
 	)
-	if req.Flags&stdAuthFlagFast1RTT != 0 && len(rawAuth) == stdAuthReqLen+stdFast1RTTMetaLen {
+	if req.Flags&stdAuthFlagFast1RTT != 0 {
 		meta := rawAuth[stdAuthReqLen:]
-		copy(clientRand[:], meta[0:32])
-		copy(clientDCID[:], meta[32:36])
-		copy(serverDCID[:], meta[36:40])
-		hasFastMeta = true
+		if len(meta) == stdFast1RTTMetaLen {
+			// Legacy 40-byte Fast1RTT meta: [32B clientRand | 4B clientDCID | 4B serverDCID]
+			copy(clientRand[:], meta[0:32])
+			clientDCID = append([]byte(nil), meta[32:36]...)
+			copy(serverDCID[:], meta[36:40])
+			hasFastMeta = true
+		} else if len(meta) >= 32+1+4+stdFast1RTTCIDLen {
+			// Variable clientDCID Fast1RTT meta (e.g. 16B QUIC-REALITY SCID):
+			// [32B clientRand | 1B cidLen | clientDCID[cidLen] | 4B serverDCID]
+			cidLen := int(meta[32])
+			if cidLen >= 4 && cidLen <= 20 && len(meta) == 32+1+cidLen+stdFast1RTTCIDLen {
+				copy(clientRand[:], meta[0:32])
+				clientDCID = append([]byte(nil), meta[33:33+cidLen]...)
+				copy(serverDCID[:], meta[33+cidLen:33+cidLen+stdFast1RTTCIDLen])
+				hasFastMeta = true
+			}
+		}
 	}
 
 	conn := info.conn
@@ -423,8 +460,8 @@ func (m *masqueQUICServer) handleHTTP3(w mhttp.ResponseWriter, r *mhttp.Request)
 	if !cubicMode && hasFastMeta && mux != nil && connMeta != nil {
 		if cr, cliSec, srvSec, ok := connMeta.keyLog.PopSingle(); ok &&
 			subtle.ConstantTimeCompare(cr[:], clientRand[:]) == 1 &&
-			connMeta.verifyFastMeta(clientDCID, serverDCID) {
-			if fc, ferr := newFastQUICCrypto(r.TLS.CipherSuite, srvSec, cliSec, clientDCID, serverDCID, stdFast1RTTStartPN); ferr == nil {
+			connMeta.verifyFastMetaVar(clientDCID, serverDCID) {
+			if fc, ferr := newFastQUICCryptoVar(r.TLS.CipherSuite, srvSec, cliSec, clientDCID, serverDCID[:], stdFast1RTTStartPN); ferr == nil {
 				bootDone := make(chan struct{})
 				var bootClosed atomic.Bool
 				closeBootstrap := func() {
@@ -432,14 +469,14 @@ func (m *masqueQUICServer) handleHTTP3(w mhttp.ResponseWriter, r *mhttp.Request)
 						return
 					}
 					close(bootDone)
-					cids := connMeta.clientDCIDSnapshot(clientDCID)
+					cids := connMeta.clientDCIDSnapshotVar(clientDCID)
 					for _, cid := range cids {
-						mux.SuppressOutgoingPeerDCID(remoteAP, cid)
+						mux.SuppressOutgoingPeerDCIDKey(remoteAP, cid)
 					}
 					go func() {
 						defer func() {
 							for _, cid := range cids {
-								mux.UnsuppressOutgoingPeerDCID(remoteAP, cid)
+								mux.UnsuppressOutgoingPeerDCIDKey(remoteAP, cid)
 							}
 						}()
 						_ = conn.CloseWithError(0, "")
@@ -628,11 +665,18 @@ func (c *Client) dialMasqueQUICConn(
 		return
 	}
 	mux := newStdQUICMuxConn(sock, false, isV6)
-	cidLen := stdQUICClientConnIDLen
-	if !cubicMode {
-		cidLen = stdFast1RTTCIDLen
+	if c.Options.Cover.IsReality() && c.Identity != nil && len(c.Identity.PeerPub) == ed25519.PublicKeySize {
+		tr = &quic.Transport{
+			Conn:                  mux,
+			ConnectionIDGenerator: newQuicRealityCIDGen(deriveRealityKnockKey(c.Identity.PeerPub, c.Identity.PSK)),
+		}
+	} else {
+		cidLen := stdQUICClientConnIDLen
+		if !cubicMode {
+			cidLen = stdFast1RTTCIDLen
+		}
+		tr = &quic.Transport{Conn: mux, ConnectionIDLength: cidLen}
 	}
-	tr = &quic.Transport{Conn: mux, ConnectionIDLength: cidLen}
 
 	sni := strings.TrimSpace(sniOverride)
 	if sni == "" {
@@ -643,7 +687,7 @@ func (c *Client) dialMasqueQUICConn(
 			sni = h
 		}
 	}
-	tlsConf, terr := buildMasqueQUICClientTLSConfig(sni, c.Options)
+	tlsConf, terr := buildMasqueQUICClientTLSConfig(c.Identity, sni, c.Options)
 	if terr != nil {
 		_ = tr.Close()
 		_ = sock.Close()
@@ -705,20 +749,29 @@ func (c *Client) dialMasqueQUICConn(
 		wantFast   bool
 		cliSec     []byte
 		srvSec     []byte
-		clientDCID [stdFast1RTTCIDLen]byte
+		clientDCID []byte
 		serverDCID [stdFast1RTTCIDLen]byte
-		meta       [stdFast1RTTMetaLen]byte
+		metaBuf    [32 + 1 + 20 + stdFast1RTTCIDLen]byte
+		metaLen    int
 	)
 	if !cubicMode && cliMeta != nil {
 		if cr, cs, ss, ok1 := cliMeta.keyLog.PopSingle(); ok1 {
-			if cDCID, sDCID, ok2 := mux.ObservedClientHandshakeCIDs(); ok2 && cliMeta.verifyFastMeta(cDCID, sDCID) {
+			if cDCID, sDCID, ok2 := mux.ObservedClientHandshakeCIDsVar(); ok2 && cliMeta.verifyFastMetaVar(cDCID, sDCID) {
 				wantFast = true
 				cliSec, srvSec = cs, ss
 				clientDCID, serverDCID = cDCID, sDCID
 				flags |= stdAuthFlagFast1RTT
-				copy(meta[0:32], cr[:])
-				copy(meta[32:36], cDCID[:])
-				copy(meta[36:40], sDCID[:])
+				copy(metaBuf[0:32], cr[:])
+				if len(cDCID) == stdFast1RTTCIDLen {
+					copy(metaBuf[32:36], cDCID)
+					copy(metaBuf[36:40], sDCID[:])
+					metaLen = stdFast1RTTMetaLen
+				} else {
+					metaBuf[32] = byte(len(cDCID))
+					copy(metaBuf[33:33+len(cDCID)], cDCID)
+					copy(metaBuf[33+len(cDCID):33+len(cDCID)+stdFast1RTTCIDLen], sDCID[:])
+					metaLen = 32 + 1 + len(cDCID) + stdFast1RTTCIDLen
+				}
 			}
 		}
 	}
@@ -731,10 +784,10 @@ func (c *Client) dialMasqueQUICConn(
 		err = rerr
 		return
 	}
-	var rawTok [stdAuthReqLen + stdFast1RTTMetaLen]byte
+	var rawTok [stdAuthReqLen + 32 + 1 + 20 + stdFast1RTTCIDLen]byte
 	tokN := copy(rawTok[:], reqBytes[:])
 	if wantFast {
-		tokN += copy(rawTok[tokN:], meta[:])
+		tokN += copy(rawTok[tokN:], metaBuf[:metaLen])
 	}
 	bearer := "Bearer " + base64.RawURLEncoding.EncodeToString(rawTok[:tokN])
 
@@ -816,8 +869,8 @@ func (c *Client) dialMasqueQUICConn(
 		return
 	}
 
-	if wantFast && resp.Flags&stdAuthFlagFast1RTT != 0 && cliMeta.verifyFastMeta(clientDCID, serverDCID) {
-		fc, ferr := newFastQUICCrypto(tlsState.CipherSuite, cliSec, srvSec, serverDCID, clientDCID, stdFast1RTTStartPN)
+	if wantFast && resp.Flags&stdAuthFlagFast1RTT != 0 && cliMeta.verifyFastMetaVar(clientDCID, serverDCID) {
+		fc, ferr := newFastQUICCryptoVar(tlsState.CipherSuite, cliSec, srvSec, serverDCID[:], clientDCID, stdFast1RTTStartPN)
 		if ferr == nil {
 			mux.SuppressAllWrites()
 			_ = tr.Close()
@@ -1138,6 +1191,66 @@ func (s *Server) serveMasqueTCP(ln net.Listener, fallbackAddr string) error {
 		return err
 	}
 
+	// True TCP-REALITY mode (bare-IP default without real CA cert): peek raw TLS ClientHello
+	// BEFORE crypto/tls.Server runs. Unauthenticated & replayed probes are transparently
+	// L4-spliced to the genuine donor HTTPS site — Rill NEVER exposes a self-signed certificate!
+	if tcpGate := s.getTCPRealityGate(); tcpGate != nil {
+		donorAddr := s.effectiveRealityDest()
+		if donorAddr == "" {
+			donorAddr = fallbackAddr
+		}
+		go func() {
+			<-s.ctx.Done()
+			_ = ln.Close()
+		}()
+		for {
+			rawConn, aerr := ln.Accept()
+			if aerr != nil {
+				if s.ctx.Err() != nil {
+					return nil
+				}
+				return aerr
+			}
+			go func(rc net.Conn) {
+				if tc, ok := rc.(*net.TCPConn); ok {
+					_ = tc.SetNoDelay(true)
+				}
+				var entryID uint16
+				if ec, ok := rc.(interface{ EntryID() uint16 }); ok {
+					entryID = ec.EntryID()
+				}
+				br := bufio.NewReaderSize(rc, 4096)
+				_ = rc.SetReadDeadline(time.Now().Add(6 * time.Second))
+				authed := tcpGate.AuthorizeClientHello(br)
+				_ = rc.SetReadDeadline(time.Time{})
+				if !authed {
+					spliceWithPrefix(&prefixedConn{Conn: rc, r: br}, nil, donorAddr)
+					return
+				}
+				tlsConn := stdtls.Server(&prefixedConn{Conn: rc, r: br}, tlsConf)
+				_ = tlsConn.SetDeadline(time.Now().Add(8 * time.Second))
+				hsCtx, hsCancel := context.WithTimeout(s.ctx, 8*time.Second)
+				herr := tlsConn.HandshakeContext(hsCtx)
+				hsCancel()
+				if herr != nil {
+					_ = tlsConn.Close()
+					return
+				}
+				_ = tlsConn.SetDeadline(time.Time{})
+				defer tlsConn.Close()
+				connCtx := s.ctx
+				if entryID != 0 {
+					connCtx = context.WithValue(connCtx, tcpEntryCtxKey{}, entryID)
+				}
+				h2Srv.ServeConn(tlsConn, &http2.ServeConnOpts{
+					Context:    connCtx,
+					BaseConfig: httpSrv,
+					Handler:    handler,
+				})
+			}(rawConn)
+		}
+	}
+
 	if !s.AllowLegacyAuth {
 		go func() {
 			<-s.ctx.Done()
@@ -1310,7 +1423,7 @@ func (c *Client) dialMasqueTCP(
 			sni = h
 		}
 	}
-	tlsConf, terr := buildMasqueTCPClientTLSConfig(sni, c.Options)
+	tlsConf, terr := buildMasqueTCPClientTLSConfig(c.Identity, sni, c.Options)
 	if terr != nil {
 		_ = rawConn.Close()
 		return stdAuthResp{}, nil, false, terr

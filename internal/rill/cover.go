@@ -20,6 +20,8 @@ const (
 	CoverWebRTC                     // RFC 6347 DTLS 1.2 + RTP/SRTP (legacy diagnostics)
 	CoverAuto                       // Standard QUIC with automatic standard TLS 1.3 TCP fallback
 	CoverMasque                     // RFC 9114/9297/9298 HTTP/3 MASQUE + HTTP/2 HTTPT with real CA cert & web fallback
+	CoverReality                    // Out-of-the-box Dual-Stack QUIC-REALITY + TCP-REALITY (pre-handshake knock + donor L4 relay + H3 MASQUE)
+	CoverUPGen                      // UPGen per-deployment unique protocol framing with Ex1-Ex4 envelope rules
 )
 
 func (m CoverMode) String() string {
@@ -36,17 +38,25 @@ func (m CoverMode) String() string {
 		return "auto"
 	case CoverMasque:
 		return "masque"
+	case CoverReality:
+		return "reality"
+	case CoverUPGen:
+		return "upgen"
 	default:
-		return "quic"
+		return "reality"
 	}
 }
 
 func ParseCoverMode(s string) (CoverMode, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "quic", "std", "stdquic", "standard", "mimic", "h3", "http3", "quic-mimic", "chrome":
+	case "", "reality", "quic-reality", "default":
+		return CoverReality, nil
+	case "quic", "std", "stdquic", "standard", "mimic", "h3", "http3", "quic-mimic", "chrome":
 		return CoverStdQUIC, nil
 	case "masque", "h3-masque", "http3-masque", "httpt", "web":
 		return CoverMasque, nil
+	case "upgen", "proteus":
+		return CoverUPGen, nil
 	case "auto":
 		return CoverAuto, nil
 	case "webrtc", "dtls", "srtp":
@@ -54,18 +64,28 @@ func ParseCoverMode(s string) (CoverMode, error) {
 	case "raw":
 		return CoverRaw, nil
 	default:
-		return CoverStdQUIC, fmt.Errorf("unknown cover mode %q (use quic, masque, auto, webrtc, or raw)", s)
+		return CoverReality, fmt.Errorf("unknown cover mode %q (use reality, masque, upgen, quic, auto, webrtc, or raw)", s)
 	}
 }
 
 // IsStandardQUIC reports whether this cover mode uses the standard quic-go + crypto/tls stack.
 func (m CoverMode) IsStandardQUIC() bool {
-	return m == CoverStdQUIC || m == CoverMimicQUIC || m == CoverAuto || m == CoverMasque
+	return m == CoverStdQUIC || m == CoverMimicQUIC || m == CoverAuto || m == CoverMasque || m == CoverReality
 }
 
 // IsMasque reports whether this cover mode uses RFC 9298 HTTP/3 MASQUE + HTTP/2 HTTPT framing.
 func (m CoverMode) IsMasque() bool {
-	return m == CoverMasque
+	return m == CoverMasque || m == CoverReality
+}
+
+// IsReality reports whether this cover mode enables pre-handshake REALITY knock + donor L4 forwarding.
+func (m CoverMode) IsReality() bool {
+	return m == CoverReality
+}
+
+// IsUPGen reports whether this cover mode uses USENIX '25 UPGen per-deployment protocol generation.
+func (m CoverMode) IsUPGen() bool {
+	return m == CoverUPGen
 }
 
 // StealthLevel controls traffic-shaping aggressiveness (padding, jitter, stream-open padding).
@@ -102,10 +122,12 @@ const (
 // CoverDataOverhead returns the wire overhead subtracted from lane.mtu to size Rill plaintext frames.
 func CoverDataOverhead(mode CoverMode) int {
 	switch mode {
-	case CoverMasque:
-		return StdQUICWireOverhead + 1 // +1B RFC 9297 Quarter-Stream-ID varint (stream 0) on non-Fast1RTT H3 datagrams
+	case CoverMasque, CoverReality:
+		return StdQUICWireOverhead + 1 // +1B RFC 9297 Quarter-Stream-ID varint (or 16B clientDCID Fast1RTT)
 	case CoverStdQUIC, CoverMimicQUIC, CoverAuto:
 		return StdQUICWireOverhead
+	case CoverUPGen:
+		return upgenMaxWireOverhead
 	case CoverWebRTC:
 		return webrtcDataHdrLen + WireTagLen
 	default:
@@ -128,10 +150,13 @@ func (id *Identity) computeDtlsCoverTag(dtlsHdr13, tail16 []byte) [8]byte {
 }
 
 // WrapControlCover wraps a sealed raw Rill control/handshake datagram (ClientHello, ServerHello,
-// LaneJoin, LaneAck) into the DTLS 1.2 cover envelope when mode == CoverWebRTC.
+// LaneJoin, LaneAck) into the DTLS 1.2 (CoverWebRTC) or UPGen PSF (CoverUPGen) cover envelope.
 func (id *Identity) WrapControlCover(mode CoverMode, rawCtrl []byte, isInitial bool) ([]byte, error) {
 	if len(rawCtrl) < WireOverhead {
 		return nil, errWire
+	}
+	if mode == CoverUPGen {
+		return id.WrapUPGenControl(rawCtrl)
 	}
 	if mode == CoverWebRTC {
 		out := make([]byte, dtlsCoverHdrLen+len(rawCtrl))
@@ -152,9 +177,12 @@ func (id *Identity) WrapControlCover(mode CoverMode, rawCtrl []byte, isInitial b
 	return rawCtrl, nil
 }
 
-// UnwrapControlCover inspects an incoming UDP datagram for a DTLS 1.2 cover envelope
-// authenticated by this Identity's HPBlock (CoverWebRTC).
+// UnwrapControlCover inspects an incoming UDP datagram for a DTLS 1.2 (CoverWebRTC)
+// or per-deployment UPGen PSF (CoverUPGen) control envelope.
 func (id *Identity) UnwrapControlCover(pkt []byte) ([]byte, CoverMode, bool) {
+	if raw, ok := id.UnwrapUPGenControl(pkt); ok {
+		return raw, CoverUPGen, true
+	}
 	if len(pkt) >= dtlsCoverHdrLen+WireOverhead &&
 		pkt[0] == 0x16 && pkt[1] == 0xFE && pkt[2] == 0xFD {
 		recLen := int(be.Uint16(pkt[11:13]))
@@ -171,9 +199,11 @@ func (id *Identity) UnwrapControlCover(pkt []byte) ([]byte, CoverMode, bool) {
 
 // --- Data-Plane Cover Seal & Open (Legacy WebRTC & Raw Diagnostic Covers) ---
 
-// SealDataCovered encrypts and frames a data-plane datagram in legacy UDP cover modes.
+// SealDataCovered encrypts and frames a data-plane datagram in non-QUIC UDP cover modes.
 func (sc *SessionCrypto) SealDataCovered(mode CoverMode, dst []byte, laneToken uint64, laneID uint32, pktNum uint64, plain []byte) ([]byte, error) {
 	switch mode {
+	case CoverUPGen:
+		return sc.sealDataUPGen(dst, laneToken, laneID, pktNum, plain)
 	case CoverWebRTC:
 		return sc.sealDataWebRTC(dst, laneToken, laneID, pktNum, plain)
 	default:

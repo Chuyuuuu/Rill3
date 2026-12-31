@@ -357,10 +357,11 @@ func (a coreIngressPeerAddr) ClientAddrPort() netip.AddrPort { return a.clientAP
 // coreIngressPacketConn adapts an authenticated multi-entry UDP backhaul socket into a
 // standard net.PacketConn consumed directly by quic.Transport + HTTP/3 MASQUE on Rill Core.
 type coreIngressPacketConn struct {
-	sock     *net.UDPConn
-	aead     cipher.AEAD
-	bootByte byte
-	txSeq    atomic.Uint64
+	sock        *net.UDPConn
+	aead        cipher.AEAD
+	bootByte    byte
+	txSeq       atomic.Uint64
+	realityGate *quicRealityGate
 
 	relayMu   sync.RWMutex
 	relayAddr map[uint16]netip.AddrPort
@@ -401,6 +402,14 @@ func (c *coreIngressPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			c.relayMu.Lock()
 			c.relayAddr[eid] = from
 			c.relayMu.Unlock()
+		}
+		if c.realityGate != nil {
+			sendBack := func(out []byte, to netip.AddrPort) {
+				_, _ = c.WriteTo(out, coreIngressPeerAddr{entryID: eid, clientAP: to})
+			}
+			if c.realityGate.InterceptPacketFunc(sendBack, payload, clientAP) {
+				continue
+			}
 		}
 		copied := copy(p, payload)
 		return copied, coreIngressPeerAddr{entryID: eid, clientAP: clientAP}, nil
@@ -450,6 +459,11 @@ func (s *Server) ServeCoreIngressUDP(sock *net.UDPConn, relayPSK string) error {
 		return err
 	}
 	defer ic.Close()
+	if qGate, gerr := s.getQuicRealityGate(); gerr != nil {
+		return gerr
+	} else if qGate != nil {
+		ic.realityGate = qGate
+	}
 
 	cp, err := s.getCertProvider()
 	if err != nil {

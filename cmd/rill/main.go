@@ -54,7 +54,7 @@ func main() {
 
 	server := mode == "server"
 	var remote, alternate, iface, ifacesSpec, entriesSpec, realityAddr, tcpRail, caFile string
-	var fallbackAddr, realityListen, realityFallback string
+	var fallbackAddr, realityListen, realityFallback, realityDest string
 	var tlsCert, tlsKey, acmeDomain, acmeEmail, acmeCache, acmeHTTP string
 	var webFallback, webRoot, masquePath, coreIngress, coreTCPIngress, relayPSK string
 	var lanes, workers, bufferMiB, originFamily int
@@ -81,7 +81,8 @@ func main() {
 	} else {
 		fs.BoolVar(&dual, "dual", false, "also listen on [::] at the IPv4 wildcard port")
 		fs.StringVar(&fallbackAddr, "fallback", "", "UDP fallback target for unrecognized QUIC/DTLS probes (e.g. www.apple.com:443 or 127.0.0.1:8443)")
-		fs.StringVar(&realityListen, "reality-listen", "", "TLS 1.3 TCP (HTTP/2 HTTPT or REALITY) listen address (e.g. 0.0.0.0:443)")
+		fs.StringVar(&realityDest, "reality-dest", "www.apple.com:443", "donor HTTP/3+HTTPS host:port for bare-IP -cover reality transparent L4 forwarding ('off' for silent drop)")
+		fs.StringVar(&realityListen, "reality-listen", "", "TLS 1.3 TCP (REALITY / HTTP/2 HTTPT / UPGen-TCP) listen address (e.g. 0.0.0.0:443)")
 		fs.StringVar(&realityFallback, "reality-fallback", "", "TCP fallback target (defaults to -web-fallback or -fallback)")
 		fs.StringVar(&tlsCert, "tls-cert", "", "genuine CA PEM certificate chain file (auto hot-reloads; enables HTTP/3 MASQUE & HTTP/2 HTTPT)")
 		fs.StringVar(&tlsKey, "tls-key", "", "genuine CA PEM private key file")
@@ -109,7 +110,7 @@ func main() {
 	targetMbps := fs.Float64("target-mbps", 0, "optional Brutal-style floor bandwidth in Mbps (0 = pure adaptive)")
 	noRacing := fs.Bool("no-racing", false, "disable cross-path racing for initial packets, datagrams and tail retries")
 	cipherName := fs.String("cipher", "auto", "cipher: auto, aes, or chacha")
-	coverName := fs.String("cover", "quic", "outer protocol stack: quic, masque (HTTP/3 MASQUE + HTTP/2 HTTPT), auto, webrtc, or raw")
+	coverName := fs.String("cover", "reality", "outer protocol stack: reality (default bare-IP QUIC+TCP REALITY), masque (real CA cert H3+H2), upgen (USENIX'25 unique protocol), quic (legacy), auto, webrtc, or raw")
 	quicCC := fs.String("quic-cc", "rill", "standard quic-go congestion control: rill (Rill/4 Coupled Elasticity CC) or cubic (quic-go default Cubic)")
 	stealthName := fs.String("stealth", "standard", "traffic shaping level: off, standard, or high")
 	handshakeSplitName := fs.String("handshake-split", "auto", "phase-1 handshake anti-affinity split: auto, off, or bwr")
@@ -198,6 +199,13 @@ func main() {
 				altSvcPort = ua.Port
 			}
 		}
+		resolvedRealityDest := strings.TrimSpace(realityDest)
+		if strings.EqualFold(resolvedRealityDest, "off") || strings.EqualFold(resolvedRealityDest, "none") {
+			resolvedRealityDest = ""
+		}
+		if resolvedRealityDest == "" {
+			resolvedRealityDest = fallbackAddr
+		}
 		svc := &rill.Server{
 			Identity:     id,
 			Options:      opts,
@@ -205,6 +213,7 @@ func main() {
 			OriginBuffer: bufferMiB << 20,
 			OriginFamily: originFamily,
 			FallbackAddr: fallbackAddr,
+			RealityDest:  resolvedRealityDest,
 			TLS: rill.TLSServerConfig{
 				CertFile:   tlsCert,
 				KeyFile:    tlsKey,
@@ -221,7 +230,12 @@ func main() {
 			MasquePath:      masquePath,
 			AllowLegacyAuth: allowLegacyAuth,
 		}
-		if coverMode.IsMasque() || svc.TLS.HasRealCert() {
+		if coverMode.IsReality() && !svc.TLS.HasRealCert() {
+			log.Printf("Rill Dual-Stack REALITY server (QUIC-REALITY 16B SCID + TCP-REALITY SessionID knock + HTTP/3 MASQUE/Fast1RTT, quic-cc=%s, donor=%q)",
+				opts.QuicCC, resolvedRealityDest)
+		} else if coverMode.IsUPGen() {
+			log.Printf("Rill UPGen server (per-deployment unique PSF with Ex1-Ex4 envelope framing, silent-drop active probes)")
+		} else if coverMode.IsMasque() || svc.TLS.HasRealCert() {
 			log.Printf("Rill HTTP/3 MASQUE + HTTP/2 HTTPT server (TLS 1.3 X25519MLKEM768, realCert=%v, quic-cc=%s, fallback=%q, webRoot=%q)",
 				svc.TLS.HasRealCert(), opts.QuicCC, webFallback, webRoot)
 		} else if coverMode.IsStandardQUIC() {

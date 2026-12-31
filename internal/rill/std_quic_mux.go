@@ -1,6 +1,7 @@
 package rill
 
 import (
+	"math/bits"
 	"net"
 	"net/netip"
 	"sync"
@@ -78,7 +79,7 @@ func (t *fastQUICTable) Lookup(dcid [stdFast1RTTCIDLen]byte) *fastQUICEntry {
 
 type suppressPeerDCID struct {
 	peer netip.AddrPort
-	dcid [stdFast1RTTCIDLen]byte
+	dcid cidKey
 }
 
 func normalizePeerAddrPort(ap netip.AddrPort) netip.AddrPort {
@@ -114,10 +115,11 @@ type stdQUICMuxConn struct {
 	caps     SocketCaps
 
 	// Lock-free copy-on-write lookup tables (mutated only on lane join/close).
-	tableMu     sync.Mutex
-	fastTable   *fastQUICTable
-	suppressMap atomic.Pointer[map[suppressPeerDCID]int]
-	suppressAll atomic.Bool
+	tableMu          sync.Mutex
+	fastTable        *fastQUICTable
+	suppressMap      atomic.Pointer[map[suppressPeerDCID]int]
+	suppressLenMask  atomic.Uint32
+	suppressAll      atomic.Bool
 
 	// Per-socket single-reader-goroutine scratch arrays so shared fastTable dispatch is 0-alloc & race-free.
 	rxNonce [12]byte
@@ -125,7 +127,7 @@ type stdQUICMuxConn struct {
 
 	// Client-side handshake CID observation (set during quic-go handshake before auth stream).
 	cidMu          sync.Mutex
-	obsClientDCID  [stdFast1RTTCIDLen]byte
+	obsClientDCID  cidKey
 	obsServerDCID  [stdFast1RTTCIDLen]byte
 	hasObsCIDs     bool
 
@@ -133,6 +135,9 @@ type stdQUICMuxConn struct {
 	// multi-homed / SLAAC servers reply from the exact IP address the client dialed.
 	peerLocalMu sync.Mutex
 	peerLocal   map[netip.AddrPort]netip.Addr
+
+	// Optional QUIC-REALITY pre-handshake knock gate (active when Cover==CoverReality && no real CA cert).
+	realityGate *quicRealityGate
 
 	// Platform-specific RX state (e.g., Linux UDP_GRO 64 KiB buffer).
 	rxState muxConnRXState
@@ -200,8 +205,12 @@ func (m *stdQUICMuxConn) UnregisterFastEntry(dcid [stdFast1RTTCIDLen]byte, entry
 }
 
 func (m *stdQUICMuxConn) SuppressOutgoingPeerDCID(peer netip.AddrPort, dcid [stdFast1RTTCIDLen]byte) {
+	m.SuppressOutgoingPeerDCIDKey(peer, makeCIDKey(dcid[:]))
+}
+
+func (m *stdQUICMuxConn) SuppressOutgoingPeerDCIDKey(peer netip.AddrPort, dcid cidKey) {
 	peer = normalizePeerAddrPort(peer)
-	if !peer.IsValid() {
+	if !peer.IsValid() || dcid.n == 0 || dcid.n > 20 {
 		return
 	}
 	key := suppressPeerDCID{peer: peer, dcid: dcid}
@@ -209,16 +218,24 @@ func (m *stdQUICMuxConn) SuppressOutgoingPeerDCID(peer netip.AddrPort, dcid [std
 	defer m.tableMu.Unlock()
 	old := *m.suppressMap.Load()
 	next := make(map[suppressPeerDCID]int, len(old)+1)
+	var mask uint32
 	for k, v := range old {
 		next[k] = v
+		mask |= 1 << k.dcid.n
 	}
 	next[key]++
+	mask |= 1 << dcid.n
 	m.suppressMap.Store(&next)
+	m.suppressLenMask.Store(mask)
 }
 
 func (m *stdQUICMuxConn) UnsuppressOutgoingPeerDCID(peer netip.AddrPort, dcid [stdFast1RTTCIDLen]byte) {
+	m.UnsuppressOutgoingPeerDCIDKey(peer, makeCIDKey(dcid[:]))
+}
+
+func (m *stdQUICMuxConn) UnsuppressOutgoingPeerDCIDKey(peer netip.AddrPort, dcid cidKey) {
 	peer = normalizePeerAddrPort(peer)
-	if !peer.IsValid() {
+	if !peer.IsValid() || dcid.n == 0 || dcid.n > 20 {
 		return
 	}
 	key := suppressPeerDCID{peer: peer, dcid: dcid}
@@ -230,14 +247,18 @@ func (m *stdQUICMuxConn) UnsuppressOutgoingPeerDCID(peer netip.AddrPort, dcid [s
 		return
 	}
 	next := make(map[suppressPeerDCID]int, len(old))
+	var mask uint32
 	for k, v := range old {
 		if k != key {
 			next[k] = v
+			mask |= 1 << k.dcid.n
 		} else if cnt > 1 {
 			next[k] = cnt - 1
+			mask |= 1 << k.dcid.n
 		}
 	}
 	m.suppressMap.Store(&next)
+	m.suppressLenMask.Store(mask)
 }
 
 func (m *stdQUICMuxConn) SuppressAllWrites() {
@@ -247,11 +268,26 @@ func (m *stdQUICMuxConn) SuppressAllWrites() {
 func (m *stdQUICMuxConn) ObservedClientHandshakeCIDs() (clientDCID, serverDCID [stdFast1RTTCIDLen]byte, ok bool) {
 	m.cidMu.Lock()
 	defer m.cidMu.Unlock()
-	return m.obsClientDCID, m.obsServerDCID, m.hasObsCIDs
+	if !m.hasObsCIDs || m.obsClientDCID.n != stdFast1RTTCIDLen {
+		return clientDCID, serverDCID, false
+	}
+	copy(clientDCID[:], m.obsClientDCID.raw[:stdFast1RTTCIDLen])
+	return clientDCID, m.obsServerDCID, true
+}
+
+func (m *stdQUICMuxConn) ObservedClientHandshakeCIDsVar() (clientDCID []byte, serverDCID [stdFast1RTTCIDLen]byte, ok bool) {
+	m.cidMu.Lock()
+	defer m.cidMu.Unlock()
+	if !m.hasObsCIDs || m.obsClientDCID.n < 4 || m.obsClientDCID.n > 20 {
+		return nil, serverDCID, false
+	}
+	out := make([]byte, m.obsClientDCID.n)
+	copy(out, m.obsClientDCID.raw[:m.obsClientDCID.n])
+	return out, m.obsServerDCID, true
 }
 
 // observeInboundCIDs inspects Server->Client QUIC v1 Long Header packets during handshake
-// to record the exact 4-byte ClientDCID and ServerDCID negotiated by quic-go.
+// to record the exact ClientDCID (4..20B) and 4-byte ServerDCID negotiated by quic-go.
 func (m *stdQUICMuxConn) observeInboundCIDs(raw []byte) {
 	if m.isServer || len(raw) < 7 || raw[0]&0x80 == 0 {
 		return
@@ -265,11 +301,11 @@ func (m *stdQUICMuxConn) observeInboundCIDs(raw []byte) {
 		return
 	}
 	slen := int(raw[6+dlen])
-	if dlen != stdFast1RTTCIDLen || slen != stdFast1RTTCIDLen || 7+dlen+slen > len(raw) {
+	if dlen < 4 || dlen > 20 || slen != stdFast1RTTCIDLen || 7+dlen+slen > len(raw) {
 		return
 	}
 	m.cidMu.Lock()
-	copy(m.obsClientDCID[:], raw[6:6+dlen])
+	m.obsClientDCID = makeCIDKey(raw[6 : 6+dlen])
 	copy(m.obsServerDCID[:], raw[7+dlen:7+dlen+slen])
 	m.hasObsCIDs = true
 	m.cidMu.Unlock()
@@ -278,30 +314,32 @@ func (m *stdQUICMuxConn) observeInboundCIDs(raw []byte) {
 // tryDispatchFast inspects a received UDP datagram. If it is a fast1RTT Short Header
 // packet (pn >= startPN) matching a registered 4-byte DCID, it decrypts in-place and
 // dispatches directly to the Rill Session, returning true (so quic-go never sees it).
+// When QUIC-REALITY gating is enabled on the server, unauthenticated or replayed packets
+// are intercepted here BEFORE quic-go sees them and transparently forwarded to the donor H3 site.
 func (m *stdQUICMuxConn) tryDispatchFast(raw []byte, from netip.AddrPort, localIP netip.Addr) bool {
-	if len(raw) < 1+stdFast1RTTCIDLen+4+16 {
-		return false
-	}
-	if raw[0]&0x80 != 0 {
-		if !m.isServer {
-			m.observeInboundCIDs(raw)
+	if len(raw) >= 1+stdFast1RTTCIDLen+4+16 {
+		if raw[0]&0x80 != 0 {
+			if !m.isServer {
+				m.observeInboundCIDs(raw)
+			}
+		} else {
+			var dcid [stdFast1RTTCIDLen]byte
+			copy(dcid[:], raw[1:1+stdFast1RTTCIDLen])
+			if entry := m.fastTable.Lookup(dcid); entry != nil {
+				rillPN, rillPlain, isFast, isClose, ok := entry.crypto.OpenDatagramWithScratch(raw, &m.rxNonce, &m.rxMask)
+				if isFast {
+					if ok && (len(rillPlain) > 0 || isClose) {
+						entry.handler(rillPN, rillPlain, isClose, from, localIP)
+					}
+					return true
+				}
+			}
 		}
-		return false
 	}
-	var dcid [stdFast1RTTCIDLen]byte
-	copy(dcid[:], raw[1:1+stdFast1RTTCIDLen])
-	entry := m.fastTable.Lookup(dcid)
-	if entry == nil {
-		return false
+	if m.isServer && m.realityGate != nil {
+		return m.realityGate.InterceptPacket(m.UDPConn, raw, from)
 	}
-	rillPN, rillPlain, isFast, isClose, ok := entry.crypto.OpenDatagramWithScratch(raw, &m.rxNonce, &m.rxMask)
-	if !isFast {
-		return false
-	}
-	if ok && (len(rillPlain) > 0 || isClose) {
-		entry.handler(rillPN, rillPlain, isClose, from, localIP)
-	}
-	return true
+	return false
 }
 
 func (m *stdQUICMuxConn) shouldSuppressWrite(b []byte, peer netip.AddrPort) bool {
@@ -309,16 +347,24 @@ func (m *stdQUICMuxConn) shouldSuppressWrite(b []byte, peer netip.AddrPort) bool
 		return true
 	}
 	peer = normalizePeerAddrPort(peer)
-	if !peer.IsValid() || len(b) < 1+stdFast1RTTCIDLen || b[0]&0x80 != 0 {
+	if !peer.IsValid() || len(b) < 5 || b[0]&0x80 != 0 {
+		return false
+	}
+	mask := m.suppressLenMask.Load()
+	if mask == 0 {
 		return false
 	}
 	sup := m.suppressMap.Load()
 	if sup == nil || len(*sup) == 0 {
 		return false
 	}
-	var dcid [stdFast1RTTCIDLen]byte
-	copy(dcid[:], b[1:1+stdFast1RTTCIDLen])
-	return (*sup)[suppressPeerDCID{peer: peer, dcid: dcid}] > 0
+	for mBits := mask; mBits != 0; mBits &= mBits - 1 {
+		cidLen := bits.TrailingZeros32(mBits)
+		if 1+cidLen <= len(b) && (*sup)[suppressPeerDCID{peer: peer, dcid: makeCIDKey(b[1 : 1+cidLen])}] > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // WriteMsgUDP overrides *net.UDPConn.WriteMsgUDP to suppress bootstrap quic-go

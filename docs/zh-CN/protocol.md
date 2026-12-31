@@ -12,10 +12,11 @@ Rill/4 当前的 Go 实现使用**认证版本 4**。本文说明标准 QUIC、T
 
 | 传输 | ALPN | 请求和响应的位置 |
 | --- | --- | --- |
-| [QUIC](../../internal/rill/std_quic.go)（`-cover quic`） | `h3` | 客户端发起的首条双向流，通常为流 0。认证完成后关闭该流。 |
-| [HTTP/3 MASQUE](../../internal/rill/masque.go)（`-cover masque`） | `h3` | RFC 9298 `Extended CONNECT`（`:protocol=connect-udp`），秘密路径由 `-masque-path` 指定或由 `HMAC-SHA256(ServerPub, "rill4-masque-path-v1:" \|\| PSK)` 派生。请求携带 `Proxy-Authorization: Bearer <base64url(authReq92 \|\| optionalFastMeta40)>`，服务端返回 `200 OK`、`Capsule-Protocol: ?1` 与 `X-Capsule-Token: <base64url(resp20 \|\| serverSig64)>`。未认证请求交由真实 HTTP/3 回落站处理。 |
-| [TCP](../../internal/rill/rail_reality.go)（`-cover quic`） | `h2`、`http/1.1` | 解密后字节流的起点。后续数据复用该字节流。 |
+| [双栈 REALITY](../../internal/rill/reality_knock.go)（`-cover reality`，默认） | `h3` / `h2` | 预握手门禁：QUIC Initial 16B `SCID`（`salt8 \|\| HMAC8`）与 TLS 1.3 `ClientHello.SessionID` 32B（`salt16 \|\| HMAC16`），30s 时间窗 + 重放缓存拦截。未授权/重放流量在 TLS 握手前直接 L4 透明转发至回落目标站；授权后走下述 HTTP/3 MASQUE / HTTP/2 HTTPT + Fast1RTT（支持 4–20B 变长 `ClientDCID` 扩展元数据 `32B ClientRandom \|\| 1B cidLen \|\| ClientDCID \|\| 4B ServerDCID`）。 |
+| [HTTP/3 MASQUE](../../internal/rill/masque.go)（`-cover masque`） | `h3` | RFC 9298 `Extended CONNECT`（`:protocol=connect-udp`），秘密路径由 `-masque-path` 指定或由 `HMAC-SHA256(ServerPub, "rill4-masque-path-v1:" \|\| PSK)` 派生。请求携带 `Proxy-Authorization: Bearer <base64url(authReq92 \|\| optionalFastMeta)>`，服务端返回 `200 OK`、`Capsule-Protocol: ?1` 与 `X-Capsule-Token: <base64url(resp20 \|\| serverSig64)>`。未认证请求交由真实 HTTP/3 回落站处理。 |
 | [HTTP/2 HTTPT](../../internal/rill/masque.go)（`-cover masque`） | `h2` | 全双工 `POST` 至秘密路径，请求头携带 `Authorization: Bearer <base64url(authReq92)>`，服务端返回 `200 OK` + `X-Capsule-Token` 后复用请求/响应流双向传输带长度前缀的 Rill 帧。未认证请求交由真实 HTTP/2 回落站处理。 |
+| [UPGen](../../internal/rill/upgen.go)（`-cover upgen`） | 无（自定义） | 按 `(ServerPub, PSK)` 通过 HKDF 派生每部署独立 PSF：从 `Ex1`–`Ex4` 结构首包封装中择一承载自定界认证握手（UDP/TCP 零字节静默丢弃非法探针），数据面使用每部署独立 2–6B 前缀与掩码。 |
+| [QUIC / TCP 兼容](../../internal/rill/std_quic.go)（`-cover quic`） | `h3` / `h2` | 历史裸流模式：QUIC 双向流 0（`RL3Q`）与 TLS 解密字节流起点（`RL3T`），用于旧版客户端兼容与滚动迁移。 |
 
 在 `-cover masque` 模式下，外层使用真实 CA / ACME 证书链进行标准 X.509 校验；服务端响应中的 `serverSig64` 使用固定服务端 Ed25519 私钥签名，绑定当前连接 TLS Exporter 与客户端签名前缀，防止恶意 CA 中间人伪造：
 

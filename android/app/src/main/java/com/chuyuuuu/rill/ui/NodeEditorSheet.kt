@@ -46,7 +46,7 @@ fun NodeEditorDialog(
     onSave: (oldName: String?, newName: String, config: NodeConfig) -> Unit,
 ) {
     val isNew = initialConfig == null
-    val base = initialConfig ?: NodeConfig(cover = "masque", elastic = true)
+    val base = initialConfig ?: NodeConfig(cover = "reality", elastic = true)
     var name by remember { mutableStateOf(oldName.orEmpty()) }
     var server by remember { mutableStateOf(base.server) }
     var alternate by remember { mutableStateOf(base.alternate) }
@@ -192,7 +192,7 @@ fun NodeEditorDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("masque" to "HTTP/3 MASQUE", "quic" to "原生 QUIC").forEach { (valStr, lbl) ->
+                        listOf("reality" to "REALITY (默认)", "masque" to "HTTP/3 MASQUE").forEach { (valStr, lbl) ->
                             FilterChip(
                                 selected = cover.equals(valStr, ignoreCase = true),
                                 onClick = { cover = valStr },
@@ -200,7 +200,16 @@ fun NodeEditorDialog(
                             )
                         }
                     }
-                    EditorField("自定义 cover", cover, { cover = it }, "masque / quic")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("upgen" to "UPGen (未知协议)", "quic" to "原生 QUIC (旧)").forEach { (valStr, lbl) ->
+                            FilterChip(
+                                selected = cover.equals(valStr, ignoreCase = true),
+                                onClick = { cover = valStr },
+                                label = { Text(lbl) },
+                            )
+                        }
+                    }
+                    EditorField("自定义 cover", cover, { cover = it }, "reality / masque / upgen / quic")
 
                     Text(
                         text = "首包防指纹拆分 (handshake_split)",
@@ -277,7 +286,7 @@ fun NodeEditorDialog(
                         maxMbps = maxMbps.toDoubleOrNull() ?: 0.0,
                         targetMbps = targetMbps.toDoubleOrNull() ?: 0.0,
                         cipher = cipher.trim().ifBlank { "auto" },
-                        cover = cover.trim().ifBlank { if (isNew) "masque" else "quic" },
+                        cover = cover.trim().ifBlank { if (isNew) "reality" else "quic" },
                         stealth = stealth.trim().ifBlank { "standard" },
                         handshakeSplit = handshakeSplit.trim().ifBlank { "auto" },
                         elastic = elastic,

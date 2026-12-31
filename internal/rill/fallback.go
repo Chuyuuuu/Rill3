@@ -280,7 +280,7 @@ func isFallbackSessionStart(pkt []byte) bool {
 	return false
 }
 
-func (f *FallbackRelay) getOrCreateFlow(frontSock *net.UDPConn, clientAddr netip.AddrPort, pkt []byte) *udpFallbackFlow {
+func (f *FallbackRelay) getOrCreateFlow(sendBack func([]byte, netip.AddrPort), clientAddr netip.AddrPort, pkt []byte) *udpFallbackFlow {
 	f.mu.RLock()
 	if f.closed {
 		f.mu.RUnlock()
@@ -326,17 +326,28 @@ func (f *FallbackRelay) getOrCreateFlow(frontSock *net.UDPConn, clientAddr netip
 	f.flowsTotal.Add(1)
 	f.mu.Unlock()
 
-	go f.pumpUpstream(frontSock, fl)
+	go f.pumpUpstream(sendBack, fl)
 	return fl
 }
 
 // HandlePacket forwards an unrecognized UDP datagram to the fallback backend and
 // releases any deferred backend replies now allowed by the RFC 9000 3x budget.
 func (f *FallbackRelay) HandlePacket(frontSock *net.UDPConn, clientAddr netip.AddrPort, pkt []byte) {
-	if f == nil || frontSock == nil || !clientAddr.IsValid() || len(pkt) == 0 {
+	if frontSock == nil {
 		return
 	}
-	fl := f.getOrCreateFlow(frontSock, clientAddr, pkt)
+	f.HandlePacketFunc(func(out []byte, to netip.AddrPort) {
+		_, _ = frontSock.WriteToUDPAddrPort(out, to)
+	}, clientAddr, pkt)
+}
+
+// HandlePacketFunc is like HandlePacket but accepts an arbitrary reply writer (e.g. for
+// multi-entry CoreIngressPacketConn backhaul forwarding).
+func (f *FallbackRelay) HandlePacketFunc(sendBack func([]byte, netip.AddrPort), clientAddr netip.AddrPort, pkt []byte) {
+	if f == nil || sendBack == nil || !clientAddr.IsValid() || len(pkt) == 0 {
+		return
+	}
+	fl := f.getOrCreateFlow(sendBack, clientAddr, pkt)
 	if fl == nil {
 		return
 	}
@@ -349,12 +360,12 @@ func (f *FallbackRelay) HandlePacket(frontSock *net.UDPConn, clientAddr netip.Ad
 		f.sentBytes.Add(sentBytes)
 	}
 	for _, out := range flushed {
-		_, _ = frontSock.WriteToUDPAddrPort(out, clientAddr)
+		sendBack(out, clientAddr)
 	}
 	_, _ = fl.upstream.Write(pkt)
 }
 
-func (f *FallbackRelay) pumpUpstream(frontSock *net.UDPConn, fl *udpFallbackFlow) {
+func (f *FallbackRelay) pumpUpstream(sendBack func([]byte, netip.AddrPort), fl *udpFallbackFlow) {
 	defer func() {
 		_ = fl.upstream.Close()
 		fl.mu.Lock()
@@ -385,7 +396,7 @@ func (f *FallbackRelay) pumpUpstream(frontSock *net.UDPConn, fl *udpFallbackFlow
 		switch {
 		case sendNow:
 			f.sentBytes.Add(uint64(n))
-			_, _ = frontSock.WriteToUDPAddrPort(pkt, fl.peer)
+			sendBack(pkt, fl.peer)
 		case queued:
 			f.heldPkts.Add(1)
 		default:

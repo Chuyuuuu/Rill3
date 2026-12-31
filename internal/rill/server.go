@@ -45,6 +45,7 @@ type Server struct {
 	TLS             TLSServerConfig   // Optional genuine CA PEM / built-in ACME TLS 1.3 certificate config
 	WebFallback     WebFallbackConfig // Legitimate HTTP/3 & HTTP/2 fallback site served to unauthenticated probes
 	MasquePath      string            // Optional explicit HTTP/3 MASQUE / HTTP/2 HTTPT secret path
+	RealityDest     string            // Optional donor HTTP/3+HTTPS host:port for bare-IP REALITY transparent L4 forwarding
 	AllowLegacyAuth bool              // Allow legacy raw RL3Q/RL3T auth alongside HTTP/3 MASQUE / HTTP/2 HTTPT
 
 	// Custom dialer hook (mainly for testing); defaults to Server.dialOrigin.
@@ -65,8 +66,56 @@ type Server struct {
 	fallback       atomic.Pointer[FallbackRelay]
 	certMu         sync.Mutex
 	certProv       *certProvider
+	realityMu      sync.Mutex
+	quicGate       *quicRealityGate
+	tcpGate        *tcpRealityGate
 	quicListeners  []*quic.Listener
 	quicTransports []*quic.Transport
+}
+
+func (s *Server) effectiveRealityDest() string {
+	if d := strings.TrimSpace(s.RealityDest); d != "" {
+		return d
+	}
+	return strings.TrimSpace(s.FallbackAddr)
+}
+
+func (s *Server) useRealityGate() bool {
+	return s.Options.Cover.IsReality() && !s.TLS.HasRealCert()
+}
+
+func (s *Server) getQuicRealityGate() (*quicRealityGate, error) {
+	if !s.useRealityGate() {
+		return nil, nil
+	}
+	s.realityMu.Lock()
+	defer s.realityMu.Unlock()
+	if s.quicGate != nil {
+		return s.quicGate, nil
+	}
+	var fb *FallbackRelay
+	if dest := s.effectiveRealityDest(); dest != "" {
+		var err error
+		fb, err = NewFallbackRelay(dest)
+		if err != nil {
+			return nil, fmt.Errorf("reality donor UDP fallback %q: %w", dest, err)
+		}
+	}
+	s.quicGate = newQuicRealityGate(collectServerRealityKnockKeys(s.peerRegistry()), fb)
+	return s.quicGate, nil
+}
+
+func (s *Server) getTCPRealityGate() *tcpRealityGate {
+	if !s.useRealityGate() {
+		return nil
+	}
+	s.realityMu.Lock()
+	defer s.realityMu.Unlock()
+	if s.tcpGate != nil {
+		return s.tcpGate
+	}
+	s.tcpGate = newTCPRealityGate(collectServerRealityKnockKeys(s.peerRegistry()))
+	return s.tcpGate
 }
 
 func (s *Server) getCertProvider() (*certProvider, error) {
@@ -75,11 +124,32 @@ func (s *Server) getCertProvider() (*certProvider, error) {
 	if s.certProv != nil {
 		return s.certProv, nil
 	}
-	cp, err := newCertProvider(s.TLS, s.primaryIdentity(), s.Options.MimicServerName)
+	tlsCfg := s.TLS
+	id := s.primaryIdentity()
+	if s.useRealityGate() && tlsCfg.RealityCertPad == 0 && id != nil {
+		tlsCfg.RealityCertPad = defaultRealityCertTargetLen(id.LocalPub)
+	}
+	cp, err := newCertProvider(tlsCfg, id, s.Options.MimicServerName)
 	if err != nil {
 		return nil, err
 	}
 	s.certProv = cp
+	// Asynchronously probe real donor site TLS 1.3 certificate chain length (non-blocking)
+	// so encrypted Server Handshake size matches the donor byte-for-byte.
+	if s.useRealityGate() && s.TLS.RealityCertPad == 0 {
+		if dest := s.effectiveRealityDest(); dest != "" {
+			ctx := s.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			sni := s.Options.MimicServerName
+			go func() {
+				if n := probeDonorCertChainLen(ctx, dest, sni); n > 0 {
+					cp.AlignRealityCertSize(n)
+				}
+			}()
+		}
+	}
 	return cp, nil
 }
 
@@ -125,7 +195,9 @@ func (s *Server) cancelRuntime() {
 func (s *Server) admitStdSession(req stdAuthReq) (*Session, uint32) {
 	if !req.isJoin() {
 		cm := CoverStdQUIC
-		if s.Options.Cover.IsMasque() || s.useMasqueQUIC() {
+		if s.Options.Cover.IsReality() {
+			cm = CoverReality
+		} else if s.Options.Cover.IsMasque() || s.useMasqueQUIC() {
 			cm = CoverMasque
 		}
 		sess := s.spawnSession(randomUint64(), nil, req.clientKey, cm, int(req.Lanes))
@@ -267,6 +339,14 @@ func (s *Server) Close() {
 	s.quicListeners = nil
 	s.quicTransports = nil
 	s.lifeMu.Unlock()
+	s.realityMu.Lock()
+	qg := s.quicGate
+	s.quicGate = nil
+	s.tcpGate = nil
+	s.realityMu.Unlock()
+	if qg != nil {
+		qg.Close()
+	}
 	// Close active sessions BEFORE tearing down listeners/UDP sockets so fast1RTT
 	// lanes can emit RFC 9000 CONNECTION_CLOSE packets cleanly onto the live socket.
 	s.sessions.Range(func(_, v any) bool {
@@ -286,6 +366,17 @@ func (s *Server) Close() {
 }
 
 func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from netip.AddrPort) {
+	// 0. Hot-path O(1) UPGen data packets (per-deployment unique prefix + XOR-masked laneToken).
+	if s.Identity != nil && s.Options.Cover == CoverUPGen {
+		if tok, ok := s.Identity.ParseUPGenDataToken(pkt); ok {
+			if v, exists := s.laneTokens.Load(tok); exists {
+				b := v.(laneBinding)
+				b.session.HandleDataDatagramCovered(b.lane, CoverUPGen, pkt, nil, from)
+				return
+			}
+		}
+	}
+
 	// 1. Hot-path O(1) WebRTC SRTP/RTP data packets (SSRC||CSRC[0] = laneToken).
 	if tok, ok := ParseWebRTCDataToken(pkt); ok {
 		if v, exists := s.laneTokens.Load(tok); exists {
@@ -350,6 +441,9 @@ func (s *Server) acceptSalt(salt [12]byte) bool {
 	now := time.Now()
 	s.saltMu.Lock()
 	defer s.saltMu.Unlock()
+	if s.salts == nil {
+		s.salts = make(map[[12]byte]time.Time, 64)
+	}
 	if _, exists := s.salts[salt]; exists {
 		return false
 	}

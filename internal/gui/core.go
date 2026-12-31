@@ -1717,7 +1717,7 @@ func applyDefaults(cfg *rill.ClientConfig) {
 		cfg.MaxMbps = 1000
 	}
 	if cfg.Cover == "" {
-		cfg.Cover = "quic"
+		cfg.Cover = "reality"
 	}
 	if cfg.SNI == "" {
 		cfg.SNI = "www.apple.com"

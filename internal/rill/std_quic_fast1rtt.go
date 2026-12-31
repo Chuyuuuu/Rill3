@@ -343,14 +343,16 @@ func consumeQUICVarint(b []byte) (uint64, int, bool) {
 // standard quic-go + TLS 1.3 (X25519MLKEM768) handshake and ExportKeyingMaterial auth,
 // including RFC 9001 Section 6 KeyPhase key updates for long-lived flow stealth.
 type fastQUICCrypto struct {
-	tx      *quic1RTTKeySet
-	rxMu    sync.Mutex // Protects rare RFC 9001 §6 RX key phase transitions only
-	rxCur   atomic.Pointer[quic1RTTKeySet]
-	rxPrev  atomic.Pointer[quic1RTTKeySet]
-	rxNext  atomic.Pointer[quic1RTTKeySet]
-	txDCID  [stdFast1RTTCIDLen]byte
-	rxDCID  [stdFast1RTTCIDLen]byte
-	startPN uint64
+	tx        *quic1RTTKeySet
+	rxMu      sync.Mutex // Protects rare RFC 9001 §6 RX key phase transitions only
+	rxCur     atomic.Pointer[quic1RTTKeySet]
+	rxPrev    atomic.Pointer[quic1RTTKeySet]
+	rxNext    atomic.Pointer[quic1RTTKeySet]
+	txDCID    [20]byte
+	txDCIDLen int
+	rxDCID    [20]byte
+	rxDCIDLen int
+	startPN   uint64
 
 	txPhaseBytes uint64 // Bytes sealed in current TX KeyPhase
 	txPhaseLimit uint64 // Randomized 64..192 MiB key-update rotation threshold
@@ -379,6 +381,13 @@ func nextKeyUpdateLimit() uint64 {
 }
 
 func newFastQUICCrypto(cipherSuite uint16, txSecret, rxSecret []byte, txDCID, rxDCID [stdFast1RTTCIDLen]byte, startPN uint64) (*fastQUICCrypto, error) {
+	return newFastQUICCryptoVar(cipherSuite, txSecret, rxSecret, txDCID[:], rxDCID[:], startPN)
+}
+
+func newFastQUICCryptoVar(cipherSuite uint16, txSecret, rxSecret, txDCID, rxDCID []byte, startPN uint64) (*fastQUICCrypto, error) {
+	if len(txDCID) < 4 || len(txDCID) > 20 || len(rxDCID) < 4 || len(rxDCID) > 20 {
+		return nil, errWire
+	}
 	txKS, err := newQUIC1RTTKeySet(cipherSuite, txSecret)
 	if err != nil {
 		return nil, err
@@ -393,11 +402,13 @@ func newFastQUICCrypto(cipherSuite uint16, txSecret, rxSecret []byte, txDCID, rx
 	}
 	fc := &fastQUICCrypto{
 		tx:           txKS,
-		txDCID:       txDCID,
-		rxDCID:       rxDCID,
+		txDCIDLen:    len(txDCID),
+		rxDCIDLen:    len(rxDCID),
 		startPN:      startPN,
 		txPhaseLimit: nextKeyUpdateLimit(),
 	}
+	copy(fc.txDCID[:], txDCID)
+	copy(fc.rxDCID[:], rxDCID)
 	fc.rxCur.Store(rxKS)
 	fc.rxNext.Store(rxNxt)
 	fc.rxLargestPN.Store(startPN)
@@ -446,7 +457,7 @@ func (fc *fastQUICCrypto) SealDatagram(dst []byte, rillPktNum uint64, rillPlain 
 	if len(rillPlain) == 0 {
 		return nil, errWire
 	}
-	const hdrLen = 1 + stdFast1RTTCIDLen + 4 // 9 bytes
+	hdrLen := 1 + fc.txDCIDLen + 4
 	if len(dst) < hdrLen+1+len(rillPlain)+16 {
 		return nil, errWire
 	}
@@ -491,7 +502,7 @@ func (fc *fastQUICCrypto) SealDatagram(dst []byte, rillPktNum uint64, rillPlain 
 	if fc.txPhaseLimit > 0 && fc.txPhaseBytes >= fc.txPhaseLimit {
 		_ = fc.RotateTXKeyPhase()
 	}
-	return fc.tx.SealShortHeaderInPlaceWithScratch(dst, fc.txDCID[:], fc.startPN+rillPktNum, off-hdrLen, &fc.txNonce, &fc.txMask)
+	return fc.tx.SealShortHeaderInPlaceWithScratch(dst, fc.txDCID[:fc.txDCIDLen], fc.startPN+rillPktNum, off-hdrLen, &fc.txNonce, &fc.txMask)
 }
 
 // SealClose seals a genuine RFC 9000 CONNECTION_CLOSE (0x1c, NO_ERROR) Short Header packet
@@ -499,7 +510,7 @@ func (fc *fastQUICCrypto) SealDatagram(dst []byte, rillPktNum uint64, rillPlain 
 func (fc *fastQUICCrypto) SealClose(dst []byte) ([]byte, error) {
 	closePN := fc.txMaxPN.Add(10000)
 	closeFrame := [4]byte{0x1c, 0x00, 0x00, 0x00}
-	return fc.tx.SealShortHeader(dst, fc.txDCID[:], fc.startPN+closePN, closeFrame[:])
+	return fc.tx.SealShortHeader(dst, fc.txDCID[:fc.txDCIDLen], fc.startPN+closePN, closeFrame[:])
 }
 
 // OpenDatagram checks whether raw is a fast1RTT packet (4-byte PN, pn >= startPN) and decrypts
@@ -517,7 +528,7 @@ func (fc *fastQUICCrypto) OpenDatagramWithScratch(raw []byte, nonce *[12]byte, m
 	curKS := fc.rxCur.Load()
 
 	// Unprotect header once (header protection key is invariant across RFC 9001 §6 KeyPhase updates!).
-	const pnOff = 1 + stdFast1RTTCIDLen
+	pnOff := 1 + fc.rxDCIDLen
 	if len(raw) < pnOff+4+16 || raw[0]&0x80 != 0 {
 		return 0, nil, false, false, false
 	}
@@ -539,13 +550,14 @@ func (fc *fastQUICCrypto) OpenDatagramWithScratch(raw []byte, nonce *[12]byte, m
 	if pn < fc.startPN {
 		return 0, nil, false, false, false
 	}
-	const hdrLen = pnOff + 4
+	hdrLen := pnOff + 4
 	if len(raw) < hdrLen+17 {
 		return 0, nil, true, false, false
 	}
 
 	// Build AAD on stack until AEAD succeeds (prevents mutating raw on forged packets).
-	var aad [hdrLen]byte
+	var aadBuf [1 + 20 + 4]byte
+	aad := aadBuf[:hdrLen]
 	aad[0] = firstByte
 	copy(aad[1:pnOff], raw[1:pnOff])
 	aad[pnOff], aad[pnOff+1], aad[pnOff+2], aad[pnOff+3] = b0, b1, b2, b3

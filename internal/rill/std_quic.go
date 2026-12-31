@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"fmt"
 	"io"
@@ -50,18 +51,33 @@ var (
 
 // serverCertDER returns a cached standard self-signed X.509 Ed25519 certificate for sni.
 func (id *Identity) serverCertDER(sni string) ([]byte, error) {
+	return id.serverCertDERWithPad(sni, 0)
+}
+
+// serverCertDERWithPad generates a self-signed Ed25519 X.509 leaf certificate for sni.
+// When targetBytes > 0 (REALITY mode), attaches a random non-critical X.509 extension so
+// the DER size matches the donor website's certificate chain length, neutralizing passive
+// TLS 1.3 encrypted Server Handshake length fingerprinting.
+func (id *Identity) serverCertDERWithPad(sni string, targetBytes int) ([]byte, error) {
 	if id == nil || len(id.LocalPriv) != ed25519.PrivateKeySize {
 		return nil, errCrypto
 	}
 	if sni == "" {
 		sni = "www.apple.com"
 	}
+	if targetBytes > realityCertLenCap {
+		targetBytes = realityCertLenCap
+	}
+	cacheKey := sni
+	if targetBytes > 0 {
+		cacheKey = fmt.Sprintf("%s#%d", sni, targetBytes)
+	}
 	id.tlsCertMu.Lock()
 	defer id.tlsCertMu.Unlock()
 	if id.tlsCerts == nil {
 		id.tlsCerts = make(map[string][]byte)
 	}
-	if der, ok := id.tlsCerts[sni]; ok {
+	if der, ok := id.tlsCerts[cacheKey]; ok {
 		return der, nil
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 126))
@@ -78,11 +94,34 @@ func (id *Identity) serverCertDER(sni string) ([]byte, error) {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 	}
+	if targetBytes > 512 {
+		// Base self-signed Ed25519 cert is ~430-470 bytes; compute exact padding payload.
+		baseDER, berr := x509.CreateCertificate(rand.Reader, tmpl, tmpl, id.LocalPub, id.LocalPriv)
+		if berr != nil {
+			return nil, berr
+		}
+		padNeed := targetBytes - len(baseDER) - 24 // ~24B ASN.1 OID + OCTET STRING wrapper overhead
+		if padNeed > 0 {
+			padBuf := make([]byte, padNeed)
+			if _, rerr := rand.Read(padBuf); rerr != nil {
+				return nil, rerr
+			}
+			extVal, merr := asn1.Marshal(padBuf)
+			if merr != nil {
+				return nil, merr
+			}
+			tmpl.ExtraExtensions = []pkix.Extension{{
+				Id:       realityCertPadOID,
+				Critical: false,
+				Value:    extVal,
+			}}
+		}
+	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, id.LocalPub, id.LocalPriv)
 	if err != nil {
 		return nil, err
 	}
-	id.tlsCerts[sni] = der
+	id.tlsCerts[cacheKey] = der
 	return der, nil
 }
 
@@ -686,7 +725,7 @@ type stdQUICConnMeta struct {
 	keyLog   *tlsKeyLogStore
 
 	mu              sync.Mutex
-	clientDCIDs     map[[stdFast1RTTCIDLen]byte]struct{}
+	clientDCIDs     map[cidKey]struct{}
 	serverDCIDs     map[[stdFast1RTTCIDLen]byte]struct{}
 	max1RTTTxPN     uint64
 	has1RTTTxPN     bool
@@ -699,7 +738,7 @@ func newStdQUICConnMeta(isServer bool) *stdQUICConnMeta {
 	return &stdQUICConnMeta{
 		isServer:    isServer,
 		keyLog:      newTLSKeyLogStore(),
-		clientDCIDs: make(map[[stdFast1RTTCIDLen]byte]struct{}, 4),
+		clientDCIDs: make(map[cidKey]struct{}, 4),
 		serverDCIDs: make(map[[stdFast1RTTCIDLen]byte]struct{}, 4),
 	}
 }
@@ -742,37 +781,47 @@ func (m *stdQUICConnMeta) recordHeader(sent bool, hdr qlog.PacketHeader) {
 			}
 		}
 	}
-	addCID := func(dst map[[stdFast1RTTCIDLen]byte]struct{}, raw []byte) {
-		if len(raw) != stdFast1RTTCIDLen || len(dst) >= 16 {
+	addClientCID := func(raw []byte) {
+		if len(raw) < 4 || len(raw) > 20 || len(m.clientDCIDs) >= 16 {
+			return
+		}
+		m.clientDCIDs[makeCIDKey(raw)] = struct{}{}
+	}
+	addServerCID := func(raw []byte) {
+		if len(raw) != stdFast1RTTCIDLen || len(m.serverDCIDs) >= 16 {
 			return
 		}
 		var cid [stdFast1RTTCIDLen]byte
 		copy(cid[:], raw)
-		dst[cid] = struct{}{}
+		m.serverDCIDs[cid] = struct{}{}
 	}
 	dest := hdr.DestConnectionID.Bytes()
 	src := hdr.SrcConnectionID.Bytes()
 	if hdr.PacketType == qlog.PacketType1RTT {
 		if sent == m.isServer {
-			addCID(m.clientDCIDs, dest)
+			addClientCID(dest)
 		} else {
-			addCID(m.serverDCIDs, dest)
+			addServerCID(dest)
 		}
 		return
 	}
 	if hdr.PacketType == qlog.PacketTypeHandshake || (hdr.PacketType == qlog.PacketTypeInitial && sent == m.isServer) {
 		if sent == m.isServer {
-			addCID(m.clientDCIDs, dest)
-			addCID(m.serverDCIDs, src)
+			addClientCID(dest)
+			addServerCID(src)
 		} else {
-			addCID(m.serverDCIDs, dest)
-			addCID(m.clientDCIDs, src)
+			addServerCID(dest)
+			addClientCID(src)
 		}
 	}
 }
 
 func (m *stdQUICConnMeta) verifyFastMeta(clientDCID, serverDCID [stdFast1RTTCIDLen]byte) bool {
-	if m == nil {
+	return m.verifyFastMetaVar(clientDCID[:], serverDCID)
+}
+
+func (m *stdQUICConnMeta) verifyFastMetaVar(clientDCID []byte, serverDCID [stdFast1RTTCIDLen]byte) bool {
+	if m == nil || len(clientDCID) < 4 || len(clientDCID) > 20 {
 		return false
 	}
 	m.mu.Lock()
@@ -786,24 +835,38 @@ func (m *stdQUICConnMeta) verifyFastMeta(clientDCID, serverDCID [stdFast1RTTCIDL
 	if m.has1RTTRxPN && m.max1RTTRxPN >= stdFast1RTTBootstrapMaxPN {
 		return false
 	}
-	_, okC := m.clientDCIDs[clientDCID]
+	_, okC := m.clientDCIDs[makeCIDKey(clientDCID)]
 	_, okS := m.serverDCIDs[serverDCID]
 	return okC && okS
 }
 
 func (m *stdQUICConnMeta) clientDCIDSnapshot(extra [stdFast1RTTCIDLen]byte) [][stdFast1RTTCIDLen]byte {
+	keys := m.clientDCIDSnapshotVar(extra[:])
+	out := make([][stdFast1RTTCIDLen]byte, 0, len(keys))
+	for _, k := range keys {
+		if k.n == stdFast1RTTCIDLen {
+			var c [stdFast1RTTCIDLen]byte
+			copy(c[:], k.raw[:stdFast1RTTCIDLen])
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (m *stdQUICConnMeta) clientDCIDSnapshotVar(extra []byte) []cidKey {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([][stdFast1RTTCIDLen]byte, 0, len(m.clientDCIDs)+1)
+	ek := makeCIDKey(extra)
+	out := make([]cidKey, 0, len(m.clientDCIDs)+1)
 	seenExtra := false
 	for cid := range m.clientDCIDs {
-		if cid == extra {
+		if cid == ek {
 			seenExtra = true
 		}
 		out = append(out, cid)
 	}
-	if !seenExtra {
-		out = append(out, extra)
+	if ek.n >= 4 && !seenExtra {
+		out = append(out, ek)
 	}
 	return out
 }
@@ -867,6 +930,10 @@ func (s *Server) serveStdQUIC(sockets ...*net.UDPConn) error {
 	if s.useMasqueQUIC() {
 		masqueSrv = newMasqueQUICServer(s)
 	}
+	qGate, gerr := s.getQuicRealityGate()
+	if gerr != nil {
+		return gerr
+	}
 
 	s.lifeMu.Lock()
 	if s.closed {
@@ -898,6 +965,7 @@ func (s *Server) serveStdQUIC(sockets ...*net.UDPConn) error {
 			ft = fastTableV6
 		}
 		mux := newStdQUICMuxConnWithTable(u, true, isV6, ft)
+		mux.realityGate = qGate
 		tr := &quic.Transport{Conn: mux, ConnectionIDLength: stdQUICServerConnIDLen}
 		if !cubicMode {
 			tr.ConnContext = func(connCtx context.Context, _ *quic.ClientInfo) (context.Context, error) {
