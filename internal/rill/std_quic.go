@@ -1711,9 +1711,15 @@ func (c *Client) makeClientQUICDialer(sess *Session) func(port uint16, preferFam
 			hsRTT   time.Duration
 			dialErr error
 		)
+		dialTimeout := 4 * time.Second
+		if c.Options.Cover.IsMasque() {
+			// REALITY / HTTP/3 MASQUE 握手包含 ML-KEM-768 Initial + SETTINGS + Extended CONNECT（4-5 RTT），
+			// 高 RTT 且丢包线路上适当放宽到 6s，避免双栈 IPv6 过早超时静默回退 IPv4。
+			dialTimeout = 6 * time.Second
+		}
 		for _, cand := range cands {
 			resp, conn, tr, sock, h3IO, qcc, fastFC, caps, isV6, remote, hsRTT, dialErr = c.dialStdQUICConnWithTarget(
-				sess.Context(), cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, dialPort, stdAuthFlagPathJoin, sess.sessionID, laneID, joinSeq, 4*time.Second,
+				sess.Context(), cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, dialPort, stdAuthFlagPathJoin, sess.sessionID, laneID, joinSeq, dialTimeout,
 			)
 			if dialErr == nil {
 				picked = cand

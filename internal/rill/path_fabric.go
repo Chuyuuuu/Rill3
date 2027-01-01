@@ -327,7 +327,7 @@ func (f *PathFabric) SnapshotTXState(lanes []*laneState) TXSnapshot {
 		if !hasPrimary {
 			continue
 		}
-		p := g.BaseRandomLoss
+		p := g.effectiveBaseLoss()
 		if g.State != CCDrain && wSum > 0 {
 			fastAvg := min(0.48, pSum/wSum)
 			if p == 0 {
@@ -735,10 +735,14 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 	effThroughput := max(aggDeliv, f.smoothedTotalBps)
 	observedThrottle := f.HasObservedThrottle() || (qosProf != nil && qosProf.HasObservedThrottle())
 	// Evaluate expansion gain ONLY when new lane(s) actually joined (activeUDP > preExpandLanes),
-	// >=expandWait elapsed, AND >=8 MiB transferred! Never mark expansionExhausted if dial failed/skipped.
+	// >=expandWait elapsed, AND >=8 MiB transferred! Never mark expansionExhausted if dial failed/skipped
+	// or if an inter-request idle gap polluted the window elapsed time.
+	if dataIdle && f.preExpandAggDeliv > 0 {
+		f.preExpandAggDeliv = 0
+	}
 	if !f.lastExpandAt.IsZero() && now.Sub(f.lastExpandAt) >= expandWait && f.preExpandAggDeliv > 0 && !dataIdle {
-		if activeUDP <= f.preExpandLanes {
-			// No new lane actually came online (e.g. lossy handshake retry or replenish cooldown) -> retry cleanly!
+		if activeUDP <= f.preExpandLanes || now.Sub(f.lastExpandAt) > max(15*time.Second, 4*expandWait) {
+			// No new lane came online or stale across idle/slow gap -> discard sample and retry cleanly.
 			f.preExpandAggDeliv = 0
 		} else if totBytes >= f.preExpandBytes+(8<<20) {
 			windowBps := float64(totBytes-f.preExpandBytes) / now.Sub(f.lastExpandAt).Seconds()
@@ -923,6 +927,7 @@ func (f *PathFabric) PickSendLane(lanes []*laneState, now time.Time, bypassCap, 
 	var refRTT time.Duration
 	bestRTT := time.Duration(math.MaxInt64)
 	anyHealthyUDP := false
+	hasActiveTCP := false
 	hasWiderForDgram := false
 	for _, l := range lanes {
 		if l.phase != laneActive || l.cc == nil {
@@ -930,6 +935,9 @@ func (f *PathFabric) PickSendLane(lanes []*laneState, now time.Time, bypassCap, 
 		}
 		if server && l.railSend == nil && !l.remoteAddr.IsValid() {
 			continue
+		}
+		if l.isTCP && !l.cc.Quarantined && l.ptoBlackholes == 0 {
+			hasActiveTCP = true
 		}
 		if minDgramNeed > 0 && (l.railCanSend == nil || l.railCanSend()) && int(l.mtu.Load())-overhead >= minDgramNeed {
 			hasWiderForDgram = true
@@ -956,12 +964,12 @@ func (f *PathFabric) PickSendLane(lanes []*laneState, now time.Time, bypassCap, 
 	}
 
 	// Flowlet lease: keep sending contiguous packets on the same bulk lane while ready (GSO boost!),
-	// but break the lease immediately if a UDP lane degrades so a rescue TCP rail can take over.
+	// breaking a UDP lane's lease early ONLY when an active rescue TCP rail is available to take over.
 	if !lowLatency && !bypassCap && f.lastFlowletLane != 0 && f.flowletRemain > 0 {
 		for _, l := range lanes {
 			if l.id == f.lastFlowletLane && l.phase == laneActive && l.cc != nil &&
 				!l.cc.Quarantined && l.ptoBlackholes == 0 &&
-				(l.isTCP || f.isUDPHealthyForTCPDemotion(l)) &&
+				(l.isTCP || !hasActiveTCP || f.isUDPHealthyForTCPDemotion(l)) &&
 				(l.railCanSend == nil || l.railCanSend()) &&
 				l.cc.CanSend() && !l.cc.NextSend.After(now) {
 				if !hasWiderForDgram || int(l.mtu.Load())-overhead >= minDgramNeed {

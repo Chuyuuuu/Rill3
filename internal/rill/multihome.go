@@ -406,14 +406,36 @@ func (c *Client) buildUDPDialCandidates(preferFamily int, seq int) []laneDialTar
 	if seq < 0 {
 		seq = int(c.laneDialSeq.Add(1) - 1)
 	}
-	shift := seq % len(all)
-	if shift == 0 {
-		return all
+	rotate := func(list []laneDialTarget) []laneDialTarget {
+		if len(list) <= 1 {
+			return list
+		}
+		shift := seq % len(list)
+		if shift == 0 {
+			return list
+		}
+		out := make([]laneDialTarget, len(list))
+		copy(out, list[shift:])
+		copy(out[len(list)-shift:], list[:shift])
+		return out
 	}
-	rotated := make([]laneDialTarget, len(all))
-	copy(rotated, all[shift:])
-	copy(rotated[len(all)-shift:], all[:shift])
-	return rotated
+	// 当显式指定 preferFamily（如双栈补齐/轮换缺失地址族）时，只在同族候选中轮转，
+	// 防止 seq 旋转把目标地址族翻到备用位置导致双栈退化成单栈。
+	if preferFamily != 0 {
+		preferred := make([]laneDialTarget, 0, len(all))
+		fallback := make([]laneDialTarget, 0, len(all))
+		for _, t := range all {
+			if endpointFamily(t.endpoint) == preferFamily {
+				preferred = append(preferred, t)
+			} else {
+				fallback = append(fallback, t)
+			}
+		}
+		if len(preferred) > 0 {
+			return append(rotate(preferred), rotate(fallback)...)
+		}
+	}
+	return rotate(all)
 }
 
 // buildTCPDialCandidates returns ordered TCP/HTTP2 dial candidates across configured Entries & Interfaces.

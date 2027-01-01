@@ -61,7 +61,8 @@ const (
 	realityQUICPreTagLen    = 8                        // QUIC-REALITY Initial #1 early-admission tag (64-bit)
 	realityQUICFullTagLen   = 12                       // QUIC-REALITY full ClientHello binding tag (96-bit)
 	realityTimeBucketSec    = 30
-	realityReplayTTL        = 120 * time.Second
+	realityTimeBucketWindow = 4                 // Allow ±4 buckets (±120s..150s) for drifted VPS/mobile clocks without NTP
+	realityReplayTTL        = 300 * time.Second // Strictly >= (2*realityTimeBucketWindow+1)*realityTimeBucketSec (270s)
 	realitySamePeerTTL      = 15 * time.Second
 	realityPeerAuthTTL      = 90 * time.Second
 	realityMaxReplays       = 16384
@@ -176,6 +177,27 @@ func realityTimeBucket(now time.Time) uint64 {
 		return 0
 	}
 	return uint64(sec / realityTimeBucketSec)
+}
+
+// realityAllowedBuckets returns the valid 30s time buckets centered at now (cur first,
+// then alternating +1/-1..±realityTimeBucketWindow) so ±120s clock drift succeeds while
+// remaining strictly bounded inside realityReplayTTL.
+func realityAllowedBuckets(now time.Time) [2*realityTimeBucketWindow + 1]uint64 {
+	cur := realityTimeBucket(now)
+	var out [2*realityTimeBucketWindow + 1]uint64
+	out[0] = cur
+	idx := 1
+	for d := uint64(1); d <= realityTimeBucketWindow; d++ {
+		out[idx] = cur + d
+		idx++
+		if cur >= d {
+			out[idx] = cur - d
+		} else {
+			out[idx] = 0
+		}
+		idx++
+	}
+	return out
 }
 
 func computeQuicRealityPreTag(knockKey [32]byte, bucket uint64, salt [realityQUICSaltLen]byte) [realityQUICPreTagLen]byte {
@@ -739,11 +761,7 @@ func verifyQuicRealityPreTag(knockKeys [][32]byte, clientRandom []byte, now time
 	}
 	copy(salt[:], clientRandom[:realityQUICSaltLen])
 	wirePre := clientRandom[realityQUICSaltLen : realityQUICSaltLen+realityQUICPreTagLen]
-	cur := realityTimeBucket(now)
-	buckets := [3]uint64{cur, cur + 1, cur}
-	if cur > 0 {
-		buckets[2] = cur - 1
-	}
+	buckets := realityAllowedBuckets(now)
 	for _, k := range knockKeys {
 		for _, b := range buckets {
 			want := computeQuicRealityPreTag(k, b, salt)
@@ -764,11 +782,7 @@ func verifyQuicRealityClientHello(knockKeys [][32]byte, ch parsedRealityClientHe
 	copy(salt[:], ch.clientRandom[:realityQUICSaltLen])
 	wirePre := ch.clientRandom[realityQUICSaltLen : realityQUICSaltLen+realityQUICPreTagLen]
 	wireFull := ch.clientRandom[realityQUICSaltLen+realityQUICPreTagLen : 32]
-	cur := realityTimeBucket(now)
-	buckets := [3]uint64{cur, cur + 1, cur}
-	if cur > 0 {
-		buckets[2] = cur - 1
-	}
+	buckets := realityAllowedBuckets(now)
 	for _, k := range knockKeys {
 		for _, b := range buckets {
 			wantPre := computeQuicRealityPreTag(k, b, salt)
@@ -789,11 +803,7 @@ func verifyTCPRealityClientHello(knockKeys [][32]byte, ch parsedRealityClientHel
 	}
 	copy(salt[:], ch.sessionID[:realitySaltLen])
 	wireTag := ch.sessionID[realitySaltLen:]
-	cur := realityTimeBucket(now)
-	buckets := [3]uint64{cur, cur + 1, cur}
-	if cur > 0 {
-		buckets[2] = cur - 1
-	}
+	buckets := realityAllowedBuckets(now)
 	for _, k := range knockKeys {
 		for _, b := range buckets {
 			want := computeTCPRealityTag(k, b, ch.clientRandom, ch.ekHash, salt, ch.sni)

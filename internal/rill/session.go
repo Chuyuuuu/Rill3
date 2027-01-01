@@ -537,6 +537,7 @@ type Session struct {
 
 	// Elastic scaling & activity tracking.
 	elasticScaled    atomic.Bool
+	dialingLanes     atomic.Int32
 	lastDataActivity atomic.Int64
 
 	// Streams.
@@ -839,23 +840,28 @@ func (s *Session) maybeTriggerElasticScaleUp() {
 			live++
 		}
 	}
+	inFlight := int(s.dialingLanes.Load())
+	need := s.opts.Lanes - (live + inFlight)
+	fams := s.planBalancedDialFamiliesLocked(need)
 	s.stateMu.Unlock()
-	need := s.opts.Lanes - live
+	if need <= 0 {
+		return
+	}
 	for i := range need {
 		port := s.nextServerPort()
+		fam := fams[i]
 		delay := time.Duration(i)*40*time.Millisecond + jitterDuration(15*time.Millisecond, 65*time.Millisecond)
-		go func(p uint16, d time.Duration) {
+		s.dialingLanes.Add(1)
+		go func(p uint16, d time.Duration, f int) {
+			defer s.dialingLanes.Add(-1)
 			t := time.NewTimer(d)
 			defer t.Stop()
 			select {
 			case <-t.C:
-				s.stateMu.Lock()
-				fam := s.preferredDialFamilyLocked(0)
-				s.stateMu.Unlock()
-				s.joinNewLane(p, 0, fam)
+				s.joinNewLaneImpl(p, 0, f, true)
 			case <-s.ctx.Done():
 			}
-		}(port, delay)
+		}(port, delay, fam)
 	}
 }
 
@@ -1145,17 +1151,33 @@ func (s *Session) SpawnClientSiblingLanes() {
 		return
 	}
 	target := s.fabric.InitialTargetLanes(s.opts.ElasticLanes && !s.elasticScaled.Load())
-	for i := 1; i < target; i++ {
+	s.stateMu.Lock()
+	live := 0
+	for _, l := range s.lanes {
+		if l.phase == laneActive || l.phase == laneJoining {
+			live++
+		}
+	}
+	need := target - (live + int(s.dialingLanes.Load()))
+	fams := s.planBalancedDialFamiliesLocked(need)
+	s.stateMu.Unlock()
+	if need <= 0 {
+		return
+	}
+	for i := range need {
 		port := s.nextServerPort()
+		fam := fams[i]
 		var delay time.Duration
 		if s.opts.Stealth != StealthOff {
-			if i == 1 {
+			if i == 0 {
 				delay = jitterDuration(15*time.Millisecond, 55*time.Millisecond)
 			} else {
-				delay = time.Duration(i-1)*45*time.Millisecond + jitterDuration(15*time.Millisecond, 85*time.Millisecond)
+				delay = time.Duration(i)*45*time.Millisecond + jitterDuration(15*time.Millisecond, 85*time.Millisecond)
 			}
 		}
-		go func(p uint16, d time.Duration) {
+		s.dialingLanes.Add(1)
+		go func(p uint16, d time.Duration, f int) {
+			defer s.dialingLanes.Add(-1)
 			if d > 0 {
 				t := time.NewTimer(d)
 				defer t.Stop()
@@ -1165,9 +1187,48 @@ func (s *Session) SpawnClientSiblingLanes() {
 					return
 				}
 			}
-			s.joinNewLane(p, 0, 0)
-		}(port, delay)
+			s.joinNewLaneImpl(p, 0, f, true)
+		}(port, delay, fam)
 	}
+}
+
+// planBalancedDialFamiliesLocked 为即将并发发起的 count 条新通道预先分配均衡的 IPv4/IPv6 地址族，
+// 防止高 RTT 握手尚未完成前多个并发 goroutine 读到同一份旧快照而全部偏向单一地址族。
+func (s *Session) planBalancedDialFamiliesLocked(count int) []int {
+	if count <= 0 {
+		return nil
+	}
+	fams := make([]int, count)
+	if !s.opts.HasAlternate {
+		return fams
+	}
+	v4Cnt, v6Cnt := 0, 0
+	for _, l := range s.lanes {
+		if (l.phase != laneActive && l.phase != laneJoining) || l.isTCP {
+			continue
+		}
+		if l.isV6 {
+			v6Cnt++
+		} else {
+			v4Cnt++
+		}
+	}
+	for i := range count {
+		if v6Cnt < v4Cnt {
+			fams[i] = 6
+			v6Cnt++
+		} else if v4Cnt < v6Cnt {
+			fams[i] = 4
+			v4Cnt++
+		} else if i%2 == 0 {
+			fams[i] = 6
+			v6Cnt++
+		} else {
+			fams[i] = 4
+			v4Cnt++
+		}
+	}
+	return fams
 }
 
 func (s *Session) preferredDialFamilyLocked(excludeID uint32) int {
@@ -1216,6 +1277,10 @@ func (s *Session) nextServerPort() uint16 {
 }
 
 func (s *Session) joinNewLane(port uint16, retireOldID uint32, preferFamily int) {
+	s.joinNewLaneImpl(port, retireOldID, preferFamily, false)
+}
+
+func (s *Session) joinNewLaneImpl(port uint16, retireOldID uint32, preferFamily int, preReserved bool) {
 	if s.ctx.Err() != nil || (s.dialClientUDP == nil && s.dialClientQUIC == nil) {
 		return
 	}
@@ -1232,6 +1297,10 @@ func (s *Session) joinNewLane(port uint16, retireOldID uint32, preferFamily int)
 	s.stateMu.Unlock()
 
 	if s.dialClientQUIC != nil {
+		if retireOldID == 0 && !preReserved {
+			s.dialingLanes.Add(1)
+			defer s.dialingLanes.Add(-1)
+		}
 		s.stateMu.Lock()
 		newID := s.nextLaneID
 		s.nextLaneID++
@@ -1498,18 +1567,27 @@ func (s *Session) onRailClosed(laneID uint32) {
 
 func (s *Session) handleLaneRetire(laneID uint32) {
 	if !s.server && s.canDialClientLanes() {
+		now := time.Now()
 		s.stateMu.Lock()
 		found := false
+		alreadyRetiring := false
 		for _, l := range s.lanes {
 			if l.id == laneID && l.phase == laneActive {
 				found = true
+				if !l.retireRequestedAt.IsZero() && now.Sub(l.retireRequestedAt) < 8*time.Second {
+					alreadyRetiring = true
+				} else {
+					l.retireRequestedAt = now
+				}
 				break
 			}
 		}
 		fam := s.preferredDialFamilyLocked(laneID)
 		s.stateMu.Unlock()
 		if found {
-			go s.joinNewLane(s.nextServerPort(), laneID, fam)
+			if !alreadyRetiring {
+				go s.joinNewLane(s.nextServerPort(), laneID, fam)
+			}
 			return
 		}
 	}
@@ -3870,6 +3948,12 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 				}
 			}
 		} else {
+			for _, l := range s.lanes {
+				if l.id == rotateID {
+					l.retireRequestedAt = now
+					break
+				}
+			}
 			rotateFam = s.preferredDialFamilyLocked(rotateID)
 		}
 	} else {
@@ -3892,10 +3976,22 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 
 	// Replenish if live lanes dropped below initial lean target (1-2), OR expand on proven QoS gain.
 	liveCnt := 0
+	v4Live, v6Live := 0, 0
 	for _, l := range s.lanes {
 		if l.phase == laneActive || l.phase == laneJoining {
 			liveCnt++
+			if !l.isTCP {
+				if l.isV6 {
+					v6Live++
+				} else {
+					v4Live++
+				}
+			}
 		}
+	}
+	inFlightDials := int(s.dialingLanes.Load())
+	if inFlightDials > 0 {
+		liveCnt += inFlightDials
 	}
 	replenish := false
 	replenish2 := false
@@ -3908,11 +4004,57 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 		s.lastReplenishAt = now
 		replenish = true
 		replenishFam = s.preferredDialFamilyLocked(0)
-		if dec.WantExpand && liveCnt+1 < wantTarget {
+		if liveCnt+1 < wantTarget {
 			replenish2 = true
-			replenishFam2 = s.preferredDialFamilyLocked(0)
+			if s.opts.HasAlternate {
+				// 并发补两条时按虚拟计数分配第二条地址族，避免双栈同时偏向同一族。
+				v4After, v6After := v4Live, v6Live
+				if replenishFam == 4 {
+					v4After++
+				} else if replenishFam == 6 {
+					v6After++
+				}
+				if v4After < v6After {
+					replenishFam2 = 4
+				} else if v6After < v4After {
+					replenishFam2 = 6
+				} else if replenishFam == 4 {
+					replenishFam2 = 6
+				} else if replenishFam == 6 {
+					replenishFam2 = 4
+				}
+			}
 		}
 	}
+	// 双栈自愈：若配置了 Alternate 且所有通道都退化到了单一地址族（如早期某族握手超时回退），
+	// 定期轮换一条最老的富余通道并强制指定缺失地址族，防止双栈永久退化为单栈。
+	if rotateID == 0 && !replenish && !s.server && s.opts.HasAlternate && s.canDialClientLanes() &&
+		inFlightDials == 0 && liveCnt >= 2 && (v4Live == 0 || v6Live == 0) &&
+		now.Sub(s.lastRotateAt) >= 12*time.Second {
+		var oldest *laneState
+		for _, l := range s.lanes {
+			if l.phase != laneActive || l.isTCP {
+				continue
+			}
+			if !l.retireRequestedAt.IsZero() && now.Sub(l.retireRequestedAt) < 8*time.Second {
+				continue
+			}
+			if oldest == nil || l.createdAt.Before(oldest.createdAt) {
+				oldest = l
+			}
+		}
+		if oldest != nil {
+			s.lastRotateAt = now
+			oldest.retireRequestedAt = now
+			rotateID = oldest.id
+			if v6Live == 0 {
+				rotateFam = 6
+			} else {
+				rotateFam = 4
+			}
+		}
+	}
+
 	// Elastic idle scale-down when ElasticLanes is enabled and idle for >35s.
 	var scaleDownID uint32
 	if rotateID == 0 && !replenish && !s.server && s.opts.ElasticLanes && s.elasticScaled.Load() {
@@ -3922,11 +4064,29 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 		baseIdle := s.fabric.InitialTargetLanes(true)
 		if noStreams && now.Sub(lastDataAt) >= 35*time.Second && now.Sub(s.lastScaleDownAt) >= 8*time.Second {
 			activeCnt := 0
+			activeV4, activeV6 := 0, 0
+			for _, l := range s.lanes {
+				if l.phase == laneActive {
+					activeCnt++
+					if !l.isTCP {
+						if l.isV6 {
+							activeV6++
+						} else {
+							activeV4++
+						}
+					}
+				}
+			}
 			var oldestID uint32
 			var oldestAge time.Duration
 			for _, l := range s.lanes {
 				if l.phase == laneActive {
-					activeCnt++
+					// 双栈缩容时保留每个活跃地址族的最后一条通道，避免缩容把双栈退化为单栈。
+					if !l.isTCP && activeV4 > 0 && activeV6 > 0 {
+						if (l.isV6 && activeV6 == 1) || (!l.isV6 && activeV4 == 1) {
+							continue
+						}
+					}
 					if age := now.Sub(l.createdAt); age > oldestAge {
 						oldestAge = age
 						oldestID = l.id
@@ -3963,9 +4123,17 @@ func (s *Session) runFabricMaintenance(now time.Time, nextProactive *time.Time, 
 			go s.joinNewLane(s.nextServerPort(), rotateID, rotateFam)
 		}
 	} else if replenish {
-		go s.joinNewLane(s.nextServerPort(), 0, replenishFam)
+		s.dialingLanes.Add(1)
+		go func(p uint16, fam int) {
+			defer s.dialingLanes.Add(-1)
+			s.joinNewLaneImpl(p, 0, fam, true)
+		}(s.nextServerPort(), replenishFam)
 		if replenish2 {
-			go s.joinNewLane(s.nextServerPort(), 0, replenishFam2)
+			s.dialingLanes.Add(1)
+			go func(p uint16, fam int) {
+				defer s.dialingLanes.Add(-1)
+				s.joinNewLaneImpl(p, 0, fam, true)
+			}(s.nextServerPort(), replenishFam2)
 		}
 	} else if scaleDownID != 0 {
 		s.retireLane(scaleDownID)
@@ -4091,15 +4259,29 @@ func (s *Session) logStats() {
 	ccState := s.fabric.PrimaryStateString(s.lanes)
 	bulkLoss, _ := s.fabric.GroupBaselineLoss(s.lanes)
 	maxMTU := 0
+	v4Cnt, v6Cnt := 0, 0
 	for _, l := range s.lanes {
 		if l.phase == laneActive {
+			if !l.isTCP {
+				if l.isV6 {
+					v6Cnt++
+				} else {
+					v4Cnt++
+				}
+			}
 			if m := int(l.mtu.Load()); m > maxMTU {
 				maxMTU = m
 			}
 		}
 	}
-	log.Printf("rill4 state=%s lanes=%d mtu=%d pace=%.1f deliv=%.1f base_loss=%.1f%% wire_tx=%d pay_tx=%d wire_rx=%d pay_rx=%d retx=%d split=%d/%d/%d syminf=%d peak_oo=%d unsent=%d emsgsize=%d",
-		ccState, len(s.lanes), maxMTU, aggPace, aggDeliv, bulkLoss*100,
+	hlCnt := 0
+	for _, g := range s.fabric.groups {
+		if !g.IsTCP && g.highLossEscalated() {
+			hlCnt++
+		}
+	}
+	log.Printf("rill4 state=%s lanes=%d fam=%d/%d hl=%d mtu=%d pace=%.1f deliv=%.1f base_loss=%.1f%% wire_tx=%d pay_tx=%d wire_rx=%d pay_rx=%d retx=%d split=%d/%d/%d syminf=%d peak_oo=%d unsent=%d emsgsize=%d",
+		ccState, len(s.lanes), v4Cnt, v6Cnt, hlCnt, maxMTU, aggPace, aggDeliv, bulkLoss*100,
 		s.Stats.WireTxBytes.Load(), s.Stats.PayloadTxBytes.Load(),
 		s.Stats.WireRxBytes.Load(), s.Stats.PayloadRxBytes.Load(),
 		s.Stats.Retransmits.Load(),
