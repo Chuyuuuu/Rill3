@@ -7,6 +7,7 @@ mkdir -p "$DIST_DIR"
 
 GO_BIN="${GO_BIN:-$(command -v go)}"
 MOD_CACHE="$("$GO_BIN" env GOMODCACHE)"
+RILL_VERSION="${RILL_VERSION:-v1.1.0}"
 
 build_arch() {
   local ARCH="$1"
@@ -18,6 +19,7 @@ build_arch() {
     -v "$MOD_CACHE:/go/pkg/mod" \
     -w /src \
     -e DEBIAN_FRONTEND=noninteractive \
+    -e RILL_VERSION="$RILL_VERSION" \
     golang:1.25-bookworm \
     bash -c "
       set -euo pipefail
@@ -25,7 +27,7 @@ build_arch() {
         pkg-config libwayland-dev libx11-dev libx11-xcb-dev libxkbcommon-dev \
         libxkbcommon-x11-dev libgles2-mesa-dev libegl1-mesa-dev libxcursor-dev \
         libxfixes-dev libvulkan-dev >/dev/null
-      CGO_ENABLED=1 GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags='-s -w -extldflags=-Wl,--gc-sections' -o '$OUT' ./cmd/rill-gui
+      CGO_ENABLED=1 GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags=\"-s -w -X github.com/Chuyuuuu/Rill3/internal/update.CurrentVersion=\${RILL_VERSION} -extldflags=-Wl,--gc-sections\" -o '$OUT' ./cmd/rill-gui
     "
 }
 

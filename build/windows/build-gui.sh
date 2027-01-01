@@ -3,8 +3,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST_DIR="$ROOT_DIR/bin/dist"
-OUT_PATH="${RILL_WIN_OUT:-$DIST_DIR/Rill-windows-amd64.exe}"
+OUT_PATH="${RILL_WIN_OUT:-$DIST_DIR/rill-gui-windows-amd64.exe}"
 GO_BIN="${GO_BIN:-$(command -v go)}"
+RILL_VERSION="${RILL_VERSION:-v1.1.0}"
 
 mkdir -p "$(dirname "$OUT_PATH")"
 
@@ -30,7 +31,8 @@ echo "Building Windows GUI ($EFFECTIVE_VER, windows/amd64, CGO_ENABLED=0)..."
 (
   cd "$ROOT_DIR"
   CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-    "$GO_BIN" build -trimpath -ldflags="-s -w -H windowsgui" \
+    "$GO_BIN" build -trimpath \
+    -ldflags="-s -w -H windowsgui -X github.com/Chuyuuuu/Rill3/internal/update.CurrentVersion=${RILL_VERSION}" \
     -o "$OUT_PATH" ./cmd/rill-gui
 )
 

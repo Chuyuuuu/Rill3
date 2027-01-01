@@ -1,6 +1,6 @@
 # Rill/4 Go notices
 
-Rill/4 v1.0.0 uses Go 1.25.14 for the Linux desktop GUI and Go 1.27.5 for the other release targets. The inventory also covers Linux amd64 and arm64 builds of `cmd/rill` in client and server modes with Go 1.25.14.
+Rill/4 v1.1.0 uses Go 1.25.14 for the Linux desktop GUI and Go 1.27.5 for the other release targets. The inventory also covers Linux amd64 and arm64 builds of `cmd/rill` in client and server modes with Go 1.25.14.
 
 ## Build coverage
 

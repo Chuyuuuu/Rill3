@@ -12,6 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ANDROID_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$ANDROID_DIR/.." && pwd)"
 JNILIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs"
+RILL_VERSION="${RILL_VERSION:-v1.1.0}"
 
 if [ -n "${GO_BIN:-}" ]; then
   GO="$GO_BIN"
@@ -53,12 +54,13 @@ build_abi() {
   echo "[rill-android] Building $abi (linux/$goarch) -> $out_file"
   (
     cd "$REPO_ROOT"
+    local ldflags="-s -w -X github.com/Chuyuuuu/Rill3/internal/update.CurrentVersion=${RILL_VERSION}"
     if [ -n "$goarm" ]; then
       CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" GOARM="$goarm" \
-        "$GO" build -trimpath -ldflags="-s -w" -o "$out_file" ./cmd/rill-android
+        "$GO" build -trimpath -ldflags="$ldflags" -o "$out_file" ./cmd/rill-android
     else
       CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
-        "$GO" build -trimpath -ldflags="-s -w" -o "$out_file" ./cmd/rill-android
+        "$GO" build -trimpath -ldflags="$ldflags" -o "$out_file" ./cmd/rill-android
     fi
   )
   chmod 755 "$out_file"

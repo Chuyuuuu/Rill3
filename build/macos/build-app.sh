@@ -23,6 +23,7 @@ esac
 
 DMG_PATH="$DIST_DIR/Rill-macOS-${TARGET_ARCH}.dmg"
 GO_BIN="${GO_BIN:-$(command -v go)}"
+RILL_VERSION="${RILL_VERSION:-v1.1.0}"
 
 mkdir -p "$DIST_DIR"
 # Clean stale intermediate slice binaries from older builds
@@ -38,7 +39,7 @@ build_slice() {
     CGO_CFLAGS="-mmacosx-version-min=13.0" \
     CGO_LDFLAGS="-mmacosx-version-min=13.0" \
     "$GO_BIN" build -tags macosbundle -trimpath \
-    -ldflags="-s -w -extldflags=-Wl,-dead_strip" \
+    -ldflags="-s -w -X github.com/Chuyuuuu/Rill3/internal/update.CurrentVersion=${RILL_VERSION} -extldflags=-Wl,-dead_strip" \
     -o "$out" ./cmd/rill-gui
 }
 
