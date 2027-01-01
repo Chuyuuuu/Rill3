@@ -242,6 +242,17 @@ func (f *PathFabric) TickGroup(l *laneState, lanes []*laneState, now time.Time, 
 	if n == 0 {
 		return
 	}
+	if g.IsTCP {
+		hasActiveUDP := false
+		for _, x := range lanes {
+			if x.phase == laneActive && !x.isTCP && x.ptoBlackholes == 0 && (x.cc == nil || !x.cc.Quarantined) {
+				hasActiveUDP = true
+				break
+			}
+		}
+		g.syncTCPPaths(now, membersBuf[:n], hasActiveUDP)
+		return
+	}
 	g.Tick(now, membersBuf[:n], appLimited)
 	f.limitUDP(lanes)
 }
@@ -926,6 +937,8 @@ func (f *PathFabric) pickStreamPath(lanes []*laneState, now time.Time, alone, se
 func (f *PathFabric) PickSendLane(lanes []*laneState, now time.Time, bypassCap, lowLatency bool, pinnedLaneID uint32, minDgramNeed, overhead int, server bool) (*laneState, time.Time) {
 	var refRTT time.Duration
 	bestRTT := time.Duration(math.MaxInt64)
+	bestAnyUDPRTT := time.Duration(math.MaxInt64)
+	bestAnyUDPBW := 0.0
 	anyHealthyUDP := false
 	hasActiveTCP := false
 	hasWiderForDgram := false
@@ -938,6 +951,14 @@ func (f *PathFabric) PickSendLane(lanes []*laneState, now time.Time, bypassCap, 
 		}
 		if l.isTCP && !l.cc.Quarantined && l.ptoBlackholes == 0 {
 			hasActiveTCP = true
+		}
+		if !l.isTCP && !l.cc.Quarantined && l.ptoBlackholes == 0 {
+			if l.cc.SRTT > 0 && l.cc.SRTT < bestAnyUDPRTT {
+				bestAnyUDPRTT = l.cc.SRTT
+			}
+			if l.cc.LastDelivBW > bestAnyUDPBW {
+				bestAnyUDPBW = l.cc.LastDelivBW
+			}
 		}
 		if minDgramNeed > 0 && (l.railCanSend == nil || l.railCanSend()) && int(l.mtu.Load())-overhead >= minDgramNeed {
 			hasWiderForDgram = true
@@ -1003,11 +1024,22 @@ func (f *PathFabric) PickSendLane(lanes []*laneState, now time.Time, bypassCap, 
 			anyHealthy = true
 		}
 		isFallback := stale || l.cc.Quarantined
-		if !isFallback && l.isTCP && anyHealthyUDP {
-			// Demote queued/slow TCP rail behind healthy UDP so TCP HOL never stalls UDP streams.
-			if l.cc.EffectiveQueueDelay() >= 40*time.Millisecond || l.cc.Inflight >= 48<<10 ||
-				(bestRTT < time.Second && l.cc.SRTT > bestRTT*3/2+40*time.Millisecond) {
-				isFallback = true
+		if !isFallback && l.isTCP {
+			if anyHealthyUDP {
+				// Demote queued/slow TCP rail behind healthy UDP so TCP HOL never stalls UDP streams.
+				if l.cc.EffectiveQueueDelay() >= 40*time.Millisecond || l.cc.Inflight >= 48<<10 ||
+					(bestRTT < time.Second && l.cc.SRTT > bestRTT*3/2+40*time.Millisecond) {
+					isFallback = true
+				}
+			} else if bestAnyUDPRTT < time.Second {
+				// Even on lossy UDP (e.g., 15-20% stochastic loss), never let a CUBIC-collapsed
+				// or deeply queued TCP rail poison faster UDP streams with multi-second HOL stalls.
+				tcpSlowVsUDP := bestAnyUDPBW >= 512*1024 && l.cc.LastDelivBW > 0 && bestAnyUDPBW > l.cc.LastDelivBW*2.0
+				tcpDeepQueue := l.cc.EffectiveQueueDelay() >= 80*time.Millisecond ||
+					(l.cc.SRTT > bestAnyUDPRTT*18/10+80*time.Millisecond)
+				if tcpSlowVsUDP || tcpDeepQueue {
+					isFallback = true
+				}
 			}
 		}
 		if l.railCanSend != nil && !l.railCanSend() {

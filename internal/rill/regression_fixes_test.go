@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"net/netip"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -322,5 +323,150 @@ func TestPlanBalancedDialFamilies_SplitsEvenlyForConcurrentScaleUp(t *testing.T)
 	}
 	if v4 != 4 || v6 != 4 {
 		t.Fatalf("expected exact 4/4 dual-stack split, got v4=%d v6=%d (%v)", v4, v6, fams)
+	}
+}
+
+func TestBuildUDPDialCandidates_DomainWithIPv6AlternateRespectsPreferFamily(t *testing.T) {
+	c := &Client{
+		Server:    "us-phx-rill.linkfrp.tech:443",
+		Alternate: "[2603:c020:22:ec00:0:c8c9:61ea:c011]:443",
+	}
+	for seq := 0; seq < 8; seq++ {
+		cands4 := c.buildUDPDialCandidates(4, seq)
+		if len(cands4) != 2 || cands4[0].endpoint != c.Server || cands4[0].targetFamily != 4 || cands4[1].targetFamily != 6 {
+			t.Fatalf("seq=%d preferFamily=4 got %+v", seq, cands4)
+		}
+		cands6 := c.buildUDPDialCandidates(6, seq)
+		if len(cands6) != 2 || cands6[0].endpoint != c.Alternate || cands6[0].targetFamily != 6 || cands6[1].targetFamily != 4 {
+			t.Fatalf("seq=%d preferFamily=6 got %+v", seq, cands6)
+		}
+	}
+}
+
+func TestSyncTCPPaths_MeasuresRealDeliveryAndCapsCoexistInflight(t *testing.T) {
+	now := time.Now()
+	fab := NewPathFabric(SessionOptions{Lanes: 4, InitialMbps: 120, MaxMbps: 400}, now)
+	udpCC := NewPathCC(50e6/8, now)
+	udpCC.SRTT, udpCC.MinRTT = 210*time.Millisecond, 210*time.Millisecond
+	udpCC.LastDelivBW = 6 * 1024 * 1024
+	udpLane := newLaneState(1, 1, nil, netip.MustParseAddrPort("141.148.134.168:443"), false, SocketCaps{}, udpCC, laneActive, now)
+	udpLane.lastRxNano.Store(now.UnixNano())
+	fab.AssignGroup(udpLane, now)
+
+	tcpCC := NewPathCC(120e6/8, now)
+	tcpCC.SRTT, tcpCC.MinRTT = 220*time.Millisecond, 210*time.Millisecond
+	tcpCC.winStart = now
+	tcpCC.winAckPkts = 10
+	tcpCC.winAckBytes = 20 * 1024 // ~20 KB/s (160 Kbps CUBIC collapse)
+	tcpCC.DeliveredBytes = 200 * 1024
+	tcpLane := newLaneState(2, 2, nil, netip.AddrPort{}, false, SocketCaps{}, tcpCC, laneActive, now)
+	tcpLane.isTCP = true
+	tcpLane.railSend = func([]byte) error { return nil }
+	fab.AssignGroup(tcpLane, now)
+
+	fab.TickGroup(tcpLane, []*laneState{udpLane, tcpLane}, now.Add(time.Second), false)
+	if tcpCC.LastDelivBW < 15*1024 || tcpCC.LastDelivBW > 25*1024 {
+		t.Fatalf("expected measured TCP LastDelivBW ~20KB/s, got %.1f", tcpCC.LastDelivBW)
+	}
+	if tcpCC.PacingRate > 128*1024 {
+		t.Fatalf("expected collapsed TCP PacingRate bounded near measured delivery, got %.1f B/s", tcpCC.PacingRate)
+	}
+	if tcpCC.InflightCap > 64*1024 {
+		t.Fatalf("expected collapsed coexist TCP InflightCap <= 64KiB, got %d", tcpCC.InflightCap)
+	}
+
+	// Under 18% stochastic UDP loss, collapsed 20KB/s TCP rail must still be demoted behind 6MB/s UDP!
+	udpCC.LossRate, udpCC.FastLoss, udpCC.FastDecided = 0.18, 0.18, 64
+	fab.SetPeerQoSHint(QoSHintWantTCP)
+	udpCC.NextSend = now
+	tcpCC.NextSend = now
+	picked, _ := fab.PickSendLane([]*laneState{udpLane, tcpLane}, now, false, false, 0, 0, 44, true)
+	if picked != udpLane {
+		t.Fatalf("expected 6MB/s UDP to beat collapsed 20KB/s TCP rail, got lane %v", picked)
+	}
+}
+
+func TestCheckPathPTO_RescuesStalledTCPSymbolsOntoSiblingUDP(t *testing.T) {
+	s := NewPlainSession(context.Background(), true, 99, SessionOptions{Lanes: 2, InitialMbps: 40, MaxMbps: 400})
+	defer s.Close()
+	defer s.arqTx.Close()
+	now := s.epoch
+
+	udpLane := s.AddLane(1, 1, nil, netip.MustParseAddrPort("127.0.0.1:443"), false, SocketCaps{}, laneActive)
+	udpLane.lastRxNano.Store(now.UnixNano())
+	tcpLane := s.AddPlainRail(2, 2, false, WideProbeDatagram, func([]byte) error { return nil }, nil, nil)
+	tcpLane.cc.SRTT = 200 * time.Millisecond
+
+	symID, ok := s.arqTx.Register([]byte("stalled-head-chunk"), false, tcpLane.id, now)
+	if !ok {
+		t.Fatal("register failed")
+	}
+	s.stateMu.Lock()
+	tcpLane.cc.OnPacketSent(now, 1200)
+	tcpLane.storeSent(sentSlot{meta: SentPktMeta{PktNum: 1, SentAt: now, Bytes: 1200, SymID: symID}})
+	tcpLane.nextPktNum = 2
+	tcpLane.oldestUnacked = 1
+	s.stateMu.Unlock()
+
+	// After >3*SRTT (700ms), checkPathPTO must enqueue symID for UDP rescue while preserving TCP inflight.
+	s.checkPathPTO(now.Add(700 * time.Millisecond))
+	if !s.arqTx.HasLostPending() {
+		t.Fatal("expected stalled TCP symbol to be rescued into ARQ retry queue")
+	}
+	if _, gotID := s.arqTx.Retransmit(nil, MaxPlaintext, udpLane.id, now.Add(700*time.Millisecond)); gotID != symID {
+		t.Fatalf("expected rescued symID=%d, got %d", symID, gotID)
+	}
+	if tcpLane.cc.Inflight != 1200 {
+		t.Fatalf("TCP rescue must preserve TCP inflight accounting until real TCP ACK, got %d", tcpLane.cc.Inflight)
+	}
+}
+
+func TestTCPRailAutoController_RetiresSlowTCPEvenUnderStochasticLossAndQoSHint(t *testing.T) {
+	ctrl := newTCPRailAutoController()
+	t0 := time.Now()
+	ctrl.onAttachSucceeded(t0)
+
+	// Past minHold: server sent QoSHintWantTCP and UDP shows 18% random loss, yet UDP vastly outperforms TCP.
+	tStart := t0.Add(ctrl.minHold + time.Second)
+	retired := false
+	for i := range 22 {
+		_, ret := ctrl.step(tStart.Add(time.Duration(i)*500*time.Millisecond), tcpRailHealthSnapshot{
+			hasTCP:           true,
+			udpActive:        4,
+			udpAllLossy:      true,
+			peerQoSHint:      QoSHintWantTCP,
+			hasActiveStreams: true,
+			udpRateBps:       5 * 1024 * 1024,
+			tcpRateBps:       20 * 1024,
+			tcpUnderperforms: true,
+		})
+		if ret {
+			retired = true
+			break
+		}
+	}
+	if !retired {
+		t.Fatal("expected slow TCP rail to retire when live UDP outperforms it even under baseline random loss/QoSHint")
+	}
+}
+
+func TestDPLPMTUD_StopsWideProbeImmediatelyOnKernelEMSGSIZE(t *testing.T) {
+	s := NewPlainSession(context.Background(), false, 12, SessionOptions{})
+	defer s.Close()
+	defer s.arqTx.Close()
+	now := s.epoch
+	l := newLaneState(1, 0, nil, netip.AddrPort{}, true, SocketCaps{DontFragment: true}, s.makePathCC(now), laneActive, now)
+	s.attachLaneLocked(l, now, false)
+	l.mtu.Store(int32(l.midProbeSize))
+	l.probedMid = true
+
+	// Simulate synchronous kernel EMSGSIZE when probing WideProbeDatagram over IPv6 MTU 1472.
+	pkt := TxPacket{Data: make([]byte, l.wideProbeSize)}
+	s.finishWrite(l, []TxPacket{pkt}, uint64(len(pkt.Data)), 0, now, nil, 0, syscall.EMSGSIZE)
+	if !l.probedWide {
+		t.Fatal("expected kernel EMSGSIZE on wide probe to stop further wide probe retries")
+	}
+	if int(l.mtu.Load()) != l.midProbeSize {
+		t.Fatalf("expected verified mid MTU %d to be preserved, got %d", l.midProbeSize, l.mtu.Load())
 	}
 }

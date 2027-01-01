@@ -1316,8 +1316,7 @@ func (c *Client) pickTargetEndpoint(preferFamily int, attempt int) (primary, fal
 	if c.Alternate == "" {
 		return primary, ""
 	}
-	srvFam := endpointFamily(c.Server)
-	altFam := endpointFamily(c.Alternate)
+	srvFam, altFam := entryEndpointFamilies(c.Server, c.Alternate)
 	switch {
 	case preferFamily != 0 && altFam == preferFamily && srvFam != preferFamily:
 		return c.Alternate, c.Server
@@ -1341,7 +1340,7 @@ func (c *Client) dialStdQUICConn(
 	joinSeq uint64,
 	timeout time.Duration,
 ) (resp stdAuthResp, conn *quic.Conn, tr *quic.Transport, sock *net.UDPConn, h3IO h3DatagramIO, qcc *rillQuicCC, fastFC *fastQUICCrypto, caps SocketCaps, isV6 bool, remote netip.AddrPort, hsRTT time.Duration, err error) {
-	return c.dialStdQUICConnWithTarget(parentCtx, endpoint, "", "", c.Options.Interface, portOverride, flags, sessionID, laneID, joinSeq, timeout)
+	return c.dialStdQUICConnWithTarget(parentCtx, endpoint, "", "", c.Options.Interface, portOverride, 0, flags, sessionID, laneID, joinSeq, timeout)
 }
 
 func (c *Client) dialStdQUICConnWithTarget(
@@ -1351,6 +1350,7 @@ func (c *Client) dialStdQUICConnWithTarget(
 	masquePathOverride string,
 	ifaceName string,
 	portOverride uint16,
+	targetFamily int,
 	flags byte,
 	sessionID uint64,
 	laneID uint32,
@@ -1358,12 +1358,12 @@ func (c *Client) dialStdQUICConnWithTarget(
 	timeout time.Duration,
 ) (resp stdAuthResp, conn *quic.Conn, tr *quic.Transport, sock *net.UDPConn, h3IO h3DatagramIO, qcc *rillQuicCC, fastFC *fastQUICCrypto, caps SocketCaps, isV6 bool, remote netip.AddrPort, hsRTT time.Duration, err error) {
 	if c.Options.Cover.IsMasque() {
-		return c.dialMasqueQUICConn(parentCtx, endpoint, sniOverride, masquePathOverride, ifaceName, portOverride, flags, sessionID, laneID, joinSeq, timeout)
+		return c.dialMasqueQUICConn(parentCtx, endpoint, sniOverride, masquePathOverride, ifaceName, portOverride, targetFamily, flags, sessionID, laneID, joinSeq, timeout)
 	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	remote, isV6, err = c.resolveTarget(endpoint, portOverride)
+	remote, isV6, err = c.resolveTargetForFamily(endpoint, portOverride, targetFamily)
 	if err != nil {
 		return
 	}
@@ -1656,7 +1656,7 @@ func (c *Client) handshakeStdQUIC(maxAttempts int, attemptTimeout time.Duration)
 		)
 		for _, cand := range cands {
 			resp, conn, tr, sock, h3IO, qcc, fastFC, caps, isV6, remote, hsRTT, dialErr = c.dialStdQUICConnWithTarget(
-				c.ctx, cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, port, 0, 0, 1, 1, attemptTimeout,
+				c.ctx, cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, port, cand.targetFamily, 0, 0, 1, 1, attemptTimeout,
 			)
 			if dialErr == nil {
 				picked = cand
@@ -1731,7 +1731,7 @@ func (c *Client) makeClientQUICDialer(sess *Session) func(port uint16, preferFam
 		}
 		for _, cand := range cands {
 			resp, conn, tr, sock, h3IO, qcc, fastFC, caps, isV6, remote, hsRTT, dialErr = c.dialStdQUICConnWithTarget(
-				sess.Context(), cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, dialPort, stdAuthFlagPathJoin, sess.sessionID, laneID, joinSeq, dialTimeout,
+				sess.Context(), cand.endpoint, cand.sni, cand.masquePath, cand.ifaceName, dialPort, cand.targetFamily, stdAuthFlagPathJoin, sess.sessionID, laneID, joinSeq, dialTimeout,
 			)
 			if dialErr == nil {
 				picked = cand

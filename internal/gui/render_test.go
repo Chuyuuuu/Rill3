@@ -90,6 +90,7 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 			g.snackSeq = 1
 		}
 		g.proxyScroll.Axis = layout.Vertical
+		g.subScroll.Axis = layout.Vertical
 		g.trafficScroll.Axis = layout.Vertical
 		g.logScroll.Axis = layout.Vertical
 		g.settingsScroll.Axis = layout.Vertical
@@ -264,6 +265,43 @@ func TestRenderNativeMD3Preview(t *testing.T) {
 		g.settingsScroll.Position.First = 0
 		r.Source().Execute(key.FocusCmd{Tag: &g.listenEd})
 		g.editorState(&g.listenEd).focusAnim.SetImmediate(1)
+	})
+	mgr.subscriptions = []SubscriptionItem{
+		{
+			ID:            "sub-1",
+			Name:          "主力节点池",
+			URL:           "https://sub.example.com/rill-pool-encrypted",
+			Salt:          "secret-salt",
+			NodeNames:     []string{"hk", "us", "fr"},
+			LastUpdatedMs: sampleNow.Add(-15 * time.Minute).UnixMilli(),
+		},
+		{
+			ID:            "sub-2",
+			Name:          "备用订阅",
+			URL:           "https://backup.example.com/nodes.txt",
+			NodeNames:     []string{"in"},
+			LastUpdatedMs: sampleNow.Add(-2 * time.Hour).UnixMilli(),
+			LastError:     "拉取订阅失败: HTTP 502",
+		},
+	}
+	render("gio_light_subscriptions.png", false, tabSubscriptions, "", nil)
+	render("gio_dark_subscriptions.png", true, tabSubscriptions, "", nil)
+	render("gio_light_add_sub_modal.png", false, tabSubscriptions, "", func(g *guiApp, r *input.Router) {
+		g.openAddSubModal()
+		g.modalShown = modalAddSub
+		g.modalAnim.SetImmediate(1)
+		g.subAddNameEd.SingleLine = true
+		g.subAddURLEd.SingleLine = true
+		g.subAddSaltEd.SingleLine = true
+		r.Source().Execute(key.FocusCmd{Tag: &g.subAddURLEd})
+		g.editorState(&g.subAddURLEd).focusAnim.SetImmediate(1)
+	})
+	render("gio_light_delete_sub_modal.png", false, tabSubscriptions, "", func(g *guiApp, _ *input.Router) {
+		g.delSubTarget = mgr.subscriptions[0]
+		g.delSubRemoveNodes = true
+		g.modal = modalConfirmDeleteSub
+		g.modalShown = modalConfirmDeleteSub
+		g.modalAnim.SetImmediate(1)
 	})
 }
 
@@ -966,8 +1004,8 @@ func TestImportModalSubscriptionURLInteraction(t *testing.T) {
 		t.Fatalf("clicking 订阅链接 pill did not switch impMode to 1 (got %d)", g.impMode)
 	}
 
-	// Click subscription URL editor in Mode 1 (centered taller modal: impSubURLEd around y=227..267), type JSON bundle URL, press Enter.
-	clickAt(450, 247)
+	// Click subscription URL editor in Mode 1 (impSubURLEd y=214..253), type JSON bundle URL, press Enter.
+	clickAt(450, 234)
 	frame(16 * time.Millisecond)
 	frame(16 * time.Millisecond)
 	if !router.Source().Focused(&g.impSubURLEd) {
@@ -1000,13 +1038,13 @@ func TestImportModalSubscriptionURLInteraction(t *testing.T) {
 	g.modalAnim.SetImmediate(1)
 	frame(16 * time.Millisecond)
 
-	clickAt(450, 247) // impSubURLEd
+	clickAt(450, 234) // impSubURLEd (center y=234)
 	frame(16 * time.Millisecond)
 	frame(16 * time.Millisecond)
 	router.Queue(key.EditEvent{Text: "https://sub.example.com" + encPath})
 	frame(16 * time.Millisecond)
 
-	clickAt(450, 320) // impSubSaltEd
+	clickAt(450, 307) // impSubSaltEd (center y=307)
 	frame(16 * time.Millisecond)
 	frame(16 * time.Millisecond)
 	if !router.Source().Focused(&g.impSubSaltEd) {
@@ -1026,14 +1064,15 @@ func TestImportModalSubscriptionURLInteraction(t *testing.T) {
 		t.Fatalf("expected decrypt failure toast on wrong salt, got %q", msg)
 	}
 
-	// Replace salt with the correct exclusive salt and press Enter.
+	// Replace salt with the correct exclusive salt and click "导入".
 	g.impSubSaltEd.SetText(encSalt)
-	clickAt(695, 492) // "导入" button in Mode 1
+	clickAt(695, 508) // "导入" button in Mode 1 (y=489..527)
 	frame(16 * time.Millisecond)
 	waitIdle()
 	frame(16 * time.Millisecond)
 	if g.modal != modalNone {
-		t.Fatalf("correct salt encrypted import should close modal, got modal=%v", g.modal)
+		msg, _, _ := g.snackState()
+		t.Fatalf("correct salt encrypted import should close modal, got modal=%v snack=%q url=%q salt=%q", g.modal, msg, g.impSubURLEd.Text(), g.impSubSaltEd.Text())
 	}
 	frame(220 * time.Millisecond)
 
@@ -1044,7 +1083,7 @@ func TestImportModalSubscriptionURLInteraction(t *testing.T) {
 	g.modalAnim.SetImmediate(1)
 	frame(16 * time.Millisecond)
 	g.impSubURLEd.SetText("https://sub.example.com/fail")
-	clickAt(695, 492) // "导入" button in sub mode
+	clickAt(695, 508) // "导入" button in sub mode
 	frame(16 * time.Millisecond)
 	waitIdle()
 	frame(16 * time.Millisecond)
@@ -1086,12 +1125,12 @@ func TestImportModalSubscriptionURLInteraction(t *testing.T) {
 	g.modalAnim.SetImmediate(1)
 	frame(16 * time.Millisecond)
 	g.impSubURLEd.SetText("https://sub.example.com/slow")
-	clickAt(695, 492)
+	clickAt(695, 508)
 	frame(16 * time.Millisecond)
 	if !g.isImportBusy() {
 		t.Fatalf("expected slow fetch to mark impBusy=true")
 	}
-	clickAt(614, 492) // "取消" button while fetching
+	clickAt(614, 508) // "取消" button while fetching
 	frame(16 * time.Millisecond)
 	waitIdle()
 	if g.modal != modalNone {
@@ -1121,6 +1160,7 @@ func TestTrafficTabInteraction(t *testing.T) {
 		trafficNow:      func() time.Time { return now },
 	}
 	g.proxyScroll.Axis = layout.Vertical
+	g.subScroll.Axis = layout.Vertical
 	g.trafficScroll.Axis = layout.Vertical
 	g.logScroll.Axis = layout.Vertical
 	g.settingsScroll.Axis = layout.Vertical
@@ -1151,8 +1191,13 @@ func TestTrafficTabInteraction(t *testing.T) {
 	}
 
 	frame(0)
-	// 1. Click "流量" item in the left navigation drawer (drawer x=12..212; item 0 y=78..126, item 1 "流量" y=130..178).
+	// 1. Click "订阅" item (index 1: y=130..178) then "流量" item (index 2: y=182..230) in the left navigation drawer.
 	clickAt(100, 154)
+	frame(16 * time.Millisecond)
+	if g.tab != tabSubscriptions {
+		t.Fatalf("clicking 订阅 nav item did not switch to tabSubscriptions (got tab=%d)", g.tab)
+	}
+	clickAt(100, 206)
 	frame(16 * time.Millisecond)
 	if g.tab != tabTraffic {
 		t.Fatalf("clicking 流量 nav item did not switch to tabTraffic (got tab=%d)", g.tab)
@@ -1238,10 +1283,160 @@ func TestTrafficTabInteraction(t *testing.T) {
 	clickAt(620, 382)
 	frame(16 * time.Millisecond)
 	deadline := time.Now().Add(time.Second)
-	for mgr.TrafficReport(TrafficRangeMonth).TotalBytes != 0 && time.Now().Before(deadline) {
+	for time.Now().Before(deadline) {
+		msg, _, _ := g.snackState()
+		if mgr.TrafficReport(TrafficRangeMonth).TotalBytes == 0 && strings.Contains(msg, "已清空") {
+			break
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	if got := mgr.TrafficReport(TrafficRangeMonth).TotalBytes; got != 0 {
 		t.Fatalf("expected traffic stats cleared to 0 after confirm, got %d", got)
+	}
+}
+
+func TestSubscriptionsTabInteraction(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgHK := makeTestNodeConfig(t, "203.0.113.10:443")
+	cfgJP := makeTestNodeConfig(t, "198.51.100.30:443")
+	uriHK, err := rill.FormatClientURI(cfgHK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uriJP, err := rill.FormatClientURI(cfgJP)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	version := 1
+	cfgPath := filepath.Join(t.TempDir(), "nodes.json")
+	mgr := newAppManager(cfgPath, AppSettings{Listen: "127.0.0.1:0", Mode: "single"}, newLogBuffer(64, io.Discard))
+	mgr.subHTTPClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if version == 1 {
+				return makeHTTPResp(200, uriHK+"#sub-hk\n"), nil
+			}
+			return makeHTTPResp(200, uriJP+"#sub-jp\n"), nil
+		}),
+	}
+
+	pal := md3Light
+	g := &guiApp{
+		mgr:         mgr,
+		th:          newMD3MaterialTheme(pal),
+		pal:         pal,
+		tab:         tabProxy,
+		nodeClicks:  make(map[string]*nodeRowWidgets),
+		editorAnims: make(map[*widget.Editor]*editorFieldState),
+	}
+	g.proxyScroll.Axis = layout.Vertical
+	g.subScroll.Axis = layout.Vertical
+	g.trafficScroll.Axis = layout.Vertical
+	g.logScroll.Axis = layout.Vertical
+	g.settingsScroll.Axis = layout.Vertical
+	g.subAddNameEd.SingleLine = true
+	g.subAddURLEd.SingleLine = true
+	g.subAddURLEd.Submit = true
+	g.subAddSaltEd.SingleLine = true
+	g.subAddSaltEd.Submit = true
+
+	var ops op.Ops
+	var router input.Router
+	tClock := time.Unix(1_700_000_000, 0)
+	frame := func(dt time.Duration) {
+		tClock = tClock.Add(dt)
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         tClock,
+			Constraints: layout.Exact(image.Pt(980, 660)),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Source:      router.Source(),
+		}
+		g.layout(gtx)
+		router.Frame(&ops)
+	}
+	clickAt := func(x, y float32) {
+		router.Queue(
+			pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(x, y)},
+			pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(x, y)},
+			pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(x, y)},
+		)
+	}
+	waitIdle := func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for (g.isImportBusy() || g.isSubBusy()) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if g.isImportBusy() || g.isSubBusy() {
+			t.Fatalf("subscription operation remained busy past timeout")
+		}
+	}
+
+	frame(0)
+	// 1. Switch to 订阅 tab via left drawer (index 1: y=130..178).
+	clickAt(100, 154)
+	frame(16 * time.Millisecond)
+	if g.tab != tabSubscriptions {
+		t.Fatalf("expected tabSubscriptions, got %d", g.tab)
+	}
+
+	// 2. Open Add Subscription modal via top-right "添加订阅" button (x ~ 905, y ~ 46).
+	clickAt(905, 46)
+	frame(16 * time.Millisecond)
+	if g.modal != modalAddSub {
+		t.Fatalf("clicking 添加订阅 did not open modalAddSub (got %v)", g.modal)
+	}
+	g.modalAnim.SetImmediate(1)
+	frame(16 * time.Millisecond)
+
+	// Fill name and URL, submit via Return key.
+	g.subAddNameEd.SetText("自建节点")
+	g.subAddURLEd.SetText("https://sub.example.com/list")
+	router.Source().Execute(key.FocusCmd{Tag: &g.subAddURLEd})
+	frame(16 * time.Millisecond)
+	router.Queue(key.Event{Name: key.NameReturn, State: key.Press})
+	frame(16 * time.Millisecond)
+	waitIdle()
+	frame(16 * time.Millisecond)
+	if g.modal != modalNone {
+		msg, _, _ := g.snackState()
+		t.Fatalf("expected modalAddSub to close after save, got modal=%v snack=%q", g.modal, msg)
+	}
+	frame(220 * time.Millisecond)
+	st := mgr.BuildState()
+	if len(st.Subscriptions) != 1 || st.Subscriptions[0].Name != "自建节点" || len(st.Nodes) != 1 || st.Nodes[0].Name != "sub-hk" {
+		t.Fatalf("unexpected state after add sub: subs=%+v nodes=%+v", st.Subscriptions, st.Nodes)
+	}
+
+	// 3. Refresh all subscriptions when upstream switches sub-hk -> sub-jp.
+	version = 2
+	clickAt(815, 46) // "全部更新" button
+	frame(16 * time.Millisecond)
+	waitIdle()
+	frame(16 * time.Millisecond)
+	st = mgr.BuildState()
+	if len(st.Nodes) != 1 || st.Nodes[0].Name != "sub-jp" {
+		t.Fatalf("expected refresh all to swap sub-hk -> sub-jp, got %+v", st.Nodes)
+	}
+
+	// 4. Open Delete Subscription modal and confirm deleting subscription + its nodes.
+	subID := st.Subscriptions[0].ID
+	g.getSubWidgets(subID).delete.Click()
+	frame(16 * time.Millisecond)
+	if g.modal != modalConfirmDeleteSub {
+		t.Fatalf("expected modalConfirmDeleteSub, got %v", g.modal)
+	}
+	g.modalAnim.SetImmediate(1)
+	frame(16 * time.Millisecond)
+	g.modalPrimaryBtn.Click()
+	frame(16 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(mgr.BuildState().Subscriptions) > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	st = mgr.BuildState()
+	if len(st.Subscriptions) != 0 || len(st.Nodes) != 0 {
+		t.Fatalf("expected subscription and its node deleted, subs=%+v nodes=%+v", st.Subscriptions, st.Nodes)
 	}
 }

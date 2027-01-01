@@ -47,6 +47,7 @@ class CoreApiClient(
             put("route_mode", settings.routeMode.wireValue)
             put("remote_dns", settings.remoteDns)
             put("direct_dns", directDns)
+            put("tcp_fallback", settings.enableTcpFallback)
             if (interfaces.isNotEmpty()) {
                 put("interfaces", JSONArray(interfaces))
             }

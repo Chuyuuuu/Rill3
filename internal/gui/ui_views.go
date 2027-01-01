@@ -588,6 +588,16 @@ func (g *guiApp) layoutSettingsCard(gtx layout.Context, state stateResponse) lay
 			})),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
 
+			layout.Rigid(g.settingRowWidget("TCP 兜底 (HTTP/2 / REALITY)", func() string {
+				if state.Settings.TCPFallback {
+					return "已开启：UDP 被封锁或持续劣化时自动尝试 TCP 8443/HTTPS 兜底"
+				}
+				return "已禁用（默认）：仅使用高速 UDP 多通道，避免弱网 TCP 队首阻塞拖慢速度"
+			}(), func(gtx layout.Context) layout.Dimensions {
+				return md3AnimatedSwitch(gtx, g.pal, &g.tcpFallbackSw, state.Settings.TCPFallback)
+			})),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return hairlineDivider(gtx, g.pal.OutlineVariant) }),
+
 			layout.Rigid(g.settingRowWidget("检查更新", func() string {
 				if g.isUpdateBusy() {
 					return "正在从 GitHub Release 检查更新..."

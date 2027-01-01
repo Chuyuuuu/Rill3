@@ -18,6 +18,7 @@ type iconKind uint8
 
 const (
 	icoGlobe iconKind = iota
+	icoSub
 	icoTraffic
 	icoLog
 	icoSettings
@@ -32,6 +33,8 @@ const (
 	icoEdit
 	icoTrash
 	icoCheck
+	icoRefresh
+	icoLock
 )
 
 // drawVectorIcon paints a crisp anti-aliased 24x24 Material-style vector icon at any DPI.
@@ -77,6 +80,25 @@ func drawVectorIcon(gtx layout.Context, kind iconKind, sizeDp unit.Dp, col color
 			p.MoveTo(pt(12, 3.5))
 			p.QuadTo(pt(7.2, 12), pt(12, 20.5))
 		}, sw*0.9)
+
+	case icoSub:
+		strokePath(func(p *clip.Path) {
+			p.MoveTo(pt(4.5, 6.5))
+			p.LineTo(pt(19.5, 6.5))
+			p.MoveTo(pt(4.5, 11.5))
+			p.LineTo(pt(15.0, 11.5))
+			p.MoveTo(pt(4.5, 16.5))
+			p.LineTo(pt(11.5, 16.5))
+			startAng := -math.Pi * 0.25
+			sweep := math.Pi * 1.5
+			sx := 16.8 + float32(3.1*math.Cos(startAng))
+			sy := 16.2 + float32(3.1*math.Sin(startAng))
+			p.MoveTo(pt(sx, sy))
+			p.ArcTo(pt(16.8, 16.2), pt(16.8, 16.2), float32(sweep))
+			p.MoveTo(pt(19.7, 13.0))
+			p.LineTo(pt(19.9, 15.8))
+			p.LineTo(pt(17.1, 15.6))
+		}, sw)
 
 	case icoTraffic:
 		strokePath(func(p *clip.Path) {
@@ -254,6 +276,33 @@ func drawVectorIcon(gtx layout.Context, kind iconKind, sizeDp unit.Dp, col color
 			p.LineTo(pt(10.0, 17.0))
 			p.LineTo(pt(18.5, 7.5))
 		}, sw*1.35)
+
+	case icoRefresh:
+		strokePath(func(p *clip.Path) {
+			startAng := -math.Pi * 0.22
+			sweep := math.Pi * 1.62
+			sx := 12 + float32(7.4*math.Cos(startAng))
+			sy := 12 + float32(7.4*math.Sin(startAng))
+			p.MoveTo(pt(sx, sy))
+			p.ArcTo(pt(12, 12), pt(12, 12), float32(sweep))
+			p.MoveTo(pt(18.8, 4.8))
+			p.LineTo(pt(19.0, 9.2))
+			p.LineTo(pt(14.6, 8.8))
+		}, sw)
+
+	case icoLock:
+		strokePath(func(p *clip.Path) {
+			p.MoveTo(pt(8.2, 10.5))
+			p.LineTo(pt(8.2, 7.8))
+			p.CubeTo(pt(8.2, 4.8), pt(15.8, 4.8), pt(15.8, 7.8))
+			p.LineTo(pt(15.8, 10.5))
+			p.MoveTo(pt(6.0, 10.5))
+			p.LineTo(pt(18.0, 10.5))
+			p.LineTo(pt(18.0, 19.5))
+			p.LineTo(pt(6.0, 19.5))
+			p.Close()
+		}, sw)
+		fillCircle(12, 15.0, 1.3)
 	}
 
 	return layout.Dimensions{Size: image.Pt(px, px)}

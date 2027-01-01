@@ -112,6 +112,17 @@ fun SettingsScreen(
                     onCheckedChange = { onUpdateSettings(settings.copy(enableMultihome = it), true) },
                 )
                 GroupDivider()
+                SettingsSwitchRow(
+                    title = "TCP 兜底 (HTTP/2 / REALITY)",
+                    subtitle = if (settings.enableTcpFallback) {
+                        "已开启：UDP 被封锁或持续劣化时自动尝试 TCP 兜底通道"
+                    } else {
+                        "已禁用（默认）：仅使用高速 UDP 多通道，避免弱网 TCP 队首阻塞拖慢速度"
+                    },
+                    checked = settings.enableTcpFallback,
+                    onCheckedChange = { onUpdateSettings(settings.copy(enableTcpFallback = it), true) },
+                )
+                GroupDivider()
                 SettingsClickRow(
                     title = "TUN MTU",
                     subtitle = "${settings.mtu} 字节",

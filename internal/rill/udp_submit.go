@@ -90,7 +90,6 @@ func (s *Session) finishWrite(l *laneState, pkts []TxPacket, wire, tracked uint6
 		}
 		if n < len(pkts) && (errors.Is(err, syscall.EMSGSIZE) || errors.Is(err, udpSizeError)) {
 			s.Stats.UDPTooLarge.Add(uint64(len(pkts) - n))
-			// 超过当前上限的主动探测失败，不重置探测预算。
 			mtu := int(l.mtu.Load())
 			if len(pkts[n].Data) <= mtu && (!l.txMTULimited.Load() || mtu > MinSafeDatagram) {
 				l.txMTULimited.Store(true)
@@ -99,6 +98,18 @@ func (s *Session) finishWrite(l *laneState, pkts []TxPacket, wire, tracked uint6
 				l.midProbeTok, l.wideProbeTok = 0, 0
 				l.probeTries = 0
 				l.nextProbeAt = now.Add(l.cc.SRTT)
+			} else if len(pkts[n].Data) > mtu {
+				// Synchronous kernel EMSGSIZE on an active DPLPMTUD probe proves the local
+				// route MTU (e.g. IPv6 1472) rejects this probe size; stop retrying immediately
+				// instead of burning all remaining probeTries with repeated EMSGSIZE errors.
+				if l.probedMid && !l.probedWide {
+					l.probedWide = true
+					l.wideProbeTok = 0
+				} else if !l.probedMid {
+					l.probedMid = true
+					l.probedWide = true
+					l.midProbeTok = 0
+				}
 			}
 		}
 		s.stateMu.Unlock()

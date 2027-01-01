@@ -675,6 +675,7 @@ func (c *Client) dialMasqueQUICConn(
 	masquePathOverride string,
 	ifaceName string,
 	portOverride uint16,
+	targetFamily int,
 	flags byte,
 	sessionID uint64,
 	laneID uint32,
@@ -684,7 +685,7 @@ func (c *Client) dialMasqueQUICConn(
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	remote, isV6, err = c.resolveTarget(endpoint, portOverride)
+	remote, isV6, err = c.resolveTargetForFamily(endpoint, portOverride, targetFamily)
 	if err != nil {
 		return
 	}

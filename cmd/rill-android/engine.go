@@ -73,14 +73,15 @@ func (b *logRing) Clear() {
 }
 
 type connectRequest struct {
-	NodeName   string            `json:"node_name"`
-	Config     rill.ClientConfig `json:"config"`
-	Listen     string            `json:"listen"`
-	AllowLAN   bool              `json:"allow_lan"`
-	RouteMode  string            `json:"route_mode"`
-	RemoteDNS  string            `json:"remote_dns"`
-	DirectDNS  string            `json:"direct_dns"`
-	Interfaces []string          `json:"interfaces,omitempty"`
+	NodeName    string            `json:"node_name"`
+	Config      rill.ClientConfig `json:"config"`
+	Listen      string            `json:"listen"`
+	AllowLAN    bool              `json:"allow_lan"`
+	RouteMode   string            `json:"route_mode"`
+	RemoteDNS   string            `json:"remote_dns"`
+	DirectDNS   string            `json:"direct_dns"`
+	TCPFallback bool              `json:"tcp_fallback"`
+	Interfaces  []string          `json:"interfaces,omitempty"`
 }
 
 type probeResponse struct {
@@ -123,6 +124,7 @@ type AndroidEngine struct {
 	directDNS    string
 	bindSockPath string
 	activeIfaces []string
+	tcpFallback  bool
 
 	cli *rill.Client
 	ln  net.Listener
@@ -360,6 +362,29 @@ func androidDisplayEndpoint(cfg rill.ClientConfig) string {
 	return ""
 }
 
+func androidHasUDPEndpoint(cfg rill.ClientConfig) bool {
+	if strings.TrimSpace(cfg.Server) != "" || strings.TrimSpace(cfg.Alternate) != "" {
+		return true
+	}
+	for _, ent := range cfg.Entries {
+		if strings.TrimSpace(ent.Server) != "" || strings.TrimSpace(ent.Alternate) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveAndroidTCPMode(cfg rill.ClientConfig, tcpFallback bool) string {
+	if !tcpFallback && androidHasUDPEndpoint(cfg) {
+		return "off"
+	}
+	mode := strings.TrimSpace(cfg.TCPMode)
+	if mode == "" {
+		return "auto"
+	}
+	return mode
+}
+
 func (e *AndroidEngine) Connect(req connectRequest) error {
 	if err := validateNodeConfig(req.Config); err != nil {
 		return err
@@ -374,6 +399,7 @@ func (e *AndroidEngine) Connect(req connectRequest) error {
 	}
 
 	e.mu.Lock()
+	e.tcpFallback = req.TCPFallback
 	bindSock := e.bindSockPath
 	dynIfaces := append([]string(nil), e.activeIfaces...)
 	e.mu.Unlock()
@@ -393,7 +419,7 @@ func (e *AndroidEngine) Connect(req connectRequest) error {
 		Alternate:   req.Config.Alternate,
 		RealityAddr: req.Config.Reality,
 		Entries:     req.Config.Entries,
-		TCPMode:     req.Config.TCPMode,
+		TCPMode:     effectiveAndroidTCPMode(req.Config, req.TCPFallback),
 		Options:     opts,
 		Mixed:       mixed,
 		AllowLAN:    req.AllowLAN,
@@ -638,6 +664,7 @@ func (e *AndroidEngine) ProbeNode(ctx context.Context, name string, cfg rill.Cli
 	e.mu.Lock()
 	bindSock := e.bindSockPath
 	dynIfaces := append([]string(nil), e.activeIfaces...)
+	tcpFallback := e.tcpFallback
 	e.mu.Unlock()
 	if len(opts.Interfaces) == 0 && len(dynIfaces) > 0 {
 		opts.Interfaces = dynIfaces
@@ -649,7 +676,7 @@ func (e *AndroidEngine) ProbeNode(ctx context.Context, name string, cfg rill.Cli
 		Alternate:   cfg.Alternate,
 		RealityAddr: cfg.Reality,
 		Entries:     cfg.Entries,
-		TCPMode:     cfg.TCPMode,
+		TCPMode:     effectiveAndroidTCPMode(cfg, tcpFallback),
 		Options:     opts,
 	}
 	if bindSock != "" {

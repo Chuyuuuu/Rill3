@@ -2,13 +2,8 @@ package gui
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -25,6 +20,10 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
 	"github.com/Chuyuuuu/Rill3/internal/update"
@@ -131,6 +130,7 @@ type AppSettings struct {
 	AllowLAN        bool     `json:"allow_lan"`
 	SocksOnly       bool     `json:"socks_only"`
 	Mode            string   `json:"mode"` // "single" or "all"
+	TCPFallback     bool     `json:"tcp_fallback,omitempty"`
 	Multihome       bool     `json:"multihome,omitempty"`
 	Interfaces      []string `json:"interfaces,omitempty"`
 	MihomoCompanion bool     `json:"mihomo_companion,omitempty"`
@@ -143,6 +143,7 @@ type AppManager struct {
 	mu            sync.Mutex // protects in-memory state only; never held across subprocess/network I/O
 	configPath    string
 	bundle        rill.ClientBundle
+	subscriptions []SubscriptionItem
 	settings      AppSettings
 	localIfaces   []rill.MultihomeInterface
 	darkTheme     *bool
@@ -168,13 +169,14 @@ type AppManager struct {
 
 func newAppManager(cfgPath string, settings AppSettings, logs *logBuffer) *AppManager {
 	m := &AppManager{
-		configPath:  cfgPath,
-		settings:    settings,
-		localIfaces: rill.DiscoverMultihomeInterfaces(),
-		runners:     make(map[string]*runningNode),
-		probes:      make(map[string]probeResult),
-		traffic:     loadTrafficStore(trafficStatsFilePath()),
-		logs:        logs,
+		configPath:    cfgPath,
+		settings:      settings,
+		subscriptions: loadSubscriptions(),
+		localIfaces:   rill.DiscoverMultihomeInterfaces(),
+		runners:       make(map[string]*runningNode),
+		probes:        make(map[string]probeResult),
+		traffic:       loadTrafficStore(trafficStatsFilePath()),
+		logs:          logs,
 		bundle: rill.ClientBundle{
 			Nodes: make(map[string]rill.ClientConfig),
 		},
@@ -576,8 +578,35 @@ func (m *AppManager) ApplyConfigJSON(filename, content string) (string, error) {
 	return dst, nil
 }
 
-func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverride string, allowLAN, socksOnly, autoBypassTUN bool, globalIfaces []string) (*runningNode, error) {
+func hasUDPEndpoint(cfg rill.ClientConfig) bool {
+	if strings.TrimSpace(cfg.Server) != "" || strings.TrimSpace(cfg.Alternate) != "" {
+		return true
+	}
+	for _, e := range cfg.Entries {
+		if strings.TrimSpace(e.Server) != "" || strings.TrimSpace(e.Alternate) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveTCPMode enforces the user-controlled TCP fallback toggle: when disabled
+// (the default), UDP-capable nodes never attach a TCP fallback rail; when enabled,
+// the node's configured tcp_rail mode (auto/always/off) is honored.
+func effectiveTCPMode(cfg rill.ClientConfig, tcpFallback bool) string {
+	if !tcpFallback && hasUDPEndpoint(cfg) {
+		return "off"
+	}
+	mode := strings.TrimSpace(cfg.TCPMode)
+	if mode == "" {
+		return "auto"
+	}
+	return mode
+}
+
+func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverride string, allowLAN, socksOnly, autoBypassTUN, tcpFallback bool, globalIfaces []string) (*runningNode, error) {
 	applyDefaults(&cfg)
+	effTCPMode := effectiveTCPMode(cfg, tcpFallback)
 	if listenOverride != "" {
 		cfg.Listen = listenOverride
 	}
@@ -657,7 +686,7 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 		Alternate:   cfg.Alternate,
 		RealityAddr: cfg.Reality,
 		Entries:     cfg.Entries,
-		TCPMode:     cfg.TCPMode,
+		TCPMode:     effTCPMode,
 		Mixed:       mixed,
 		AllowLAN:    cfg.AllowLAN,
 		Options: rill.SessionOptions{
@@ -873,7 +902,7 @@ func (m *AppManager) connectOp(nodeName, mode string) error {
 
 	started := make(map[string]*runningNode, len(targets))
 	for _, tgt := range targets {
-		rn, err := m.startRunner(tgt.name, tgt.cfg, tgt.listen, settings.AllowLAN, settings.SocksOnly, settings.MihomoCompanion, tgt.effIfaces)
+		rn, err := m.startRunner(tgt.name, tgt.cfg, tgt.listen, settings.AllowLAN, settings.SocksOnly, settings.MihomoCompanion, settings.TCPFallback, tgt.effIfaces)
 		if err != nil {
 			for name, r := range started {
 				_ = r.ln.Close()
@@ -1156,7 +1185,7 @@ func (m *AppManager) ProbeNode(name string) probeResult {
 		proxyAddr = existing.listen
 	} else {
 		effIfaces := resolveEffectiveInterfaces(cfg, settings)
-		rn, err := m.startRunner(name+"-probe", cfg, "127.0.0.1:0", false, false, settings.MihomoCompanion, effIfaces)
+		rn, err := m.startRunner(name+"-probe", cfg, "127.0.0.1:0", false, false, settings.MihomoCompanion, settings.TCPFallback, effIfaces)
 		if err != nil {
 			res := probeResult{OK: false, Error: err.Error(), TestedAt: time.Now().Unix()}
 			m.mu.Lock()
@@ -1259,6 +1288,7 @@ type stateResponse struct {
 	History         []ratePoint               `json:"history"`
 	PrimaryStats    rill.ClientTelemetry      `json:"primary_stats"`
 	Nodes           []nodeView                `json:"nodes"`
+	Subscriptions   []SubscriptionItem        `json:"subscriptions,omitempty"`
 }
 
 func (m *AppManager) BuildState() stateResponse {
@@ -1308,6 +1338,15 @@ func (m *AppManager) BuildState() stateResponse {
 	localIfs := make([]rill.MultihomeInterface, len(m.localIfaces))
 	copy(localIfs, m.localIfaces)
 
+	subs := make([]SubscriptionItem, len(m.subscriptions))
+	for i, s := range m.subscriptions {
+		cp := s
+		if len(s.NodeNames) > 0 {
+			cp.NodeNames = append([]string(nil), s.NodeNames...)
+		}
+		subs[i] = cp
+	}
+
 	return stateResponse{
 		Version:         appVersion,
 		OS:              runtime.GOOS,
@@ -1329,6 +1368,7 @@ func (m *AppManager) BuildState() stateResponse {
 		History:         hist,
 		PrimaryStats:    primaryStats,
 		Nodes:           nodes,
+		Subscriptions:   subs,
 	}
 }
 
@@ -1396,128 +1436,15 @@ func isSelfSignedTLSError(err error) bool {
 }
 
 func (m *AppManager) importSubscriptionURL(ctx context.Context, rawURL, customName, userSalt string) ([]string, error) {
-	rawURL = strings.TrimSpace(rawURL)
-	if !isHTTPSubscriptionURL(rawURL) {
-		return nil, fmt.Errorf("请输入有效的 http:// 或 https:// 订阅链接")
-	}
-	fetchURL, urlPath, effectiveSalt, pinnedFP, hostIsIP, err := parseSubscriptionTarget(rawURL, userSalt)
+	text, bodyLen, err := m.fetchSubscriptionText(ctx, rawURL, userSalt)
 	if err != nil {
 		return nil, err
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, subscriptionHTTPTimeout)
-	defer cancel()
-
-	doFetch := func(hc *http.Client) (*http.Response, error) {
-		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, fetchURL, nil)
-		if rerr != nil {
-			return nil, fmt.Errorf("构造订阅请求失败: %w", rerr)
-		}
-		req.Header.Set("User-Agent", "Rill/3")
-		req.Header.Set("Accept", "text/plain, application/json, */*")
-		return hc.Do(req)
-	}
-
-	m.mu.Lock()
-	customHC := m.subHTTPClient
-	m.mu.Unlock()
-
-	var resp *http.Response
-	requireAEAD := false
-
-	if customHC != nil {
-		resp, err = doFetch(customHC)
-	} else if pinnedFP != "" {
-		wantFP := strings.ToLower(strings.ReplaceAll(pinnedFP, ":", ""))
-		tr := &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DisableKeepAlives:     true,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 12 * time.Second,
-			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS13,
-				InsecureSkipVerify: true,
-				VerifyConnection: func(cs tls.ConnectionState) error {
-					if len(cs.PeerCertificates) == 0 {
-						return errors.New("server presented no TLS certificate")
-					}
-					sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
-					if hex.EncodeToString(sum[:]) != wantFP {
-						return errors.New("TLS 证书指纹校验不匹配")
-					}
-					return nil
-				},
-			},
-		}
-		defer tr.CloseIdleConnections()
-		resp, err = doFetch(&http.Client{Transport: tr, Timeout: subscriptionHTTPTimeout})
-	} else {
-		tr := &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DisableKeepAlives:     true,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 12 * time.Second,
-		}
-		defer tr.CloseIdleConnections()
-		resp, err = doFetch(&http.Client{Transport: tr, Timeout: subscriptionHTTPTimeout})
-
-		// Direct bare-IP self-signed HTTPS fallback: permitted ONLY when the
-		// fetched payload passes RILLSUB1 AEAD cryptographic authentication.
-		if err != nil && hostIsIP && strings.HasPrefix(strings.ToLower(fetchURL), "https://") && isSelfSignedTLSError(err) {
-			trSelf := &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				DisableKeepAlives:     true,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 12 * time.Second,
-				TLSClientConfig: &tls.Config{
-					MinVersion:         tls.VersionTLS13,
-					InsecureSkipVerify: true,
-				},
-			}
-			defer trSelf.CloseIdleConnections()
-			resp, err = doFetch(&http.Client{Transport: trSelf, Timeout: subscriptionHTTPTimeout})
-			if err == nil {
-				requireAEAD = true
-			}
-		}
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("拉取订阅失败: %w", err)
-	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
-	_ = resp.Body.Close()
-	if readErr != nil {
-		return nil, fmt.Errorf("读取订阅内容失败: %w", readErr)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("拉取订阅失败: HTTP %d", resp.StatusCode)
-	}
-	if len(body) > maxSubscriptionBytes {
-		return nil, fmt.Errorf("订阅内容过大（超过 4 MiB）")
-	}
-	text := strings.TrimSpace(strings.TrimPrefix(string(body), "\uFEFF"))
-	if text == "" {
-		return nil, fmt.Errorf("订阅链接返回内容为空")
-	}
-
-	if rill.IsEncryptedSubscription(text) {
-		plainBytes, derr := rill.DecryptSubscription(text, urlPath, effectiveSalt)
-		if derr != nil {
-			return nil, derr
-		}
-		text = string(plainBytes)
-	} else if requireAEAD {
-		return nil, fmt.Errorf("直连 IP 自签 HTTPS 订阅仅允许 RILLSUB1 加密内容（如需明文请使用受信任证书或附加 #fp= 指纹）")
-	}
-
 	added, err := m.importPayload(text, customName)
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("imported %d node(s) from subscription %s (%d bytes)", len(added), redactSubscriptionURL(rawURL), len(body))
+	log.Printf("imported %d node(s) from subscription %s (%d bytes)", len(added), redactSubscriptionURL(rawURL), bodyLen)
 	return added, nil
 }
 

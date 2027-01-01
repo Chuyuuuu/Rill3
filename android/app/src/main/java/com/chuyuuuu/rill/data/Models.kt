@@ -277,6 +277,7 @@ data class AppSettings(
     val dynamicColor: Boolean = true,
     val autoConnectOnBoot: Boolean = false,
     val enableMultihome: Boolean = false,
+    val enableTcpFallback: Boolean = false,
     val ignoredUpdateTag: String = "",
 ) {
     fun listenAddress(): String {
@@ -300,6 +301,7 @@ data class AppSettings(
         put("dynamic_color", dynamicColor)
         put("auto_connect_on_boot", autoConnectOnBoot)
         if (enableMultihome) put("enable_multihome", true)
+        if (enableTcpFallback) put("enable_tcp_fallback", true)
         if (ignoredUpdateTag.isNotBlank()) put("ignored_update_tag", ignoredUpdateTag)
     }
 
@@ -326,6 +328,7 @@ data class AppSettings(
                 dynamicColor = obj.optBoolean("dynamic_color", true),
                 autoConnectOnBoot = obj.optBoolean("auto_connect_on_boot", false),
                 enableMultihome = obj.optBoolean("enable_multihome", false),
+                enableTcpFallback = obj.optBoolean("enable_tcp_fallback", false),
                 ignoredUpdateTag = obj.optString("ignored_update_tag", ""),
             )
         }

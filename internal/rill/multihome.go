@@ -337,6 +337,15 @@ func filterRealTargetIPs(ips []netip.Addr) []netip.Addr {
 // ResolveHostBypassTUN resolves host directly over the primary physical uplink interface,
 // bypassing TUN dns-hijack / Fake-IP resolvers (198.18.0.0/15, fdfe:dcba:9876::/48).
 func ResolveHostBypassTUN(ctx context.Context, host string, preferV4 bool) ([]netip.Addr, error) {
+	if preferV4 {
+		if ips, err := resolveHostBypassTUNFamily(ctx, host, 4); err == nil && len(ips) > 0 {
+			return ips, nil
+		}
+	}
+	return resolveHostBypassTUNFamily(ctx, host, 0)
+}
+
+func resolveHostBypassTUNFamily(ctx context.Context, host string, preferFamily int) ([]netip.Addr, error) {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return nil, errWire
@@ -353,8 +362,10 @@ func ResolveHostBypassTUN(ctx context.Context, host string, preferV4 bool) ([]ne
 	primaryIface := DiscoverPrimaryPhysicalInterface(false)
 	servers := []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"}
 	network := "ip"
-	if preferV4 {
+	if preferFamily == 4 {
 		network = "ip4"
+	} else if preferFamily == 6 {
+		network = "ip6"
 	}
 
 	type dnsRes struct {
@@ -376,11 +387,11 @@ func ResolveHostBypassTUN(ctx context.Context, host string, preferV4 bool) ([]ne
 				},
 			}
 			ips, err := r.LookupNetIP(dnsCtx, network, host)
-			if (err != nil || len(ips) == 0) && preferV4 {
+			if (err != nil || len(ips) == 0) && preferFamily == 0 && network != "ip" {
 				ips, err = r.LookupNetIP(dnsCtx, "ip", host)
 			}
 			if err == nil {
-				ips = filterRealTargetIPs(ips)
+				ips = filterRealTargetIPsForFamily(ips, preferFamily)
 			}
 			resCh <- dnsRes{ips: ips, err: err}
 		}()
@@ -410,12 +421,13 @@ func ResolveHostBypassTUN(ctx context.Context, host string, preferV4 bool) ([]ne
 }
 
 type laneDialTarget struct {
-	entryID    uint16
-	ifaceID    uint16
-	endpoint   string
-	sni        string
-	masquePath string
-	ifaceName  string
+	entryID      uint16
+	ifaceID      uint16
+	targetFamily int // 4, 6, or 0 (inferred complementary family when domain paired with literal IP)
+	endpoint     string
+	sni          string
+	masquePath   string
+	ifaceName    string
 }
 
 // effectiveInterfaces returns the normalized, deduplicated active egress interface list.
@@ -516,24 +528,27 @@ func (c *Client) buildUDPDialCandidates(preferFamily int, seq int) []laneDialTar
 	multiEntry := len(entries) > 1
 	multiIface := len(ifaces) > 1
 
+	type epItem struct {
+		addr string
+		fam  int
+	}
 	var all []laneDialTarget
 	for ei, ent := range entries {
-		var eps []string
+		var eps []epItem
 		if ent.Server != "" && ent.Alternate != "" {
-			srvFam := endpointFamily(ent.Server)
-			altFam := endpointFamily(ent.Alternate)
+			srvFam, altFam := entryEndpointFamilies(ent.Server, ent.Alternate)
 			switch {
 			case preferFamily != 0 && altFam == preferFamily && srvFam != preferFamily:
-				eps = []string{ent.Alternate, ent.Server}
+				eps = []epItem{{ent.Alternate, altFam}, {ent.Server, srvFam}}
 			case preferFamily != 0 && srvFam == preferFamily:
-				eps = []string{ent.Server, ent.Alternate}
+				eps = []epItem{{ent.Server, srvFam}, {ent.Alternate, altFam}}
 			default:
-				eps = []string{ent.Server, ent.Alternate}
+				eps = []epItem{{ent.Server, srvFam}, {ent.Alternate, altFam}}
 			}
 		} else if ent.Server != "" {
-			eps = []string{ent.Server}
+			eps = []epItem{{ent.Server, endpointFamily(ent.Server)}}
 		} else if ent.Alternate != "" {
-			eps = []string{ent.Alternate}
+			eps = []epItem{{ent.Alternate, endpointFamily(ent.Alternate)}}
 		}
 		if len(eps) == 0 {
 			continue
@@ -562,7 +577,7 @@ func (c *Client) buildUDPDialCandidates(preferFamily int, seq int) []laneDialTar
 			}
 			for _, ep := range eps {
 				all = append(all, laneDialTarget{
-					entryID: eid, ifaceID: iid, endpoint: ep,
+					entryID: eid, ifaceID: iid, targetFamily: ep.fam, endpoint: ep.addr,
 					sni: sni, masquePath: mpath, ifaceName: ent.Interface,
 				})
 			}
@@ -571,7 +586,7 @@ func (c *Client) buildUDPDialCandidates(preferFamily int, seq int) []laneDialTar
 		if len(ifaces) == 0 {
 			for _, ep := range eps {
 				all = append(all, laneDialTarget{
-					entryID: eid, ifaceID: 0, endpoint: ep,
+					entryID: eid, ifaceID: 0, targetFamily: ep.fam, endpoint: ep.addr,
 					sni: sni, masquePath: mpath,
 				})
 			}
@@ -584,7 +599,7 @@ func (c *Client) buildUDPDialCandidates(preferFamily int, seq int) []laneDialTar
 			}
 			for _, ep := range eps {
 				all = append(all, laneDialTarget{
-					entryID: eid, ifaceID: iid, endpoint: ep,
+					entryID: eid, ifaceID: iid, targetFamily: ep.fam, endpoint: ep.addr,
 					sni: sni, masquePath: mpath, ifaceName: ifName,
 				})
 			}
@@ -615,7 +630,11 @@ func (c *Client) buildUDPDialCandidates(preferFamily int, seq int) []laneDialTar
 		preferred := make([]laneDialTarget, 0, len(all))
 		fallback := make([]laneDialTarget, 0, len(all))
 		for _, t := range all {
-			if endpointFamily(t.endpoint) == preferFamily {
+			fam := t.targetFamily
+			if fam == 0 {
+				fam = endpointFamily(t.endpoint)
+			}
+			if fam == preferFamily {
 				preferred = append(preferred, t)
 			} else {
 				fallback = append(fallback, t)

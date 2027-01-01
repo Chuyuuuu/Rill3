@@ -778,3 +778,164 @@ func TestDesktopMultihomeSettingsAndMultiEntrySave(t *testing.T) {
 		}
 	}
 }
+
+func TestTCPFallbackDefaultDisabledAndOptIn(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgPath := filepath.Join(t.TempDir(), "nodes.json")
+	mgr := newAppManager(cfgPath, AppSettings{Listen: "127.0.0.1:0", Mode: "single"}, newLogBuffer(64, io.Discard))
+
+	// Default AppSettings.TCPFallback must be false.
+	if mgr.settings.TCPFallback {
+		t.Fatal("expected AppSettings.TCPFallback default to be false")
+	}
+
+	// UDP+REALITY node: disabled -> forced "off", enabled -> honors node setting ("auto"/"always"/"off").
+	udpAndTCP := makeTestNodeConfig(t, "141.148.134.168:443")
+	udpAndTCP.Reality = "141.148.134.168:8443"
+	udpAndTCP.TCPMode = "auto"
+	if got := effectiveTCPMode(udpAndTCP, false); got != "off" {
+		t.Fatalf("expected effectiveTCPMode(auto, false) = off, got %q", got)
+	}
+	if got := effectiveTCPMode(udpAndTCP, true); got != "auto" {
+		t.Fatalf("expected effectiveTCPMode(auto, true) = auto, got %q", got)
+	}
+	udpAndTCP.TCPMode = "always"
+	if got := effectiveTCPMode(udpAndTCP, false); got != "off" {
+		t.Fatalf("expected effectiveTCPMode(always, false) = off for UDP-capable node, got %q", got)
+	}
+	if got := effectiveTCPMode(udpAndTCP, true); got != "always" {
+		t.Fatalf("expected effectiveTCPMode(always, true) = always, got %q", got)
+	}
+
+	// Pure TCP-only node (no UDP server) remains usable even when TCPFallback toggle is off.
+	tcpOnly := makeTestNodeConfig(t, "")
+	tcpOnly.Reality = "141.148.134.168:8443"
+	tcpOnly.TCPMode = ""
+	if got := effectiveTCPMode(tcpOnly, false); got != "auto" {
+		t.Fatalf("expected TCP-only node to keep auto mode, got %q", got)
+	}
+
+	// Verify persistence through UpdateSettings & mergeGUIPrefs.
+	next := mgr.settings
+	next.TCPFallback = true
+	if err := mgr.UpdateSettings(next); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	prefs, ok := loadGUIPrefs()
+	if !ok || !prefs.Settings.TCPFallback {
+		t.Fatalf("expected TCPFallback=true persisted in gui-prefs.json, got ok=%v prefs=%+v", ok, prefs)
+	}
+	restored := mergeGUIPrefs(AppSettings{}, prefs, map[string]bool{})
+	if !restored.TCPFallback {
+		t.Fatal("mergeGUIPrefs did not restore TCPFallback=true")
+	}
+	overridden := mergeGUIPrefs(AppSettings{TCPFallback: false}, prefs, map[string]bool{"tcp-fallback": true})
+	if overridden.TCPFallback {
+		t.Fatal("mergeGUIPrefs clobbered explicit -tcp-fallback=false flag")
+	}
+}
+
+func TestDesktopSubscriptionManagerLifecycle(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfgPath := filepath.Join(t.TempDir(), "nodes.json")
+
+	n1 := makeTestNodeConfig(t, "198.51.100.10:443")
+	n2 := makeTestNodeConfig(t, "198.51.100.20:443")
+	n3 := makeTestNodeConfig(t, "198.51.100.30:443")
+	b1, _ := json.Marshal(rill.ClientBundle{Active: "hk", Nodes: map[string]rill.ClientConfig{"hk": n1, "us": n2}})
+	b2, _ := json.Marshal(rill.ClientBundle{Active: "jp", Nodes: map[string]rill.ClientConfig{"hk": n1, "jp": n3}})
+
+	const subPath = "/sub/s3cr3t"
+	const salt = "my-secret-salt"
+	var serveV2 bool
+	var failNext bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failNext {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		payload := b1
+		if serveV2 {
+			payload = b2
+		}
+		enc, err := rill.EncryptSubscription(payload, subPath, salt)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, enc)
+	}))
+	defer srv.Close()
+
+	mgr := newAppManager(cfgPath, AppSettings{Listen: "127.0.0.1:0", Mode: "single"}, newLogBuffer(64, io.Discard))
+	mgr.subHTTPClient = srv.Client()
+	// Add a manual node that must survive subscription refresh & deletion.
+	manual := makeTestNodeConfig(t, "203.0.113.99:443")
+	if err := mgr.SaveNode("", "manual-node", manual); err != nil {
+		t.Fatalf("SaveNode manual: %v", err)
+	}
+
+	// 1. Add encrypted subscription -> imports hk & us and persists SubscriptionItem.
+	sub, added, err := mgr.AddSubscription(context.Background(), "主力订阅", srv.URL+subPath, salt)
+	if err != nil {
+		t.Fatalf("AddSubscription failed: %v", err)
+	}
+	if sub.Name != "主力订阅" || len(added) != 2 || len(sub.NodeNames) != 2 || sub.LastUpdatedMs == 0 || sub.LastError != "" {
+		t.Fatalf("unexpected added subscription: %+v added=%v", sub, added)
+	}
+	reloaded := loadSubscriptions()
+	if len(reloaded) != 1 || reloaded[0].ID != sub.ID || reloaded[0].Salt != salt {
+		t.Fatalf("subscriptions.json did not persist cleanly: %+v", reloaded)
+	}
+
+	// 2. Refresh failure records LastError without deleting existing nodes.
+	failNext = true
+	if _, _, err := mgr.RefreshSubscription(context.Background(), sub.ID); err == nil {
+		t.Fatal("expected HTTP 500 error on refresh")
+	}
+	stErr := mgr.BuildState()
+	if len(stErr.Subscriptions) != 1 || stErr.Subscriptions[0].LastError == "" {
+		t.Fatalf("expected LastError recorded on failed refresh: %+v", stErr.Subscriptions)
+	}
+	if _, ok := mgr.bundle.Nodes["us"]; !ok {
+		t.Fatal("failed refresh must preserve existing nodes")
+	}
+
+	// 3. Successful refresh prunes stale node "us", adds "jp", keeps "hk" & "manual-node", clears LastError.
+	failNext = false
+	serveV2 = true
+	okCnt, totCnt := mgr.RefreshAllSubscriptions(context.Background())
+	if okCnt != 1 || totCnt != 1 {
+		t.Fatalf("expected RefreshAllSubscriptions 1/1, got %d/%d", okCnt, totCnt)
+	}
+	stOK := mgr.BuildState()
+	if stOK.Subscriptions[0].LastError != "" || len(stOK.Subscriptions[0].NodeNames) != 2 {
+		t.Fatalf("expected refreshed sub clean with 2 nodes, got %+v", stOK.Subscriptions[0])
+	}
+	if _, hasUS := mgr.bundle.Nodes["us"]; hasUS {
+		t.Fatal("expected stale subscription node 'us' to be pruned on refresh")
+	}
+	if _, hasJP := mgr.bundle.Nodes["jp"]; !hasJP {
+		t.Fatal("expected new subscription node 'jp' to be added on refresh")
+	}
+	if _, hasManual := mgr.bundle.Nodes["manual-node"]; !hasManual {
+		t.Fatal("manual node must never be pruned by subscription refresh")
+	}
+
+	// 4. Delete subscription with removeNodes=true removes hk & jp while keeping manual-node.
+	if err := mgr.DeleteSubscription(sub.ID, true); err != nil {
+		t.Fatalf("DeleteSubscription failed: %v", err)
+	}
+	if len(mgr.BuildState().Subscriptions) != 0 {
+		t.Fatalf("expected 0 subscriptions after delete, got %d", len(mgr.BuildState().Subscriptions))
+	}
+	if _, hasHK := mgr.bundle.Nodes["hk"]; hasHK {
+		t.Fatal("expected subscription node 'hk' deleted")
+	}
+	if _, hasJP := mgr.bundle.Nodes["jp"]; hasJP {
+		t.Fatal("expected subscription node 'jp' deleted")
+	}
+	if _, hasManual := mgr.bundle.Nodes["manual-node"]; !hasManual {
+		t.Fatal("manual node must survive DeleteSubscription")
+	}
+}

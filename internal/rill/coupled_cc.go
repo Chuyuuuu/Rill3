@@ -829,7 +829,7 @@ func (g *GroupCC) Tick(now time.Time, paths []*PathCC, appLimited bool) {
 		return
 	}
 	if g.IsTCP {
-		g.syncTCPPaths(paths)
+		g.syncTCPPaths(now, paths, false)
 		return
 	}
 	var minRTT, maxSRTT, feedbackRTT time.Duration
@@ -1209,17 +1209,82 @@ func (g *GroupCC) distributeToPaths(paths []*PathCC, minRTT, maxSRTT time.Durati
 	}
 }
 
-func (g *GroupCC) syncTCPPaths(paths []*PathCC) {
+func (g *GroupCC) syncTCPPaths(now time.Time, paths []*PathCC, coexistUDP bool) {
 	for _, p := range paths {
 		p.State = CCProbeBW
-		p.PacingRate = max(float64(minGroupRateBytes), g.CeilingRate)
-		// Keep TCP rail inflight modest so kernel TCP Send-Q never builds multi-second bloat.
+		rtt := p.MinRTT
+		if rtt <= 0 {
+			rtt = p.SRTT
+		}
+		if rtt < 30*time.Millisecond {
+			rtt = 30 * time.Millisecond
+		}
+		elapsed := now.Sub(p.winStart)
+		if elapsed >= max(rtt, 100*time.Millisecond) && p.winAckPkts >= 4 {
+			if elapsed <= 3*time.Second {
+				deliv := float64(p.winAckBytes) / elapsed.Seconds()
+				firstSample := p.LastDelivBW == 0
+				p.LastDelivBW = deliv
+				if firstSample || p.BtlBw <= 0 {
+					p.BtlBw = deliv
+				} else if deliv > p.BtlBw*0.5 {
+					p.BtlBw = 0.65*p.BtlBw + 0.35*deliv
+				} else {
+					p.BtlBw = 0.50*p.BtlBw + 0.50*deliv
+				}
+			}
+			p.winStart = now
+			p.winAckBytes = 0
+			p.winAckPkts = 0
+			p.winLostPkts = 0
+		} else if elapsed >= 1500*time.Millisecond && p.Inflight > 0 && p.winAckPkts == 0 {
+			// Stalled TCP rail with unacked bytes in Send-Q: decay estimate immediately so
+			// scheduler stops pouring stream head packets into a congested/CUBIC-collapsed pipe.
+			if p.LastDelivBW > float64(minPathRateBytes) {
+				p.LastDelivBW *= 0.5
+			} else {
+				p.LastDelivBW = float64(minPathRateBytes)
+			}
+			if p.BtlBw > p.LastDelivBW {
+				p.BtlBw = 0.5*p.BtlBw + 0.5*p.LastDelivBW
+			}
+			p.winStart = now
+		}
+
+		// Pace TCP proportional to measured delivery rather than blasting at full g.CeilingRate
+		// (which otherwise steals flowlets ahead of fast UDP lanes and fills kernel TCP Send-Q).
+		var pace float64
+		if p.LastDelivBW > 0 {
+			effBW := p.LastDelivBW
+			if p.BtlBw > effBW {
+				effBW = min(p.BtlBw, p.LastDelivBW*1.5)
+			}
+			pace = effBW * 1.35
+		} else if coexistUDP {
+			pace = min(g.InitialRate, 2*1e6)
+		} else {
+			pace = g.CeilingRate
+		}
+		p.PacingRate = max(float64(minPathRateBytes), min(g.CeilingRate, pace))
+
 		rttSec := 0.15
 		if p.SRTT > 0 {
 			rttSec = max(0.03, p.SRTT.Seconds())
 		}
-		bw := max(p.BtlBw, 2*1e6)
-		p.InflightCap = int64(max(64*1024, min(2*1024*1024, bw*rttSec*1.5)))
+		bw := p.LastDelivBW
+		if bw <= 0 {
+			bw = min(g.InitialRate, 2*1e6)
+		}
+		maxCap := 2.0 * 1024 * 1024
+		minCap := 64.0 * 1024
+		if coexistUDP {
+			maxCap = 256 * 1024
+			minCap = 32 * 1024
+			if p.EffectiveQueueDelay() >= 80*time.Millisecond {
+				maxCap = 64 * 1024
+			}
+		}
+		p.InflightCap = int64(max(minCap, min(maxCap, bw*rttSec*1.25)))
 	}
 }
 

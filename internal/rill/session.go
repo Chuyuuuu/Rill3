@@ -962,6 +962,7 @@ func (s *Session) AddPlainRail(laneID uint32, token uint64, isV6 bool, mtu int, 
 func (s *Session) AddPlainRailWithEntry(laneID uint32, token uint64, isV6 bool, entryID, ifaceID uint16, mtu int, sendFn func([]byte) error, canSendFn func() bool, closeFn func()) *laneState {
 	now := time.Now()
 	cc := s.makePathCC(now)
+	cc.BtlBw = 0 // Seed only from real measured TCP delivery, never server InitialMbps.
 	cc.InflightCap = 64 * 1024
 	s.stateMu.Lock()
 	if s.closed || s.ctx.Err() != nil {
@@ -3620,8 +3621,51 @@ func (s *Session) maintainLoop() {
 func (s *Session) checkPathPTO(now time.Time) {
 	var expiredSyms []LostSymEvent
 	s.stateMu.Lock()
+	hasSiblingUDP := false
+	for _, x := range s.lanes {
+		if x.phase == laneActive && !x.isTCP && x.ptoBlackholes == 0 && (x.cc == nil || !x.cc.Quarantined) {
+			hasSiblingUDP = true
+			break
+		}
+	}
 	for _, l := range s.lanes {
-		if l.phase != laneActive || l.isTCP || l.cc == nil || l.cc.Inflight == 0 {
+		if l.phase != laneActive || l.cc == nil || l.cc.Inflight == 0 {
+			continue
+		}
+		if l.isTCP {
+			// Cross-lane TCP HOL rescue: when a TCP rail stalls (e.g., CUBIC cwnd collapse /
+			// Send-Q bloat) while live UDP sibling lanes exist, re-emit stalled symbols onto
+			// fast UDP without mutating TCP's ordered packet inflight accounting.
+			if !hasSiblingUDP {
+				continue
+			}
+			srtt := l.cc.SRTT
+			if srtt == 0 {
+				srtt = 250 * time.Millisecond
+			}
+			tcpPTO := max(600*time.Millisecond, srtt*3)
+			if !l.lastPtoAt.IsZero() && now.Sub(l.lastPtoAt) < tcpPTO {
+				continue
+			}
+			rescued := 0
+			for pn := l.oldestUnacked; pn < l.nextPktNum && (l.pendingFrom == 0 || pn < l.pendingFrom) && len(expiredSyms) < 32; pn++ {
+				sl := l.getSent(pn)
+				if sl == nil || sl.meta.Acked || sl.meta.Lost {
+					continue
+				}
+				if now.Sub(sl.meta.SentAt) < tcpPTO {
+					break
+				}
+				if sl.meta.SymID != 0 {
+					expiredSyms = append(expiredSyms, LostSymEvent{ID: sl.meta.SymID, SentAt: sl.meta.SentAt})
+					sl.meta.SymID = 0 // Rescue once; late TCP ACK still clears Inflight cleanly.
+					rescued++
+				}
+			}
+			if rescued > 0 {
+				l.lastPtoAt = now
+				s.fabric.TickGroup(l, s.lanes, now, false)
+			}
 			continue
 		}
 		srtt := l.cc.SRTT
@@ -4189,8 +4233,15 @@ func (s *Session) evaluateLocalQoSHintLocked(now, lastDataAt time.Time) (byte, b
 			}
 		}
 
+		// On long-RTT links with non-congestive stochastic random loss (e.g. evening-peak
+		// trans-Pacific paths with 15-20% random loss while UDP cruises at >=12 Mbps with
+		// low queue delay), do NOT misclassify healthy high-throughput UDP as throttled!
+		fastStochasticUDP := c.MinRTT >= 40*time.Millisecond && !grpDegraded && l.ptoBlackholes == 0 &&
+			!c.Quarantined && (g == nil || g.State != CCDrain) && !highQueue && qDelay < 45*time.Millisecond &&
+			((g != nil && g.LastDeliveredBps >= 1500*1024) || c.LastDelivBW >= 1500*1024)
+
 		lanePoliced := l.ptoBlackholes > 0 || c.Quarantined || grpDegraded ||
-			(g != nil && g.State == CCDrain) || loss >= 0.15 || highQueue || mildThrottle || preThrottled
+			(g != nil && g.State == CCDrain) || (!fastStochasticUDP && loss >= 0.15) || highQueue || mildThrottle || preThrottled
 		if !lanePoliced {
 			allPoliced = false
 		}
@@ -4198,7 +4249,7 @@ func (s *Session) evaluateLocalQoSHintLocked(now, lastDataAt time.Time) (byte, b
 		// Require recent actual traffic on this UDP lane before treating it as recovered,
 		// preventing idle-UDP false-clear oscillations when a TCP rail carries all traffic.
 		loadedRecently := !c.LastSentAt.IsZero() && now.Sub(c.LastSentAt) < 1500*time.Millisecond && c.FastDecided >= 16
-		if loadedRecently && !lanePoliced && !c.TrialMode && loss < 0.08 && qDelay < 40*time.Millisecond {
+		if loadedRecently && !lanePoliced && !c.TrialMode && (loss < 0.08 || fastStochasticUDP) && qDelay < 40*time.Millisecond {
 			anyLoadedCleanUDP = true
 		}
 	}

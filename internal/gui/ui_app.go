@@ -43,6 +43,7 @@ type uiTab uint8
 
 const (
 	tabProxy uiTab = iota
+	tabSubscriptions
 	tabTraffic
 	tabLogs
 	tabSettings
@@ -53,14 +54,21 @@ type modalKind uint8
 const (
 	modalNone modalKind = iota
 	modalImport
+	modalAddSub
 	modalEdit
 	modalExport
 	modalConfirmDelete
+	modalConfirmDeleteSub
 	modalConfirmQuit
 	modalConfirmClearTraffic
 	modalPickPath
 	modalUpdate
 )
+
+type subRowWidgets struct {
+	refresh widget.Clickable
+	delete  widget.Clickable
+}
 
 type nodeRowWidgets struct {
 	row    widget.Clickable
@@ -99,11 +107,21 @@ type guiApp struct {
 
 	// Navigation buttons
 	navProxy    widget.Clickable
+	navSubs     widget.Clickable
 	navTraffic  widget.Clickable
 	navLogs     widget.Clickable
 	navSettings widget.Clickable
 	themeBtn    widget.Clickable
 	quitBtn     widget.Clickable
+
+	// Subscriptions view widgets
+	subScroll        widget.List
+	subAddBtn        widget.Clickable
+	subRefreshAllBtn widget.Clickable
+	subEmptyAddBtn   widget.Clickable
+	subClicks        map[string]*subRowWidgets
+	subBusyMu        sync.Mutex
+	subBusy          bool
 
 	// Proxy view widgets
 	proxyScroll widget.List
@@ -143,6 +161,7 @@ type guiApp struct {
 	modeSegAnim      segmentedControlState
 	allowLANSw       animatedSwitch
 	socksOnlySw      animatedSwitch
+	tcpFallbackSw    animatedSwitch
 	multihomeSw      animatedSwitch
 	refreshIfacesBtn widget.Clickable
 	ifacesEd         widget.Editor
@@ -182,18 +201,28 @@ type guiApp struct {
 	modalAuxBtn     widget.Clickable
 
 	// Import modal
-	impMode       uint8 // 0 = rill:// or JSON text, 1 = HTTP(S) subscription URL
-	impModeRawBtn widget.Clickable
-	impModeSubBtn widget.Clickable
-	impSegAnim    segmentedControlState
-	impNameEd     widget.Editor
-	impPayloadEd  widget.Editor
-	impSubURLEd   widget.Editor
-	impSubSaltEd  widget.Editor
-	impMu         sync.Mutex
-	impBusy       bool
-	impCloseModal bool
-	impCancel     context.CancelFunc
+	impMode        uint8 // 0 = rill:// or JSON text, 1 = HTTP(S) subscription URL
+	impModeRawBtn  widget.Clickable
+	impModeSubBtn  widget.Clickable
+	impSegAnim     segmentedControlState
+	impNameEd      widget.Editor
+	impPayloadEd   widget.Editor
+	impSubURLEd    widget.Editor
+	impSubSaltEd   widget.Editor
+	impSaveAsSub   bool
+	impSaveAsSubSw animatedSwitch
+	impMu          sync.Mutex
+	impBusy        bool
+	impCloseModal  bool
+	impCancel      context.CancelFunc
+
+	// Add / Delete Subscription modals
+	subAddNameEd      widget.Editor
+	subAddURLEd       widget.Editor
+	subAddSaltEd      widget.Editor
+	delSubTarget      SubscriptionItem
+	delSubRemoveNodes bool
+	delSubRemoveSw    animatedSwitch
 
 	// Edit modal
 	editOldName  string
@@ -271,8 +300,10 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 		tab:             tabProxy,
 		cancelCtx:       cancel,
 		nodeClicks:      make(map[string]*nodeRowWidgets),
+		subClicks:       make(map[string]*subRowWidgets),
 		editorAnims:     make(map[*widget.Editor]*editorFieldState),
 		trafficHoverIdx: -1,
+		impSaveAsSub:    true,
 	}
 	if dark {
 		g.themeAnim.SetImmediate(1)
@@ -285,6 +316,7 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	g.refreshAutostartCache()
 
 	g.proxyScroll.Axis = layout.Vertical
+	g.subScroll.Axis = layout.Vertical
 	g.trafficScroll.Axis = layout.Vertical
 	g.logScroll.Axis = layout.Vertical
 	g.logScroll.ScrollToEnd = true
@@ -299,6 +331,11 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 	g.impSubURLEd.Submit = true
 	g.impSubSaltEd.SingleLine = true
 	g.impSubSaltEd.Submit = true
+	g.subAddNameEd.SingleLine = true
+	g.subAddURLEd.SingleLine = true
+	g.subAddURLEd.Submit = true
+	g.subAddSaltEd.SingleLine = true
+	g.subAddSaltEd.Submit = true
 	g.pathEd.SingleLine = true
 	g.pathEd.Submit = true
 	for _, ed := range []*widget.Editor{
@@ -609,7 +646,7 @@ func formatImportedSnack(added []string) string {
 	return "已导入 " + strings.Join(added, "、")
 }
 
-func (g *guiApp) startSubscriptionImport(rawURL, customName, userSalt string) {
+func (g *guiApp) startSubscriptionImport(rawURL, customName, userSalt string, saveAsSub bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), subscriptionHTTPTimeout)
 	g.impMu.Lock()
 	if g.impBusy {
@@ -624,7 +661,13 @@ func (g *guiApp) startSubscriptionImport(rawURL, customName, userSalt string) {
 
 	g.invalidate()
 	go func() {
-		added, err := g.mgr.importSubscriptionURL(ctx, rawURL, customName, userSalt)
+		var added []string
+		var err error
+		if saveAsSub {
+			_, added, err = g.mgr.AddSubscription(ctx, customName, rawURL, userSalt)
+		} else {
+			added, err = g.mgr.importSubscriptionURL(ctx, rawURL, customName, userSalt)
+		}
 		g.impMu.Lock()
 		stillActive := g.impCancel != nil
 		g.impBusy = false
@@ -856,6 +899,9 @@ func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 	if g.navProxy.Clicked(gtx) {
 		g.switchTab(tabProxy)
 	}
+	if g.navSubs.Clicked(gtx) {
+		g.switchTab(tabSubscriptions)
+	}
 	if g.navTraffic.Clicked(gtx) {
 		g.switchTab(tabTraffic)
 	}
@@ -1024,6 +1070,11 @@ func (g *guiApp) handleGlobalEvents(gtx layout.Context, state stateResponse) {
 	if g.socksOnlySw.btn.Clicked(gtx) {
 		next := state.Settings
 		next.SocksOnly = !next.SocksOnly
+		go g.applySettings(next)
+	}
+	if g.tcpFallbackSw.btn.Clicked(gtx) {
+		next := state.Settings
+		next.TCPFallback = !next.TCPFallback
 		go g.applySettings(next)
 	}
 
@@ -1199,6 +1250,10 @@ func (g *guiApp) layoutDrawer(gtx layout.Context) layout.Dimensions {
 							}),
 							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return navDrawerItem(gtx, g.th, g.pal, &g.navSubs, icoSub, "订阅", g.tab == tabSubscriptions)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return navDrawerItem(gtx, g.th, g.pal, &g.navTraffic, icoTraffic, "流量", g.tab == tabTraffic)
 							}),
 							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
@@ -1260,6 +1315,8 @@ func (g *guiApp) layoutContent(gtx layout.Context, state stateResponse) layout.D
 
 func (g *guiApp) layoutActiveTab(gtx layout.Context, state stateResponse) layout.Dimensions {
 	switch g.tab {
+	case tabSubscriptions:
+		return g.layoutSubscriptionsTab(gtx, state)
 	case tabTraffic:
 		return g.layoutTrafficTab(gtx, state)
 	case tabLogs:

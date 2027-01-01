@@ -261,6 +261,10 @@ func (c *Client) effectiveBypassIface(targetIP netip.Addr, explicitIface string)
 }
 
 func (c *Client) resolveTarget(endpoint string, portOverride uint16) (netip.AddrPort, bool, error) {
+	return c.resolveTargetForFamily(endpoint, portOverride, 0)
+}
+
+func (c *Client) resolveTargetForFamily(endpoint string, portOverride uint16, preferFamily int) (netip.AddrPort, bool, error) {
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		return netip.AddrPort{}, false, err
@@ -280,15 +284,19 @@ func (c *Client) resolveTarget(endpoint string, portOverride uint16) (netip.Addr
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
-	if err != nil || len(ips) == 0 {
+	network := "ip4"
+	if preferFamily == 6 {
+		network = "ip6"
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, network, host)
+	if (err != nil || len(ips) == 0) && preferFamily == 0 {
 		ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	}
-	realIPs := filterRealTargetIPs(ips)
+	realIPs := filterRealTargetIPsForFamily(ips, preferFamily)
 	if len(realIPs) == 0 && (len(ips) > 0 || c.shouldAutoBypassTUN()) {
 		// System resolver either returned a Fake-IP (198.18.x.x / fdfe:dcba:9876::x) or failed
 		// while a proxy TUN was switching DNS; resolve directly over the physical uplink NIC.
-		if bypassIPs, berr := ResolveHostBypassTUN(ctx, host, true); berr == nil && len(bypassIPs) > 0 {
+		if bypassIPs, berr := resolveHostBypassTUNFamily(ctx, host, preferFamily); berr == nil && len(bypassIPs) > 0 {
 			realIPs = bypassIPs
 			err = nil
 		}
@@ -303,8 +311,27 @@ func (c *Client) resolveTarget(endpoint string, portOverride uint16) (netip.Addr
 	return netip.AddrPortFrom(ip, uint16(portNum)), ip.Is6(), nil
 }
 
+func filterRealTargetIPsForFamily(ips []netip.Addr, preferFamily int) []netip.Addr {
+	realIPs := filterRealTargetIPs(ips)
+	if preferFamily == 0 || len(realIPs) == 0 {
+		return realIPs
+	}
+	wantV6 := preferFamily == 6
+	out := make([]netip.Addr, 0, len(realIPs))
+	for _, ip := range realIPs {
+		if ip.Is6() == wantV6 {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
 func (c *Client) dialEndpoint(endpoint string, portOverride uint16) (*net.UDPConn, netip.AddrPort, bool, SocketCaps, error) {
-	remote, isV6, err := c.resolveTarget(endpoint, portOverride)
+	return c.dialEndpointForFamily(endpoint, portOverride, 0)
+}
+
+func (c *Client) dialEndpointForFamily(endpoint string, portOverride uint16, preferFamily int) (*net.UDPConn, netip.AddrPort, bool, SocketCaps, error) {
+	remote, isV6, err := c.resolveTargetForFamily(endpoint, portOverride, preferFamily)
 	if err != nil {
 		return nil, netip.AddrPort{}, false, SocketCaps{}, err
 	}
@@ -354,24 +381,44 @@ func endpointFamily(endpoint string) int {
 	return 4
 }
 
+func entryEndpointFamilies(server, alternate string) (srvFam, altFam int) {
+	srvFam = endpointFamily(server)
+	altFam = endpointFamily(alternate)
+	if server != "" && alternate != "" {
+		if srvFam == 0 && altFam == 6 {
+			srvFam = 4
+		} else if srvFam == 0 && altFam == 4 {
+			srvFam = 6
+		} else if altFam == 0 && srvFam == 6 {
+			altFam = 4
+		} else if altFam == 0 && srvFam == 4 {
+			altFam = 6
+		}
+	}
+	return srvFam, altFam
+}
+
 // dialUDP dials a sibling/rotated lane, balancing IPv4 and IPv6 when dual-stack is configured.
 func (c *Client) dialUDP(portOverride uint16, preferFamily int) (*net.UDPConn, netip.AddrPort, bool, SocketCaps, error) {
 	primary, fallback := c.Server, c.Alternate
+	srvFam, altFam := entryEndpointFamilies(c.Server, c.Alternate)
+	primFam, fbFam := srvFam, altFam
 	if c.Alternate != "" {
-		srvFam := endpointFamily(c.Server)
-		altFam := endpointFamily(c.Alternate)
 		switch {
 		case preferFamily != 0 && altFam == preferFamily && srvFam != preferFamily:
 			primary, fallback = c.Alternate, c.Server
+			primFam, fbFam = altFam, srvFam
 		case preferFamily != 0 && srvFam == preferFamily:
 			primary, fallback = c.Server, c.Alternate
+			primFam, fbFam = srvFam, altFam
 		case c.laneDialSeq.Add(1)%2 == 1:
 			primary, fallback = c.Alternate, c.Server
+			primFam, fbFam = altFam, srvFam
 		}
 	}
-	u, remote, isV6, caps, err := c.dialEndpoint(primary, portOverride)
+	u, remote, isV6, caps, err := c.dialEndpointForFamily(primary, portOverride, primFam)
 	if err != nil && fallback != "" {
-		return c.dialEndpoint(fallback, portOverride)
+		return c.dialEndpointForFamily(fallback, portOverride, fbFam)
 	}
 	return u, remote, isV6, caps, err
 }
@@ -816,8 +863,10 @@ func (ctrl *tcpRailAutoController) step(now time.Time, snap tcpRailHealthSnapsho
 			ctrl.recoveredTicks = 0
 		}
 
-		// 4. Gain-failure retirement: if TCP itself is materially slower than healthy UDP, step down.
-		if hintClear && snap.tcpUnderperforms && !snap.udpBlackholeAll && !snap.udpAllLossy {
+		// 4. Gain-failure retirement: if TCP itself is materially slower than live UDP
+		// (e.g. CUBIC collapse on a 10-20% random-loss link while UDP cruises cleanly),
+		// step down even when peerQoSHint or baseline random loss is present!
+		if snap.tcpUnderperforms && snap.udpActive >= 1 && !snap.udpBlackholeAll {
 			ctrl.uselessTicks++
 			if ctrl.uselessTicks >= 20 { // 10s sustained TCP underperformance
 				ctrl.uselessTicks = 0
@@ -952,20 +1001,23 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 					biLoss := max(txLoss, rxLoss)
 					qDelay := l.cc.EffectiveQueueDelay()
 					grpDegraded := g != nil && g.Degraded
+					fastStochastic := l.cc.MinRTT >= 40*time.Millisecond && !grpDegraded &&
+						l.cc.State != CCDrain && !l.cc.Quarantined && qDelay < 45*time.Millisecond &&
+						(l.cc.LastDelivBW >= 1500*1024 || l.rxRateBps() >= 1500*1024)
 					hasSample := l.cc.FastDecided >= 8 || rxDec >= 16 || l.cc.State == CCDrain || grpDegraded
 					if hasSample {
 						udpObserved++
-						if biLoss >= 0.15 || l.cc.State == CCDrain || grpDegraded {
+						if (!fastStochastic && biLoss >= 0.15) || l.cc.State == CCDrain || grpDegraded {
 							lossyCnt++
 						}
 						if l.cc.MinRTT > 0 && qDelay >= max(80*time.Millisecond, l.cc.MinRTT*4/5) {
 							queuedCnt++
 						}
-						if biLoss >= 0.06 || (qDelay >= 60*time.Millisecond && biLoss >= 0.03) {
+						if !fastStochastic && (biLoss >= 0.06 || (qDelay >= 60*time.Millisecond && biLoss >= 0.03)) {
 							preThrottledCnt++
 						}
 					}
-					if biLoss >= 0.03 || qDelay >= 40*time.Millisecond {
+					if !fastStochastic && (biLoss >= 0.03 || qDelay >= 40*time.Millisecond) {
 						anyMildEvidence = true
 					}
 
@@ -973,7 +1025,7 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 					recentActivity := (!l.cc.LastSentAt.IsZero() && now.Sub(l.cc.LastSentAt) < 1500*time.Millisecond) ||
 						(lastRxNs != 0 && now.Sub(time.Unix(0, lastRxNs)) < 1500*time.Millisecond)
 					if recentActivity && !grpDegraded && l.cc.State != CCDrain && !l.cc.Quarantined &&
-						biLoss < 0.05 && qDelay < 40*time.Millisecond && (l.cc.LastDelivBW >= 128*1024 || l.rxRateBps() >= 128*1024) {
+						(biLoss < 0.05 || fastStochastic) && qDelay < 40*time.Millisecond && (l.cc.LastDelivBW >= 128*1024 || l.rxRateBps() >= 128*1024) {
 						loadedHealthy = true
 					}
 				}
@@ -1023,7 +1075,7 @@ func (c *Client) maybeStartRealityRail(sess *Session) {
 					hasActiveStreams: hasActiveStreams,
 					udpRateBps:       udpRateBps,
 					tcpRateBps:       tcpRateBps,
-					tcpUnderperforms: tcpLaneID != 0 && hasActiveStreams && udpActive > 0 && tcpRateBps > 0 && udpRateBps > tcpRateBps*1.5,
+					tcpUnderperforms: tcpLaneID != 0 && hasActiveStreams && udpActive > 0 && udpRateBps >= 256*1024 && udpRateBps > tcpRateBps*1.5,
 				}
 
 				wantAttach, wantRetire := ctrl.step(now, snap)

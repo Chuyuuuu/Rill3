@@ -567,7 +567,7 @@ func md3EditorFieldAnimated(gtx layout.Context, th *material.Theme, pal md3Palet
 		for {
 			ev, ok := gtx.Event(pointer.Filter{
 				Target: &st.boxTag,
-				Kinds:  pointer.Enter | pointer.Leave | pointer.Cancel | pointer.Press,
+				Kinds:  pointer.Enter | pointer.Leave | pointer.Cancel | pointer.Press | pointer.Release,
 			})
 			if !ok {
 				break

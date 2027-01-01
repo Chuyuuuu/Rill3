@@ -26,6 +26,7 @@ import (
 func (g *guiApp) openImportModal() {
 	g.cancelImportFetch()
 	g.impMode = 0
+	g.impSaveAsSub = true
 	g.impSegAnim.reset()
 	g.impNameEd.SetText("")
 	g.impPayloadEd.SetText("")
@@ -33,6 +34,15 @@ func (g *guiApp) openImportModal() {
 	g.impSubSaltEd.SetText("")
 	g.resetEditorAnims(&g.impNameEd, &g.impPayloadEd, &g.impSubURLEd, &g.impSubSaltEd)
 	g.modal = modalImport
+}
+
+func (g *guiApp) openAddSubModal() {
+	g.cancelImportFetch()
+	g.subAddNameEd.SetText("")
+	g.subAddURLEd.SetText("")
+	g.subAddSaltEd.SetText("")
+	g.resetEditorAnims(&g.subAddNameEd, &g.subAddURLEd, &g.subAddSaltEd)
+	g.modal = modalAddSub
 }
 
 func (g *guiApp) openEditModal(name string, cfg *rill.ClientConfig) {
@@ -120,13 +130,13 @@ func (g *guiApp) openExportModal(name string) {
 
 func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 	closing := g.modal == modalNone
-	if !closing && g.modal == modalImport && g.consumeImportClose() {
+	if !closing && (g.modal == modalImport || g.modal == modalAddSub) && g.consumeImportClose() {
 		g.modal = modalNone
 		gtx.Execute(key.FocusCmd{Tag: nil})
 		closing = true
 	}
 	if !closing && (g.modalCancelBtn.Clicked(gtx) || g.scrimClick.Clicked(gtx)) {
-		if g.modal == modalImport {
+		if g.modal == modalImport || g.modal == modalAddSub {
 			g.cancelImportFetch()
 		}
 		g.modal = modalNone
@@ -173,7 +183,7 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 			maxW := gtx.Dp(520)
-			if kind == modalConfirmDelete || kind == modalConfirmQuit || kind == modalConfirmClearTraffic {
+			if kind == modalConfirmDelete || kind == modalConfirmDeleteSub || kind == modalConfirmQuit || kind == modalConfirmClearTraffic {
 				maxW = gtx.Dp(380)
 			}
 			if gtx.Constraints.Max.X-gtx.Dp(48) < maxW {
@@ -210,6 +220,8 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 					switch kind {
 					case modalImport:
 						return g.layoutImportModalBody(gtx)
+					case modalAddSub:
+						return g.layoutAddSubModalBody(gtx)
 					case modalEdit:
 						return g.layoutEditModalBody(gtx)
 					case modalExport:
@@ -226,6 +238,8 @@ func (g *guiApp) layoutModal(gtx layout.Context, _ stateResponse) {
 								}
 							}()
 						})
+					case modalConfirmDeleteSub:
+						return g.layoutConfirmDeleteSubModalBody(gtx)
 					case modalConfirmQuit:
 						return g.layoutConfirmModalBody(gtx, "退出 Rill", "退出应用并自动关闭系统代理？", "退出", true, func() {
 							g.modal = modalNone
@@ -323,6 +337,10 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 		}
 	}
 
+	if !busy && g.impSaveAsSubSw.btn.Clicked(gtx) {
+		g.impSaveAsSub = !g.impSaveAsSub
+	}
+
 	if submit && !busy {
 		name := strings.TrimSpace(g.impNameEd.Text())
 		if g.impMode == 1 {
@@ -333,14 +351,14 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 			} else if !isHTTPSubscriptionURL(subURL) {
 				g.showSnack("请输入有效的 http:// 或 https:// 订阅链接")
 			} else {
-				g.startSubscriptionImport(subURL, name, subSalt)
+				g.startSubscriptionImport(subURL, name, subSalt, g.impSaveAsSub)
 			}
 		} else {
 			payload := strings.TrimSpace(g.impPayloadEd.Text())
 			if payload == "" {
 				g.showSnack("导入内容不能为空")
 			} else if isHTTPSubscriptionURL(payload) {
-				g.startSubscriptionImport(payload, name, "")
+				g.startSubscriptionImport(payload, name, "", g.impSaveAsSub)
 			} else {
 				added, err := g.mgr.importPayload(payload, name)
 				if err != nil {
@@ -395,7 +413,18 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return g.fieldBlock(gtx, "节点名称（可选）", &g.impNameEd, "仅单节点生效，留空自动命名", false, unit.Dp(40))
+				return g.fieldBlock(gtx, "订阅名称（可选）", &g.impNameEd, "保存为订阅时作为名称，留空自动命名", false, unit.Dp(40))
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return labelSingleLine(gtx, g.th, "保存到「订阅」标签方便日后一键刷新", unit.Sp(13), g.pal.OnSurface, fontRegular)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return md3AnimatedSwitch(gtx, g.pal, &g.impSaveAsSubSw, g.impSaveAsSub)
+					}),
+				)
 			}),
 		)
 	} else {
@@ -408,6 +437,21 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 				return g.fieldBlock(gtx, "粘贴 rill:// 链接、JSON 或订阅链接", &g.impPayloadEd, "rill://... / JSON / https://...", true, unit.Dp(120))
 			}),
 		)
+		if isHTTPSubscriptionURL(g.impPayloadEd.Text()) {
+			children = append(children,
+				layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return labelSingleLine(gtx, g.th, "保存到「订阅」标签方便日后一键刷新", unit.Sp(13), g.pal.OnSurface, fontRegular)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return md3AnimatedSwitch(gtx, g.pal, &g.impSaveAsSubSw, g.impSaveAsSub)
+						}),
+					)
+				}),
+			)
+		}
 	}
 
 	children = append(children,
@@ -426,6 +470,134 @@ func (g *guiApp) layoutImportModalBody(gtx layout.Context) layout.Dimensions {
 	)
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+}
+
+func (g *guiApp) layoutAddSubModalBody(gtx layout.Context) layout.Dimensions {
+	busy := g.isImportBusy()
+	submit := g.modalPrimaryBtn.Clicked(gtx)
+	for {
+		ev, ok := g.subAddURLEd.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSub := ev.(widget.SubmitEvent); isSub {
+			submit = true
+		}
+	}
+	for {
+		ev, ok := g.subAddSaltEd.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSub := ev.(widget.SubmitEvent); isSub {
+			submit = true
+		}
+	}
+	if submit && !busy {
+		name := strings.TrimSpace(g.subAddNameEd.Text())
+		subURL := strings.TrimSpace(g.subAddURLEd.Text())
+		subSalt := strings.TrimSpace(g.subAddSaltEd.Text())
+		if subURL == "" {
+			g.showSnack("订阅链接不能为空")
+		} else if !isHTTPSubscriptionURL(subURL) {
+			g.showSnack("请输入有效的 http:// 或 https:// 订阅链接")
+		} else {
+			g.startSubscriptionImport(subURL, name, subSalt, true)
+		}
+	}
+
+	primaryLabel := "拉取并保存"
+	primaryBg, primaryFg := g.pal.Primary, g.pal.OnPrimary
+	if busy {
+		primaryLabel = "拉取中..."
+		primaryBg, primaryFg = g.pal.SurfaceHigh, g.pal.OnSurfaceVariant
+	}
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return labelSingleLine(gtx, g.th, "添加订阅", unit.Sp(20), g.pal.OnSurface, fontMedium)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return g.fieldBlock(gtx, "订阅名称（可选）", &g.subAddNameEd, "例如：我的节点池，留空自动命名", false, unit.Dp(40))
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return g.fieldBlock(gtx, "订阅链接 (http:// 或 https://)", &g.subAddURLEd, "https://example.com/sub#fp=...", true, unit.Dp(40))
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return g.fieldBlock(gtx, "专属 Salt / 解密密钥（可选）", &g.subAddSaltEd, "RILLSUB1 加密订阅若需要请填写", true, unit.Dp(40))
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return labelText(gtx, g.th, "支持标准 HTTP(S) 订阅、#fp= 证书指纹校验与 RILLSUB1 AEAD 加密订阅", unit.Sp(12), g.pal.OnSurfaceVariant, fontRegular)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(20)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return pillButton(gtx, g.th, g.pal, &g.modalCancelBtn, "取消", g.pal.Surface, g.pal.Primary, unit.Dp(16), unit.Dp(38))
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return pillButton(gtx, g.th, g.pal, &g.modalPrimaryBtn, primaryLabel, primaryBg, primaryFg, unit.Dp(22), unit.Dp(38))
+				}),
+			)
+		}),
+	)
+}
+
+func (g *guiApp) layoutConfirmDeleteSubModalBody(gtx layout.Context) layout.Dimensions {
+	if g.delSubRemoveSw.btn.Clicked(gtx) {
+		g.delSubRemoveNodes = !g.delSubRemoveNodes
+	}
+	if g.modalPrimaryBtn.Clicked(gtx) {
+		sub := g.delSubTarget
+		rmNodes := g.delSubRemoveNodes
+		g.modal = modalNone
+		go func() {
+			if err := g.mgr.DeleteSubscription(sub.ID, rmNodes); err != nil {
+				g.showSnack(err.Error())
+			} else {
+				g.showSnack("已删除订阅：" + sub.Name)
+			}
+		}()
+	}
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return labelSingleLine(gtx, g.th, "删除订阅", unit.Sp(19), g.pal.OnSurface, fontMedium)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return labelText(gtx, g.th, fmt.Sprintf("确定从订阅列表移除「%s」？", g.delSubTarget.Name), unit.Sp(14), g.pal.OnSurfaceVariant, fontRegular)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return labelText(gtx, g.th, fmt.Sprintf("同时删除该订阅导入的 %d 个节点", len(g.delSubTarget.NodeNames)), unit.Sp(13), g.pal.OnSurface, fontRegular)
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return md3AnimatedSwitch(gtx, g.pal, &g.delSubRemoveSw, g.delSubRemoveNodes)
+				}),
+			)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(22)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceStart}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return pillButton(gtx, g.th, g.pal, &g.modalCancelBtn, "取消", g.pal.Surface, g.pal.Primary, unit.Dp(16), unit.Dp(38))
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return pillButton(gtx, g.th, g.pal, &g.modalPrimaryBtn, "删除", g.pal.ErrorContainer, g.pal.OnErrorContainer, unit.Dp(20), unit.Dp(38))
+				}),
+			)
+		}),
+	)
 }
 
 func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
@@ -551,7 +723,7 @@ func (g *guiApp) layoutEditModalBody(gtx layout.Context) layout.Dimensions {
 	if g.editShowAdv {
 		items = append(items,
 			rowPair("独立端口（并发模式）", &g.edListen, "127.0.0.1:18785", true, "TLS SNI", &g.edSNI, "edge.example.com", true),
-			rowPair("外层协议 (reality/masque/upgen/quic)", &g.edCover, "reality", true, "TCP 轨道 (auto/always/off)", &g.edTcpRail, "auto", true),
+			rowPair("外层协议 (reality/masque/upgen/quic)", &g.edCover, "reality", true, "TCP 兜底模式 (需设置开启 TCP 兜底)", &g.edTcpRail, "auto/always/off", true),
 			rowPair("整形等级 (standard/high)", &g.edStealth, "standard", true, "首包拆分 (auto/bwr/off)", &g.edSplit, "auto", true),
 			rowPair("通道数 (1-16)", &g.edLanes, "4", true, "起步速率 Mbps", &g.edInitial, "80", true),
 			rowPair("上限速率 Mbps", &g.edMax, "400", true, "目标底噪 Mbps", &g.edTarget, "0", true),

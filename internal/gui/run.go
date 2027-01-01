@@ -50,6 +50,9 @@ func mergeGUIPrefs(settings AppSettings, prefs guiPrefs, explicit map[string]boo
 	if !explicit["mode"] && (prefs.Settings.Mode == "single" || prefs.Settings.Mode == "all") {
 		settings.Mode = prefs.Settings.Mode
 	}
+	if !explicit["tcp-fallback"] {
+		settings.TCPFallback = prefs.Settings.TCPFallback
+	}
 	if !explicit["multihome"] {
 		settings.Multihome = prefs.Settings.Multihome
 	}
@@ -83,6 +86,7 @@ func Run() {
 	allowLAN := flag.Bool("lan", false, "allow binding non-loopback proxy listen addresses")
 	socksOnly := flag.Bool("socks-only", false, "disable HTTP/HTTPS auto-detection on proxy port")
 	modeFlag := flag.String("mode", "single", "run mode: single or all")
+	tcpFallbackFlag := flag.Bool("tcp-fallback", false, "enable TCP (HTTP/2 / REALITY) fallback rail when UDP is blocked or degraded")
 	nodeFlag := flag.String("node", "", "override active node name")
 	multihomeFlag := flag.Bool("multihome", false, "enable multi-NIC egress multihoming across local interfaces")
 	ifacesFlag := flag.String("interfaces", "", "comma-separated egress interfaces for multihoming (e.g. en0,en7 or auto)")
@@ -104,6 +108,7 @@ func Run() {
 		AllowLAN:        *allowLAN,
 		SocksOnly:       *socksOnly,
 		Mode:            *modeFlag,
+		TCPFallback:     *tcpFallbackFlag,
 		Multihome:       *multihomeFlag || len(parsedIfaces) > 0,
 		Interfaces:      parsedIfaces,
 		MihomoCompanion: *mihomoFlag,
