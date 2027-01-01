@@ -23,7 +23,7 @@ esac
 
 DMG_PATH="$DIST_DIR/Rill-macOS-${TARGET_ARCH}.dmg"
 GO_BIN="${GO_BIN:-$(command -v go)}"
-RILL_VERSION="${RILL_VERSION:-v1.1.0}"
+RILL_VERSION="${RILL_VERSION:-v1.1.1}"
 
 mkdir -p "$DIST_DIR"
 # Clean stale intermediate slice binaries from older builds

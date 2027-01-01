@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST_DIR="$ROOT_DIR/bin/dist"
 OUT_PATH="${RILL_WIN_OUT:-$DIST_DIR/rill-gui-windows-amd64.exe}"
 GO_BIN="${GO_BIN:-$(command -v go)}"
-RILL_VERSION="${RILL_VERSION:-v1.1.0}"
+RILL_VERSION="${RILL_VERSION:-v1.1.1}"
 
 mkdir -p "$(dirname "$OUT_PATH")"
 
