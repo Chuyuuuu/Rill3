@@ -182,7 +182,8 @@ func TestMihomoCompanionAndSubscriptionYAML(t *testing.T) {
 	mgr.mihomoResolveHost = func(_ context.Context, host string) ([]netip.Addr, error) {
 		if host == "proxy.example.com" {
 			return []netip.Addr{
-				netip.MustParseAddr("198.18.0.99"), // Fake-IP must be filtered out
+				netip.MustParseAddr("198.18.0.99"), // Fake-IPv4 must be filtered out
+				netip.MustParseAddr("2001:2::42"),  // Mihomo default Fake-IPv6 must be filtered out
 				netip.MustParseAddr("198.51.100.42"),
 			}, nil
 		}
@@ -225,8 +226,11 @@ func TestMihomoCompanionAndSubscriptionYAML(t *testing.T) {
 	mustContain := []string{
 		`dns:`,
 		`enable: true`,
+		`ipv6: false`,
 		`enhanced-mode: fake-ip`,
 		`fake-ip-range: 198.18.0.1/16`,
+		`"*"`,
+		`"+.orb.local"`,
 		`"proxy.example.com"`,
 		`sniffer:`,
 		`parse-pure-ip: true`,
@@ -245,9 +249,13 @@ func TestMihomoCompanionAndSubscriptionYAML(t *testing.T) {
 		`IP-CIDR,198.51.100.42/32,DIRECT,no-resolve`,
 		`IP-CIDR6,2001:db8::10/128,DIRECT,no-resolve`,
 		`DOMAIN,proxy.example.com,DIRECT`,
+		`AND,((IP-CIDR,198.18.0.1/32,no-resolve),(NOT,((DST-PORT,53)))),REJECT`,
+		`AND,((NETWORK,UDP),(DST-PORT,443)),REJECT`,
+		`DOMAIN-SUFFIX,gstatic.com,节点选择`,
+		`DOMAIN-SUFFIX,recaptcha.net,节点选择`,
+		`DOMAIN-SUFFIX,google.com,节点选择`,
 		`GEOIP,LAN,DIRECT,no-resolve`,
 		`GEOIP,CN,DIRECT`,
-		`AND,((NETWORK,UDP),(DST-PORT,443)),REJECT`,
 		`MATCH,节点选择`,
 	}
 	for _, want := range mustContain {
@@ -255,8 +263,21 @@ func TestMihomoCompanionAndSubscriptionYAML(t *testing.T) {
 			t.Errorf("subscription YAML missing %q\n--- YAML ---\n%s", want, yamlText)
 		}
 	}
-	if strings.Contains(yamlText, "198.18.0.99") {
-		t.Errorf("subscription YAML must filter Fake-IP 198.18.0.99 out of rules/exclude:\n%s", yamlText)
+	// Verify critical rule ordering:
+	// CN direct -> UDP/443 REJECT -> overseas proxy (e.g. gstatic.com) -> GEOIP,CN,DIRECT -> MATCH
+	idxCN := strings.Index(yamlText, "DOMAIN-SUFFIX,bilibili.com,DIRECT")
+	idxQUIC := strings.Index(yamlText, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
+	idxGstatic := strings.Index(yamlText, "DOMAIN-SUFFIX,gstatic.com,节点选择")
+	idxGeoCN := strings.Index(yamlText, "GEOIP,CN,DIRECT")
+	idxMatch := strings.Index(yamlText, "MATCH,节点选择")
+	if !(idxCN > 0 && idxCN < idxQUIC && idxQUIC < idxGstatic && idxGstatic < idxGeoCN && idxGeoCN < idxMatch) {
+		t.Errorf("unexpected rule order: cn=%d quic=%d gstatic=%d geocn=%d match=%d", idxCN, idxQUIC, idxGstatic, idxGeoCN, idxMatch)
+	}
+	if !strings.Contains(yamlText, "fake-ip-range6: fdfe:dcba:9876::1/64") {
+		t.Errorf("subscription YAML should keep ULA fake-ip-range6 fallback:\n%s", yamlText)
+	}
+	if strings.Contains(yamlText, "198.18.0.99") || strings.Contains(yamlText, "2001:2::42") {
+		t.Errorf("subscription YAML must filter Fake-IPs out of rules/exclude:\n%s", yamlText)
 	}
 	if strings.Contains(yamlText, "listen: :53") {
 		t.Errorf("subscription YAML must not bind host port 53:\n%s", yamlText)

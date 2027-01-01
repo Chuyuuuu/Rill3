@@ -215,9 +215,10 @@ func isVirtualMultihomeIfaceName(name string) bool {
 }
 
 var (
-	fakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
-	rillTunV4    = netip.MustParsePrefix("172.19.0.0/24")
-	rillTunV6    = netip.MustParsePrefix("fdfe:dcba:9876::/48")
+	fakeIPPrefix   = netip.MustParsePrefix("198.18.0.0/15")
+	rillTunV4      = netip.MustParsePrefix("172.19.0.0/24")
+	rillTunV6      = netip.MustParsePrefix("fdfe:dcba:9876::/48")
+	mihomoFakeIPv6 = netip.MustParsePrefix("2001:2::/48")
 )
 
 func isProxyTunReservedAddr(addr netip.Addr) bool {
@@ -225,7 +226,7 @@ func isProxyTunReservedAddr(addr netip.Addr) bool {
 		return false
 	}
 	addr = addr.Unmap()
-	return fakeIPPrefix.Contains(addr) || rillTunV4.Contains(addr) || rillTunV6.Contains(addr)
+	return fakeIPPrefix.Contains(addr) || rillTunV4.Contains(addr) || rillTunV6.Contains(addr) || mihomoFakeIPv6.Contains(addr)
 }
 
 func isPublicRoutableAddr(addr netip.Addr) bool {

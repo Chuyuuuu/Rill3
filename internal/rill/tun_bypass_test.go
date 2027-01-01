@@ -22,6 +22,7 @@ func TestPublicRoutableAndFakeIPFiltering(t *testing.T) {
 		{"198.19.255.254", false, false},
 		{"172.19.0.1", false, false},
 		{"fdfe:dcba:9876::1", false, false},
+		{"2001:2::42", false, false},
 	}
 	for _, tc := range cases {
 		addr := netip.MustParseAddr(tc.ip)

@@ -283,7 +283,8 @@ func isMihomoPublicIP(addr netip.Addr) bool {
 	fakeV4 := netip.MustParsePrefix("198.18.0.0/15")
 	tunV4 := netip.MustParsePrefix("172.19.0.0/24")
 	tunV6 := netip.MustParsePrefix("fdfe:dcba:9876::/48")
-	if fakeV4.Contains(addr) || tunV4.Contains(addr) || tunV6.Contains(addr) {
+	fakeV6 := netip.MustParsePrefix("2001:2::/48")
+	if fakeV4.Contains(addr) || tunV4.Contains(addr) || tunV6.Contains(addr) || fakeV6.Contains(addr) {
 		return false
 	}
 	return true
@@ -514,9 +515,14 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 	sb.WriteString("log-level: info\n\n")
 
 	// Built-in Fake-IP DNS so TUN mode works cleanly without DNS poisoning or host :53 conflicts.
+	// Default dns.ipv6=false avoids Fake-IPv6 Happy Eyeballs racing on standalone Mihomo/FlClash
+	// (proxied domains still resolve IPv4/IPv6 freely on the remote Rill server, and top-level
+	// ipv6=true preserves literal IPv6 and Rill's dual-stack upstream lanes). Keep explicit ULA
+	// fake-ip-range6 so clients that override dns.ipv6=true (e.g. Clash Verge with global IPv6 on)
+	// stay on RFC 4193 ULA (lower RFC 6724 preference than IPv4) instead of falling back to 2001:2::/16.
 	sb.WriteString("dns:\n")
 	sb.WriteString("  enable: true\n")
-	sb.WriteString("  ipv6: true\n")
+	sb.WriteString("  ipv6: false\n")
 	sb.WriteString("  enhanced-mode: fake-ip\n")
 	sb.WriteString("  fake-ip-range: 198.18.0.1/16\n")
 	sb.WriteString("  fake-ip-range6: fdfe:dcba:9876::1/64\n")
@@ -529,6 +535,7 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 		fmt.Fprintf(&sb, "    - %q\n", dom)
 	}
 	for _, pat := range []string{
+		"*",
 		"+.lan",
 		"+.local",
 		"+.localdomain",
@@ -536,14 +543,29 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 		"+.home.arpa",
 		"+.arpa",
 		"+.test",
+		"+.example",
+		"+.invalid",
+		"+.direct",
+		"+.orb.local",
+		"+.docker.internal",
+		"+.internal",
 		"time.*.com",
 		"ntp.*.com",
 		"+.pool.ntp.org",
 		"+.msftconnecttest.com",
 		"+.msftncsi.com",
+		"+.push.apple.com",
 		"localhost.ptlogin2.qq.com",
+		"localhost.sec.qq.com",
+		"localhost.*.weixin.qq.com",
+		"+.market.xiaomi.com",
+		"Mijia Cloud",
+		"stun.*.*",
+		"stun.*.*.*",
 		"+.stun.*.*",
 		"+.stun.*.*.*",
+		"+.stun.*.*.*.*",
+		"+.stun.*.*.*.*.*",
 	} {
 		fmt.Fprintf(&sb, "    - %q\n", pat)
 	}
@@ -569,7 +591,10 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 		sb.WriteString("      - 223.5.5.5\n")
 		sb.WriteString("      - 119.29.29.29\n")
 	}
-	for _, localDom := range []string{"+.lan", "+.local", "+.localdomain", "+.localhost", "+.home.arpa", "+.test"} {
+	for _, localDom := range []string{
+		"+.lan", "+.local", "+.localdomain", "+.localhost",
+		"+.home.arpa", "+.test", "+.orb.local", "+.docker.internal", "+.internal",
+	} {
 		fmt.Fprintf(&sb, "    %q: system\n", localDom)
 	}
 
@@ -648,11 +673,17 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 		fmt.Fprintf(&sb, "  - %s\n", rule)
 	}
 
-	// 2) Loopback & LAN direct rules.
+	// 2) Drop non-DNS probes targeting the TUN gateway itself (e.g. WebRTC ICE), and keep LAN direct.
 	sb.WriteString("  # Local & LAN direct\n")
 	for _, r := range []string{
+		"AND,((IP-CIDR,198.18.0.1/32,no-resolve),(NOT,((DST-PORT,53)))),REJECT",
+		"AND,((IP-CIDR6,fdfe:dcba:9876::1/128,no-resolve),(NOT,((DST-PORT,53)))),REJECT",
 		"DOMAIN-SUFFIX,local,DIRECT",
 		"DOMAIN-SUFFIX,lan,DIRECT",
+		"DOMAIN-SUFFIX,orb.local,DIRECT",
+		"DOMAIN-SUFFIX,docker.internal,DIRECT",
+		"DOMAIN-SUFFIX,internal,DIRECT",
+		"DOMAIN-SUFFIX,test,DIRECT",
 		"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
 		"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
 		"IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
@@ -665,27 +696,63 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 		fmt.Fprintf(&sb, "  - %s\n", r)
 	}
 
-	// 3) Built-in direct routing rules.
+	// 3) Built-in domestic direct routing rules (matched before QUIC rejection and GeoIP).
 	sb.WriteString("  # Direct routing rules\n")
 	for _, dom := range []string{
-		"cn", "baidu.com", "qq.com", "weixin.qq.com", "wechat.com",
-		"taobao.com", "tmall.com", "jd.com", "alipay.com", "bilibili.com",
-		"zhihu.com", "douyin.com", "bytedance.com", "weibo.com", "163.com",
-		"126.com", "mi.com", "huawei.com", "aliyun.com", "tencent.com",
-		"meituan.com", "pinduoduo.com", "xiaohongshu.com", "douban.com",
+		"cn", "baidu.com", "bdstatic.com", "bdimg.com",
+		"qq.com", "gtimg.com", "qpic.cn", "weixin.qq.com", "wechat.com",
+		"taobao.com", "tmall.com", "alicdn.com", "alipay.com", "alipayobjects.com", "aliyun.com", "aliyuncs.com",
+		"jd.com", "360buyimg.com",
+		"bilibili.com", "hdslb.com", "bilivideo.com",
+		"zhihu.com", "zhimg.com",
+		"douyin.com", "douyincdn.com", "douyinpic.com", "bytedance.com", "byteimg.com",
+		"weibo.com", "163.com", "126.com", "126.net", "netease.com",
+		"mi.com", "xiaomi.com", "mi-img.com", "huawei.com",
+		"tencent.com", "meituan.com", "pinduoduo.com",
+		"xiaohongshu.com", "xhscdn.com", "douban.com",
+		"kuaishou.com", "iqiyi.com", "youku.com", "dingtalk.com",
 		"csdn.net", "gitee.com",
 	} {
 		fmt.Fprintf(&sb, "  - DOMAIN-SUFFIX,%s,DIRECT\n", dom)
 	}
+
+	// 4) Reject non-domestic HTTP/3 QUIC (UDP/443) BEFORE overseas proxy rules and GEOIP,CN so
+	// browsers cleanly fall back to HTTP/2 TCP instead of suffering QUIC-over-tunnel stalls or
+	// hung UDP/443 packets to China-GGC Google edge IPs (e.g. fonts.gstatic.com -> 211.95.34.x).
+	sb.WriteString("  # Avoid proxied/blackholed QUIC UDP/443 stalls (LAN & major CN sites already matched DIRECT above)\n")
+	sb.WriteString("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n")
+
+	// 5) Explicit overseas proxy rules BEFORE GEOIP,CN: prevents China DoH from misrouting
+	// China-GGC Google domains (gstatic/googleapis/recaptcha/gvt/doubleclick/etc.) to DIRECT
+	// and avoids blocking every uncached overseas domain on a local DoH round-trip.
+	sb.WriteString("  # Overseas proxy rules (skip local DoH & prevent CN-GGC misrouting)\n")
+	for _, dom := range []string{
+		"google", "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "googlevideo.com",
+		"youtube.com", "youtu.be", "ytimg.com", "ggpht.com",
+		"gvt1.com", "gvt2.com", "gvt3.com",
+		"recaptcha.net", "doubleclick.net", "googlesyndication.com", "googletagmanager.com",
+		"google-analytics.com", "2mdn.net", "gmail.com", "android.com", "chromium.org",
+		"github.com", "githubusercontent.com", "githubassets.com",
+		"openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+		"claude.ai", "anthropic.com",
+		"x.com", "twitter.com", "twimg.com", "t.co",
+		"telegram.org", "t.me",
+		"discord.com", "discordapp.com", "discordapp.net",
+		"reddit.com", "redd.it",
+		"wikipedia.org", "wikimedia.org",
+		"facebook.com", "fbcdn.net", "instagram.com", "whatsapp.com",
+		"netflix.com", "nflxvideo.net", "spotify.com", "twitch.tv",
+		"cloudflare.com", "speedtest.net", "ooklaserver.net",
+		"jsdelivr.net", "npmjs.org", "pypi.org",
+	} {
+		fmt.Fprintf(&sb, "  - DOMAIN-SUFFIX,%s,节点选择\n", dom)
+	}
+
+	// 6) Fallback GeoIP direct rules for remaining domestic traffic.
 	sb.WriteString("  - GEOIP,LAN,DIRECT,no-resolve\n")
 	sb.WriteString("  - GEOIP,CN,DIRECT\n")
 
-	// 4) Reject proxied HTTP/3 QUIC (UDP/443) so browsers cleanly fall back to HTTP/2 TCP
-	// instead of suffering QUIC-over-tunnel double congestion control and datagram MTU drops.
-	sb.WriteString("  # Avoid proxied QUIC-over-tunnel stalls (domestic/LAN UDP 443 already matched DIRECT above)\n")
-	sb.WriteString("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n")
-
-	// 5) Default routed traffic through Rill.
+	// 7) Default routed traffic through Rill.
 	sb.WriteString("  # Default proxy traffic via Rill\n")
 	sb.WriteString("  - MATCH,节点选择\n")
 
