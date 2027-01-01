@@ -3,11 +3,18 @@
 package gui
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+)
+
+const (
+	macNetworkSetupQueryTimeout = 3 * time.Second
+	macNetworkSetupApplyTimeout = 5 * time.Second
 )
 
 var (
@@ -15,8 +22,20 @@ var (
 	macProxyServices []string
 )
 
+func runNetworkSetupOutput(timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "networksetup", args...).Output()
+}
+
+func runNetworkSetup(timeout time.Duration, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "networksetup", args...).Run()
+}
+
 func activeMacNetworkServices() []string {
-	out, err := exec.Command("networksetup", "-listallnetworkservices").Output()
+	out, err := runNetworkSetupOutput(macNetworkSetupQueryTimeout, "-listallnetworkservices")
 	if err != nil {
 		return []string{"Wi-Fi"}
 	}
@@ -30,7 +49,7 @@ func activeMacNetworkServices() []string {
 		if strings.Contains(lower, "wi-fi") || strings.Contains(lower, "ethernet") || strings.Contains(lower, "lan") || strings.Contains(lower, "thunderbolt") {
 			fallback = append(fallback, svc)
 		}
-		info, ierr := exec.Command("networksetup", "-getinfo", svc).Output()
+		info, ierr := runNetworkSetupOutput(macNetworkSetupQueryTimeout, "-getinfo", svc)
 		if ierr == nil {
 			txt := string(info)
 			if strings.Contains(txt, "IP address:") && !strings.Contains(txt, "IP address: none") {
@@ -67,7 +86,7 @@ func enableSystemProxy(host string, port int) error {
 		}
 		ok := true
 		for _, args := range cmds {
-			if err := exec.Command("networksetup", args...).Run(); err != nil {
+			if err := runNetworkSetup(macNetworkSetupApplyTimeout, args...); err != nil {
 				lastErr = err
 				ok = false
 				break
@@ -99,7 +118,7 @@ func disableSystemProxy() error {
 	var lastErr error
 	for _, svc := range services {
 		for _, flag := range []string{"-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"} {
-			if err := exec.Command("networksetup", flag, svc, "off").Run(); err != nil {
+			if err := runNetworkSetup(macNetworkSetupApplyTimeout, flag, svc, "off"); err != nil {
 				lastErr = err
 			}
 		}

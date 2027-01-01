@@ -139,7 +139,8 @@ type AppSettings struct {
 }
 
 type AppManager struct {
-	mu            sync.Mutex
+	opMu          sync.Mutex // serializes connect/disconnect/sysproxy/mihomo lifecycle I/O (outer lock)
+	mu            sync.Mutex // protects in-memory state only; never held across subprocess/network I/O
 	configPath    string
 	bundle        rill.ClientBundle
 	settings      AppSettings
@@ -674,14 +675,58 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 	return rn, nil
 }
 
-func (m *AppManager) stopAllLocked(clearSysProxy bool) {
-	if clearSysProxy && m.sysProxyOn {
-		if err := disableSystemProxy(); err != nil {
-			log.Printf("disable system proxy warning: %v", err)
+type trayStateSnapshot struct {
+	Connected  bool
+	SysProxyOn bool
+	ActiveNode string
+	Addr       string
+	Mode       string
+}
+
+func (m *AppManager) traySnapshot() trayStateSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	addr := m.settings.Listen
+	if r, ok := m.runners[m.bundle.Active]; ok && r.listen != "" {
+		addr = r.listen
+	} else {
+		for _, r := range m.runners {
+			if r.listen != "" {
+				addr = r.listen
+				break
+			}
 		}
+	}
+	if addr == "" {
+		addr = "127.0.0.1:18780"
+	}
+	return trayStateSnapshot{
+		Connected:  m.connected,
+		SysProxyOn: m.sysProxyOn,
+		ActiveNode: m.bundle.Active,
+		Addr:       addr,
+		Mode:       m.settings.Mode,
+	}
+}
+
+type detachedRunners struct {
+	runners         map[string]*runningNode
+	disableSysProxy bool
+	traffic         *trafficStore
+	recordedAt      time.Time
+}
+
+func (m *AppManager) detachRunnersLocked(clearSysProxy bool) detachedRunners {
+	now := time.Now()
+	dr := detachedRunners{
+		runners:         m.runners,
+		disableSysProxy: clearSysProxy && m.sysProxyOn,
+		traffic:         m.traffic,
+		recordedAt:      now,
+	}
+	if dr.disableSysProxy {
 		m.sysProxyOn = false
 	}
-	now := time.Now()
 	for name, r := range m.runners {
 		if m.traffic != nil {
 			snap := r.cli.Snapshot()
@@ -696,12 +741,6 @@ func (m *AppManager) stopAllLocked(clearSysProxy bool) {
 				m.traffic.Record(now, name, nRx, nTx)
 			}
 		}
-		_ = r.ln.Close()
-		r.cli.Close()
-		log.Printf("[%s] disconnected (%s)", name, r.listen)
-	}
-	if m.traffic != nil {
-		_ = m.traffic.SaveIfDirty(now)
 	}
 	m.runners = make(map[string]*runningNode)
 	m.connected = false
@@ -709,9 +748,44 @@ func (m *AppManager) stopAllLocked(clearSysProxy bool) {
 	m.lastRxBytes = 0
 	m.downMbps = 0
 	m.upMbps = 0
+	return dr
+}
+
+func closeDetachedRunners(dr detachedRunners) {
+	if dr.disableSysProxy {
+		if err := disableSystemProxy(); err != nil {
+			log.Printf("disable system proxy warning: %v", err)
+		}
+	}
+	for name, r := range dr.runners {
+		_ = r.ln.Close()
+		r.cli.Close()
+		log.Printf("[%s] disconnected (%s)", name, r.listen)
+	}
+	if dr.traffic != nil && len(dr.runners) > 0 {
+		_ = dr.traffic.SaveIfDirty(dr.recordedAt)
+	}
 }
 
 func (m *AppManager) Connect(nodeName, mode string) error {
+	m.opMu.Lock()
+	err := m.connectOp(nodeName, mode)
+	m.opMu.Unlock()
+	m.notifyChange()
+	return err
+}
+
+// connectOp runs the connect lifecycle with m.opMu already held, performing all
+// listener teardown, socket binding, and system proxy updates outside m.mu so
+// UI rendering and tray queries never block.
+func (m *AppManager) connectOp(nodeName, mode string) error {
+	type startTarget struct {
+		name      string
+		cfg       rill.ClientConfig
+		listen    string
+		effIfaces []string
+	}
+
 	m.mu.Lock()
 	if len(m.bundle.Nodes) == 0 {
 		m.mu.Unlock()
@@ -733,64 +807,94 @@ func (m *AppManager) Connect(nodeName, mode string) error {
 	}
 
 	wasSysProxy := m.sysProxyOn
-	m.stopAllLocked(false)
-
-	if m.settings.Mode == "all" {
+	settings := m.settings
+	var targets []startTarget
+	if settings.Mode == "all" {
 		names := sortedNames(m.bundle.Nodes)
 		listenMap := resolveNodeListenMap(m.bundle.Nodes)
+		targets = make([]startTarget, 0, len(names))
 		for _, name := range names {
 			cfg := m.bundle.Nodes[name]
-			listen := listenMap[name]
-			effIfaces := resolveEffectiveInterfaces(cfg, m.settings)
-			rn, err := m.startRunner(name, cfg, listen, m.settings.AllowLAN, m.settings.SocksOnly, effIfaces)
-			if err != nil {
-				m.stopAllLocked(true)
-				m.mu.Unlock()
-				return err
-			}
-			m.runners[name] = rn
+			targets = append(targets, startTarget{
+				name:      name,
+				cfg:       cfg,
+				listen:    listenMap[name],
+				effIfaces: resolveEffectiveInterfaces(cfg, settings),
+			})
 		}
 	} else {
 		name := m.bundle.Active
 		cfg := m.bundle.Nodes[name]
-		listen := m.settings.Listen
+		listen := settings.Listen
 		if listen == "" {
 			listen = cfg.Listen
 		}
 		if listen == "" {
 			listen = "127.0.0.1:18780"
 		}
-		effIfaces := resolveEffectiveInterfaces(cfg, m.settings)
-		rn, err := m.startRunner(name, cfg, listen, m.settings.AllowLAN, m.settings.SocksOnly, effIfaces)
-		if err != nil {
-			m.stopAllLocked(true)
-			m.mu.Unlock()
-			return err
-		}
-		m.runners[name] = rn
+		targets = []startTarget{{
+			name:      name,
+			cfg:       cfg,
+			listen:    listen,
+			effIfaces: resolveEffectiveInterfaces(cfg, settings),
+		}}
 	}
 
-	m.connected = true
-	if wasSysProxy {
-		if host, port, ok := m.activeProxyHostPortLocked(); ok {
-			if err := enableSystemProxy(host, port); err != nil {
-				m.sysProxyOn = false
-				m.sysProxyErr = err.Error()
-			} else {
-				m.sysProxyOn = true
-				m.sysProxyErr = ""
-			}
-		}
-	}
+	detached := m.detachRunnersLocked(false)
 	m.mu.Unlock()
-	m.notifyChange()
+
+	closeDetachedRunners(detached)
+
+	started := make(map[string]*runningNode, len(targets))
+	for _, tgt := range targets {
+		rn, err := m.startRunner(tgt.name, tgt.cfg, tgt.listen, settings.AllowLAN, settings.SocksOnly, tgt.effIfaces)
+		if err != nil {
+			for name, r := range started {
+				_ = r.ln.Close()
+				r.cli.Close()
+				log.Printf("[%s] disconnected (%s)", name, r.listen)
+			}
+			if wasSysProxy {
+				if derr := disableSystemProxy(); derr != nil {
+					log.Printf("disable system proxy warning: %v", derr)
+				}
+				m.mu.Lock()
+				m.sysProxyOn = false
+				m.mu.Unlock()
+			}
+			return err
+		}
+		started[tgt.name] = rn
+	}
+
+	m.mu.Lock()
+	m.runners = started
+	m.connected = true
+	host, port, hasProxy := m.activeProxyHostPortLocked()
+	m.mu.Unlock()
+
+	if wasSysProxy && hasProxy {
+		spErr := enableSystemProxy(host, port)
+		m.mu.Lock()
+		if spErr != nil {
+			m.sysProxyOn = false
+			m.sysProxyErr = spErr.Error()
+		} else {
+			m.sysProxyOn = true
+			m.sysProxyErr = ""
+		}
+		m.mu.Unlock()
+	}
 	return nil
 }
 
 func (m *AppManager) Disconnect() {
+	m.opMu.Lock()
 	m.mu.Lock()
-	m.stopAllLocked(true)
+	detached := m.detachRunnersLocked(true)
 	m.mu.Unlock()
+	closeDetachedRunners(detached)
+	m.opMu.Unlock()
 	m.notifyChange()
 }
 
@@ -811,13 +915,15 @@ func (m *AppManager) SelectNode(name string) error {
 		return m.Connect(name, "single")
 	}
 	if wasConn && mode == "all" {
+		m.opMu.Lock()
 		m.mu.Lock()
-		if m.sysProxyOn {
-			if host, port, ok := m.activeProxyHostPortLocked(); ok {
-				_ = enableSystemProxy(host, port)
-			}
-		}
+		sysOn := m.sysProxyOn
+		host, port, hasProxy := m.activeProxyHostPortLocked()
 		m.mu.Unlock()
+		if sysOn && hasProxy {
+			_ = enableSystemProxy(host, port)
+		}
+		m.opMu.Unlock()
 	}
 	m.notifyChange()
 	return nil
@@ -862,9 +968,11 @@ func (m *AppManager) SaveNode(oldName, name string, cfg rill.ClientConfig) error
 }
 
 func (m *AppManager) DeleteNode(name string) error {
+	m.opMu.Lock()
 	m.mu.Lock()
+	var detached detachedRunners
 	if _, running := m.runners[name]; running {
-		m.stopAllLocked(true)
+		detached = m.detachRunnersLocked(true)
 	}
 	delete(m.bundle.Nodes, name)
 	delete(m.probes, name)
@@ -878,6 +986,9 @@ func (m *AppManager) DeleteNode(name string) error {
 	}
 	err := m.saveLocked()
 	m.mu.Unlock()
+
+	closeDetachedRunners(detached)
+	m.opMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -953,44 +1064,54 @@ func splitProxyHostPort(addr string) (string, int, bool) {
 }
 
 func (m *AppManager) SetSystemProxy(enable bool) error {
-	m.mu.Lock()
+	m.opMu.Lock()
 	if !enable {
 		err := disableSystemProxy()
+		m.mu.Lock()
 		m.sysProxyOn = false
 		if err != nil {
 			m.sysProxyErr = err.Error()
-			m.mu.Unlock()
-			m.notifyChange()
-			return err
+		} else {
+			m.sysProxyErr = ""
 		}
-		m.sysProxyErr = ""
-		log.Printf("system proxy disabled")
 		m.mu.Unlock()
-		m.notifyChange()
-		return nil
-	}
-	if !m.connected {
-		m.mu.Unlock()
-		return fmt.Errorf("请先连接代理节点再开启系统代理")
-	}
-	host, port, ok := m.activeProxyHostPortLocked()
-	if !ok {
-		m.mu.Unlock()
-		return fmt.Errorf("无法获取当前本地代理端口")
-	}
-	if err := enableSystemProxy(host, port); err != nil {
-		m.sysProxyOn = false
-		m.sysProxyErr = err.Error()
-		m.mu.Unlock()
+		m.opMu.Unlock()
+		if err == nil {
+			log.Printf("system proxy disabled")
+		}
 		m.notifyChange()
 		return err
 	}
-	m.sysProxyOn = true
-	m.sysProxyErr = ""
-	log.Printf("system proxy enabled -> %s:%d (%s)", host, port, systemProxyPlatformNote())
+
+	m.mu.Lock()
+	if !m.connected {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		return fmt.Errorf("请先连接代理节点再开启系统代理")
+	}
+	host, port, ok := m.activeProxyHostPortLocked()
 	m.mu.Unlock()
+	if !ok {
+		m.opMu.Unlock()
+		return fmt.Errorf("无法获取当前本地代理端口")
+	}
+
+	err := enableSystemProxy(host, port)
+	m.mu.Lock()
+	if err != nil {
+		m.sysProxyOn = false
+		m.sysProxyErr = err.Error()
+	} else {
+		m.sysProxyOn = true
+		m.sysProxyErr = ""
+	}
+	m.mu.Unlock()
+	m.opMu.Unlock()
+	if err == nil {
+		log.Printf("system proxy enabled -> %s:%d (%s)", host, port, systemProxyPlatformNote())
+	}
 	m.notifyChange()
-	return nil
+	return err
 }
 
 func (m *AppManager) ProbeNode(name string) probeResult {

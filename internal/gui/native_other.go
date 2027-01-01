@@ -10,6 +10,14 @@ func ensureSingleInstance() bool { return false }
 
 func hasNativeTray() bool { return false }
 
+func setNativeSilentStartup(_ bool) {}
+
+func prepareNativeWindowShow() {}
+
+func isNativeWindowDrawable() bool { return true }
+
+func setNativeWindowVisibleCallback(_ func()) {}
+
 func handleNativeViewEvent(_ app.ViewEvent) {}
 
 func showNativeWindow() {}

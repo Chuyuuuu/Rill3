@@ -15,6 +15,9 @@ void macSetupTray(void);
 void macUpdateTray(int connected, int sysProxyOn, const char *nodeC, const char *addrC);
 void macRemoveTray(void);
 void macShowWindow(void);
+void macPrepareShowWindow(void);
+void macSetSilentStartup(int silent);
+int  macIsWindowDrawable(void);
 void macCopyString(const char *s);
 char *macPickJSONFile(const char *initDirC);
 */
@@ -28,10 +31,13 @@ import (
 )
 
 var (
-	macTrayMu   sync.Mutex
-	macTrayMgr  *AppManager
-	macTrayShow func()
-	macTrayQuit func()
+	macTrayMu         sync.Mutex
+	macTrayMgr        *AppManager
+	macTrayShow       func()
+	macTrayQuit       func()
+	macTrayInvalidate func()
+	macLastTrayValid  bool
+	macLastTraySnap   trayStateSnapshot
 )
 
 func registerDesktopIntegration(_ []byte) {}
@@ -39,6 +45,28 @@ func registerDesktopIntegration(_ []byte) {}
 func ensureSingleInstance() bool { return false }
 
 func hasNativeTray() bool { return true }
+
+func setNativeSilentStartup(silent bool) {
+	if silent {
+		C.macSetSilentStartup(1)
+	} else {
+		C.macSetSilentStartup(0)
+	}
+}
+
+func prepareNativeWindowShow() {
+	C.macPrepareShowWindow()
+}
+
+func isNativeWindowDrawable() bool {
+	return C.macIsWindowDrawable() != 0
+}
+
+func setNativeWindowVisibleCallback(fn func()) {
+	macTrayMu.Lock()
+	macTrayInvalidate = fn
+	macTrayMu.Unlock()
+}
 
 func handleNativeViewEvent(ev app.ViewEvent) {
 	if ae, ok := ev.(app.AppKitViewEvent); ok {
@@ -61,6 +89,7 @@ func startNativeTray(mgr *AppManager, onShow func(), onQuit func()) {
 	macTrayMgr = mgr
 	macTrayShow = onShow
 	macTrayQuit = onQuit
+	macLastTrayValid = false
 	macTrayMu.Unlock()
 	C.macSetupTray()
 	notifyNativeTrayState(mgr)
@@ -70,31 +99,49 @@ func notifyNativeTrayState(mgr *AppManager) {
 	if mgr == nil {
 		return
 	}
-	st := mgr.BuildState()
-	cNode := C.CString(st.ActiveNode)
+	snap := mgr.traySnapshot()
+
+	// Deduplicate in Go before touching cgo or dispatch_get_main_queue() so
+	// 1 Hz traffic sampling never floods the AppKit main RunLoop in background.
+	macTrayMu.Lock()
+	if macLastTrayValid && macLastTraySnap == snap {
+		macTrayMu.Unlock()
+		return
+	}
+	macLastTraySnap = snap
+	macLastTrayValid = true
+	macTrayMu.Unlock()
+
+	cNode := C.CString(snap.ActiveNode)
 	defer C.free(unsafe.Pointer(cNode))
-	addr := st.ActiveListen
-	if addr == "" {
-		addr = st.Settings.Listen
-	}
-	if addr == "" {
-		addr = "127.0.0.1:18780"
-	}
-	cAddr := C.CString(addr)
+	cAddr := C.CString(snap.Addr)
 	defer C.free(unsafe.Pointer(cAddr))
 
 	conn, sp := C.int(0), C.int(0)
-	if st.Connected {
+	if snap.Connected {
 		conn = 1
 	}
-	if st.SysProxyOn {
+	if snap.SysProxyOn {
 		sp = 1
 	}
 	C.macUpdateTray(conn, sp, cNode, cAddr)
 }
 
 func stopNativeTray() {
+	macTrayMu.Lock()
+	macLastTrayValid = false
+	macTrayMu.Unlock()
 	C.macRemoveTray()
+}
+
+//export goMacWindowVisible
+func goMacWindowVisible() {
+	macTrayMu.Lock()
+	fn := macTrayInvalidate
+	macTrayMu.Unlock()
+	if fn != nil {
+		go fn()
+	}
 }
 
 //export goMacTrayAction
@@ -105,42 +152,38 @@ func goMacTrayAction(action C.int) {
 	quitFn := macTrayQuit
 	macTrayMu.Unlock()
 
+	// Never acquire AppManager / GUI mutexes synchronously on the AppKit main thread.
 	switch int(action) {
 	case 1:
 		if showFn != nil {
-			showFn()
+			go showFn()
 		}
 	case 2:
 		if mgr != nil {
 			go func() {
-				st := mgr.BuildState()
-				if st.Connected {
+				snap := mgr.traySnapshot()
+				if snap.Connected {
 					mgr.Disconnect()
 				} else {
-					_ = mgr.Connect(st.ActiveNode, st.Settings.Mode)
+					_ = mgr.Connect(snap.ActiveNode, snap.Mode)
 				}
 			}()
 		}
 	case 3:
 		if mgr != nil {
 			go func() {
-				st := mgr.BuildState()
-				_ = mgr.SetSystemProxy(!st.SysProxyOn)
+				snap := mgr.traySnapshot()
+				_ = mgr.SetSystemProxy(!snap.SysProxyOn)
 			}()
 		}
 	case 4:
 		if mgr != nil {
-			st := mgr.BuildState()
-			addr := st.ActiveListen
-			if addr == "" {
-				addr = st.Settings.Listen
-			}
-			if addr == "" {
-				addr = "127.0.0.1:18780"
-			}
-			cStr := C.CString(addr)
-			defer C.free(unsafe.Pointer(cStr))
-			C.macCopyString(cStr)
+			go func() {
+				snap := mgr.traySnapshot()
+				cStr := C.CString(snap.Addr)
+				defer C.free(unsafe.Pointer(cStr))
+				C.macCopyString(cStr)
+			}()
 		}
 	case 5:
 		if quitFn != nil {

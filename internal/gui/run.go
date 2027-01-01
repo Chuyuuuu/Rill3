@@ -38,13 +38,13 @@ func installCrashLog() {
 func Run() {
 	installCrashLog()
 
-	// Keep desktop client RAM under 50 MiB resident and promptly return burst
-	// sync.Pool buffers to OS (respecting explicit GOGC / GOMEMLIMIT overrides).
+	// Keep desktop client RAM bounded without GC thrashing under multipath QUIC,
+	// ML-KEM-768, MASQUE, or multi-node workloads (respecting explicit env overrides).
 	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(35)
+		debug.SetGCPercent(50)
 	}
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(48 << 20)
+		debug.SetMemoryLimit(128 << 20)
 	}
 
 	cfgPath := flag.String("c", "", "path to single/multi-node JSON config file")

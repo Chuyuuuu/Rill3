@@ -71,11 +71,13 @@ type nodeRowWidgets struct {
 }
 
 type guiApp struct {
-	mgr    *AppManager
-	winMu  sync.Mutex
-	win    *app.Window
-	winRun bool
-	th     *material.Theme
+	mgr          *AppManager
+	winMu        sync.Mutex
+	win          *app.Window
+	winRun       bool
+	winClosing   bool
+	reopenWanted bool
+	th           *material.Theme
 	dark   bool
 	pal    md3Palette
 	tab    uiTab
@@ -309,9 +311,14 @@ func runNativeGUI(mgr *AppManager, autoConnect bool, startSilent bool) {
 		ed.SingleLine = true
 	}
 
+	setNativeSilentStartup(startSilent)
+	setNativeWindowVisibleCallback(func() {
+		g.invalidateForce()
+	})
+
 	mgr.SetOnChange(func() {
 		g.invalidate()
-		go notifyNativeTrayState(mgr)
+		notifyNativeTrayState(mgr)
 	})
 	mgr.SetOnLog(func() {
 		g.invalidate()
@@ -416,6 +423,13 @@ func (g *guiApp) runUpdateCheck(manual bool) {
 }
 
 func (g *guiApp) invalidate() {
+	if !isNativeWindowDrawable() {
+		return
+	}
+	g.invalidateForce()
+}
+
+func (g *guiApp) invalidateForce() {
 	g.winMu.Lock()
 	w := g.win
 	g.winMu.Unlock()
@@ -428,11 +442,18 @@ func (g *guiApp) ensureWindow() {
 	g.scheduleAutoUpdateCheck()
 	g.winMu.Lock()
 	if g.winRun {
+		if g.winClosing {
+			g.reopenWanted = true
+		}
 		g.winMu.Unlock()
 		return
 	}
 	g.winRun = true
+	g.winClosing = false
+	g.reopenWanted = false
 	g.winMu.Unlock()
+
+	prepareNativeWindowShow()
 
 	go func() {
 		if img, err := png.Decode(bytes.NewReader(loadBundledIconPNG())); err == nil {
@@ -455,7 +476,7 @@ func (g *guiApp) ensureWindow() {
 		err := g.loop(w)
 
 		// Release GPU window, shaper, glyph caches, and OpenType font tables when
-		// closing to menu bar / system tray so background resident RAM stays <25 MiB.
+		// closing to menu bar / system tray so background resident RAM stays low.
 		g.winMu.Lock()
 		g.win = nil
 		g.th = nil
@@ -470,18 +491,27 @@ func (g *guiApp) ensureWindow() {
 		g.editorAnims = make(map[*widget.Editor]*editorFieldState)
 		g.scrollAnims = make(map[*widget.List]*scrollBarFadeState)
 		g.winRun = false
+		g.winClosing = false
+		reopen := g.reopenWanted
+		g.reopenWanted = false
 		g.cancelImportFetch()
-		if hasNativeTray() && !g.isQuitting() {
+		quitting := g.isQuitting()
+		g.winMu.Unlock()
+
+		if hasNativeTray() && !quitting && !reopen {
 			releaseAppFontCollection()
 		}
-		g.winMu.Unlock()
 
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "GUI error: %v\n", err)
 		}
-		if !hasNativeTray() || g.isQuitting() {
+		if !hasNativeTray() || quitting {
 			g.cleanup()
 			os.Exit(0)
+		}
+		if reopen {
+			g.ensureWindow()
+			return
 		}
 		go func() {
 			runtime.GC()
@@ -498,13 +528,19 @@ func (g *guiApp) ensureWindow() {
 func (g *guiApp) showWindow() {
 	g.winMu.Lock()
 	running := g.winRun
+	closing := g.winClosing
+	if running && closing {
+		g.reopenWanted = true
+	}
 	g.winMu.Unlock()
 	if !running {
 		g.ensureWindow()
 		return
 	}
 	showNativeWindow()
-	g.invalidate()
+	if !closing {
+		g.invalidateForce()
+	}
 }
 
 func (g *guiApp) refreshAutostartCache() {
@@ -736,6 +772,9 @@ func (g *guiApp) loop(w *app.Window) error {
 		case *app.ClosingEvent:
 			// Allow OS window destruction on close so Metal/D3D11 swapchain, shaders,
 			// and CJK font tables are fully released while staying resident in tray.
+			g.winMu.Lock()
+			g.winClosing = true
+			g.winMu.Unlock()
 			_ = e
 		case app.ViewEvent:
 			handleNativeViewEvent(e)

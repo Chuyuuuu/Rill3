@@ -92,12 +92,16 @@ func (m *AppManager) startMihomoSubLocked() (string, error) {
 	return sub.addr, nil
 }
 
-func (m *AppManager) stopMihomoSubLocked() {
-	if m.mihomoSub == nil {
-		return
-	}
+func (m *AppManager) detachMihomoSubLocked() *mihomoSubServer {
 	sub := m.mihomoSub
 	m.mihomoSub = nil
+	return sub
+}
+
+func closeMihomoSub(sub *mihomoSubServer) {
+	if sub == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	_ = sub.srv.Shutdown(ctx)
@@ -106,9 +110,12 @@ func (m *AppManager) stopMihomoSubLocked() {
 }
 
 func (m *AppManager) StopMihomoSub() {
+	m.opMu.Lock()
 	m.mu.Lock()
-	m.stopMihomoSubLocked()
+	sub := m.detachMihomoSubLocked()
 	m.mu.Unlock()
+	closeMihomoSub(sub)
+	m.opMu.Unlock()
 	m.notifyChange()
 }
 
@@ -117,15 +124,18 @@ func (m *AppManager) StopMihomoSub() {
 // deterministic local SOCKS5 ports, turns off its own system proxy to prevent conflicts,
 // and exposes a local loopback YAML subscription with automatic anti-loop & CN rules.
 func (m *AppManager) SetMihomoCompanion(enable bool) error {
+	m.opMu.Lock()
 	m.mu.Lock()
 	m.settings.MihomoCompanion = enable
 	if m.settings.MihomoSubAddr == "" {
 		m.settings.MihomoSubAddr = defaultMihomoSubAddr
 	}
 	if !enable {
-		m.stopMihomoSubLocked()
+		sub := m.detachMihomoSubLocked()
 		m.savePrefsLocked()
 		m.mu.Unlock()
+		closeMihomoSub(sub)
+		m.opMu.Unlock()
 		m.notifyChange()
 		return nil
 	}
@@ -133,32 +143,41 @@ func (m *AppManager) SetMihomoCompanion(enable bool) error {
 	if len(m.bundle.Nodes) == 0 {
 		m.settings.MihomoCompanion = false
 		m.mu.Unlock()
+		m.opMu.Unlock()
 		return fmt.Errorf("尚未配置任何节点，请先导入节点后再开启 Mihomo 伴侣模式")
 	}
 
 	// Ensure Clash Verge / FlClash owns System Proxy / TUN without conflict.
-	if m.sysProxyOn {
-		_ = disableSystemProxy()
-		m.sysProxyOn = false
-	}
+	needDisableProxy := m.sysProxyOn
+	m.sysProxyOn = false
 	m.settings.Mode = "all"
 	if _, err := m.startMihomoSubLocked(); err != nil {
 		m.settings.MihomoCompanion = false
+		m.sysProxyOn = needDisableProxy
 		m.mu.Unlock()
+		m.opMu.Unlock()
 		return err
 	}
 	m.savePrefsLocked()
 	m.mu.Unlock()
 
-	if err := m.Connect("", "all"); err != nil {
+	if needDisableProxy {
+		_ = disableSystemProxy()
+	}
+
+	if err := m.connectOp("", "all"); err != nil {
 		m.mu.Lock()
-		m.stopMihomoSubLocked()
+		sub := m.detachMihomoSubLocked()
 		m.settings.MihomoCompanion = false
 		m.savePrefsLocked()
 		m.mu.Unlock()
+		closeMihomoSub(sub)
+		m.opMu.Unlock()
 		m.notifyChange()
 		return err
 	}
+	m.opMu.Unlock()
+	m.notifyChange()
 	return nil
 }
 

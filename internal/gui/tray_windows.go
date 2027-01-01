@@ -198,6 +198,14 @@ func registerDesktopIntegration(_ []byte) {}
 
 func hasNativeTray() bool { return true }
 
+func setNativeSilentStartup(_ bool) {}
+
+func prepareNativeWindowShow() {}
+
+func isNativeWindowDrawable() bool { return true }
+
+func setNativeWindowVisibleCallback(_ func()) {}
+
 func ensureSingleInstance() bool {
 	namePtr, _ := windows.UTF16PtrFromString(trayMutexName)
 	h, err := windows.CreateMutex(nil, false, namePtr)
