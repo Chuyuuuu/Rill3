@@ -342,6 +342,24 @@ func (e *AndroidEngine) UpdateMultihome(ifaces []string, bootstrapDNS string) {
 	}
 }
 
+func androidDisplayEndpoint(cfg rill.ClientConfig) string {
+	if s := strings.TrimSpace(cfg.Server); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(cfg.Reality); s != "" {
+		return s
+	}
+	for _, ent := range cfg.Entries {
+		if s := strings.TrimSpace(ent.Server); s != "" {
+			return s
+		}
+		if s := strings.TrimSpace(ent.Reality); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func (e *AndroidEngine) Connect(req connectRequest) error {
 	if err := validateNodeConfig(req.Config); err != nil {
 		return err
@@ -398,7 +416,7 @@ func (e *AndroidEngine) Connect(req connectRequest) error {
 	if hsErr != nil {
 		cli.Close()
 		msg := hsErr.Error()
-		log.Printf("handshake failed node=%q server=%s: %s", req.NodeName, req.Config.Server, msg)
+		log.Printf("handshake failed node=%q server=%s: %s", req.NodeName, androidDisplayEndpoint(req.Config), msg)
 		if strings.Contains(msg, "authentication failed") ||
 			strings.Contains(msg, "CRYPTO_ERROR") ||
 			strings.Contains(msg, "Application error 0x100") {
@@ -475,7 +493,7 @@ func (e *AndroidEngine) Connect(req connectRequest) error {
 		oldCli.Close()
 	}
 
-	log.Printf("connected node=%q server=%s mode=%s dns=%s local=%s", e.activeNode, req.Config.Server, rm, remoteDNS, listenAddr)
+	log.Printf("connected node=%q server=%s mode=%s dns=%s local=%s", e.activeNode, androidDisplayEndpoint(req.Config), rm, remoteDNS, listenAddr)
 	return nil
 }
 
@@ -617,13 +635,27 @@ func (e *AndroidEngine) ProbeNode(ctx context.Context, name string, cfg rill.Cli
 	opts.Lanes = 2
 	opts.ElasticLanes = true
 
+	e.mu.Lock()
+	bindSock := e.bindSockPath
+	dynIfaces := append([]string(nil), e.activeIfaces...)
+	e.mu.Unlock()
+	if len(opts.Interfaces) == 0 && len(dynIfaces) > 0 {
+		opts.Interfaces = dynIfaces
+	}
+
 	cli := &rill.Client{
 		Identity:    id,
 		Server:      cfg.Server,
 		Alternate:   cfg.Alternate,
 		RealityAddr: cfg.Reality,
+		Entries:     cfg.Entries,
 		TCPMode:     cfg.TCPMode,
 		Options:     opts,
+	}
+	if bindSock != "" {
+		cli.BindSocketFunc = func(iface, _ string, fd uintptr) error {
+			return androidBindSocket(bindSock, iface, fd)
+		}
 	}
 	pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()

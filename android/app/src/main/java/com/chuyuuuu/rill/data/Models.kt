@@ -40,6 +40,7 @@ data class NodeConfig(
     val tcpRail: String = "auto",
     val sni: String = "www.cloudflare.com",
     val masquePath: String = "",
+    val caFile: String = "",
     val tlsInsecure: Boolean = false,
     val noRacing: Boolean = false,
     val clientKey: String = "",
@@ -60,7 +61,9 @@ data class NodeConfig(
     val rotate: String = "",
     val interfaces: List<String> = emptyList(),
 ) {
-    fun displayEndpoint(): String = server.ifBlank { reality }.ifBlank { entries.firstOrNull()?.server.orEmpty() }
+    fun displayEndpoint(): String = server
+        .ifBlank { reality }
+        .ifBlank { entries.firstOrNull()?.let { it.server.ifBlank { it.reality } }.orEmpty() }
 
     fun toJson(): JSONObject = JSONObject().apply {
         if (server.isNotBlank()) put("server", server)
@@ -74,6 +77,7 @@ data class NodeConfig(
         if (tcpRail.isNotBlank() && tcpRail != "auto") put("tcp_rail", tcpRail)
         if (sni.isNotBlank()) put("sni", sni)
         if (masquePath.isNotBlank()) put("masque_path", masquePath)
+        if (caFile.isNotBlank()) put("ca_file", caFile)
         if (tlsInsecure) put("tls_insecure", true)
         if (noRacing) put("no_racing", true)
         if (clientKey.isNotBlank()) put("client_key", clientKey)
@@ -120,6 +124,7 @@ data class NodeConfig(
                 tcpRail = obj.optString("tcp_rail", "auto").ifBlank { "auto" },
                 sni = obj.optString("sni", "www.cloudflare.com").ifBlank { "www.cloudflare.com" },
                 masquePath = obj.optString("masque_path", ""),
+                caFile = obj.optString("ca_file", ""),
                 tlsInsecure = obj.optBoolean("tls_insecure", false),
                 noRacing = obj.optBoolean("no_racing", false),
                 clientKey = obj.optString("client_key", ""),

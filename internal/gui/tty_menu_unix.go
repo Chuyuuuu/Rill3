@@ -166,10 +166,7 @@ func runTTYMenu(mgr *AppManager) error {
 		settings := mgr.settings
 		activeServer := ""
 		if c, ok := mgr.bundle.Nodes[activeNode]; ok {
-			activeServer = c.Server
-			if activeServer == "" {
-				activeServer = c.Reality
-			}
+			activeServer = nodeDisplayEndpoint(c)
 		}
 		mgr.mu.Unlock()
 
@@ -201,6 +198,13 @@ func runTTYMenu(mgr *AppManager) error {
 			fmt.Printf("  监听地址 : %s (%s)\n", settings.Listen, protoLabel(settings.SocksOnly))
 		}
 		fmt.Printf("  运行模式 : %s\n", modeLabel(settings.Mode))
+		if settings.Multihome {
+			if len(settings.Interfaces) > 0 {
+				fmt.Printf("  多宿主   : 已启用 (%s)\n", strings.Join(settings.Interfaces, ","))
+			} else {
+				fmt.Println("  多宿主   : 已启用 (自动发现)")
+			}
+		}
 		if cfgPath != "" {
 			fmt.Printf("  配置文件 : %s (%d 个节点)\n", cfgPath, nodeCount)
 		} else {
@@ -354,10 +358,7 @@ func ttySelectNode(mgr *AppManager, readLine func(string) (string, bool)) {
 		if n == active {
 			mark = "*"
 		}
-		ep := nodes[n].Server
-		if ep == "" {
-			ep = nodes[n].Reality
-		}
+		ep := nodeDisplayEndpoint(nodes[n])
 		fmt.Printf("  [%d] %s %-14s %s\n", i+1, mark, n, ep)
 	}
 	in, ok := readLine("输入节点编号 (直接回车取消): ")
@@ -544,6 +545,33 @@ func ttyEditSettings(mgr *AppManager, readLine func(string) (string, bool)) {
 		cur.SocksOnly = true
 	} else if strings.EqualFold(socksIn, "n") {
 		cur.SocksOnly = false
+	}
+
+	mhIn, ok := readLine(fmt.Sprintf("多宿主多网卡聚合 (y/n) [当前 %v]: ", cur.Multihome))
+	if !ok {
+		return
+	}
+	if strings.EqualFold(mhIn, "y") {
+		cur.Multihome = true
+	} else if strings.EqualFold(mhIn, "n") {
+		cur.Multihome = false
+	}
+	if cur.Multihome {
+		ifCur := strings.Join(cur.Interfaces, ",")
+		if ifCur == "" {
+			ifCur = "auto"
+		}
+		ifIn, ok := readLine(fmt.Sprintf("出口网卡列表 (逗号分隔, 输 auto 清空自动发现) [当前 %s]: ", ifCur))
+		if !ok {
+			return
+		}
+		if ifIn != "" {
+			if strings.EqualFold(strings.TrimSpace(ifIn), "auto") {
+				cur.Interfaces = nil
+			} else {
+				cur.Interfaces = rill.ParseInterfaceList(ifIn)
+			}
+		}
 	}
 
 	mgr.mu.Lock()

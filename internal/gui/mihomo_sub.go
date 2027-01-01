@@ -312,6 +312,11 @@ func (m *AppManager) snapshotMihomoEntries() ([]mihomoProxyEntry, []string, erro
 		addDirectHost(cfg.Server)
 		addDirectHost(cfg.Alternate)
 		addDirectHost(cfg.Reality)
+		for _, ent := range cfg.Entries {
+			addDirectHost(ent.Server)
+			addDirectHost(ent.Alternate)
+			addDirectHost(ent.Reality)
+		}
 
 		listen := planned[name]
 		if r, ok := m.runners[name]; ok && r.listen != "" {

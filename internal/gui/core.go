@@ -420,6 +420,30 @@ func (m *AppManager) RefreshLocalInterfaces() []rill.MultihomeInterface {
 	return found
 }
 
+func nodeDisplayEndpoint(cfg rill.ClientConfig) string {
+	if s := strings.TrimSpace(cfg.Server); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(cfg.Reality); s != "" {
+		return s
+	}
+	for _, ent := range cfg.Entries {
+		if s := strings.TrimSpace(ent.Server); s != "" {
+			if len(cfg.Entries) > 1 {
+				return fmt.Sprintf("%s (+%d entries)", s, len(cfg.Entries)-1)
+			}
+			return s
+		}
+		if s := strings.TrimSpace(ent.Reality); s != "" {
+			if len(cfg.Entries) > 1 {
+				return fmt.Sprintf("%s (+%d entries)", s, len(cfg.Entries)-1)
+			}
+			return s
+		}
+	}
+	return ""
+}
+
 func resolveEffectiveInterfaces(cfg rill.ClientConfig, settings AppSettings) []string {
 	if len(cfg.Interfaces) > 0 || strings.TrimSpace(cfg.Interface) != "" {
 		return cfg.Interfaces
@@ -671,7 +695,7 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 		}
 	}()
 	log.Printf("[%s] connected on %s (server=%s cover=%s lanes=%d)",
-		name, rn.listen, cfg.Server, coverMode, cfg.Lanes)
+		name, rn.listen, nodeDisplayEndpoint(cfg), coverMode, cfg.Lanes)
 	return rn, nil
 }
 

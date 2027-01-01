@@ -32,6 +32,7 @@ class ModelsTest {
             tcpRail = "always",
             sni = "www.cloudflare.com",
             masquePath = "/api/v1/edge",
+            caFile = "/etc/ssl/custom-ca.pem",
             tlsInsecure = true,
             clientKey = "deadbeef",
             serverPub = "cafebabe",
@@ -69,6 +70,7 @@ class ModelsTest {
         assertEquals("strict", hk.stealth)
         assertEquals("bwr", hk.handshakeSplit)
         assertEquals("/api/v1/edge", hk.masquePath)
+        assertEquals("/etc/ssl/custom-ca.pem", hk.caFile)
         assertTrue(hk.tlsInsecure)
         assertEquals(2, hk.entries.size)
         assertEquals("edge2.example.com:443", hk.entries[1].server)
@@ -77,6 +79,11 @@ class ModelsTest {
         assertTrue(hk.elastic)
         assertTrue(hk.fastOpen)
         assertEquals("5m", hk.rotate)
+
+        val entriesOnly = NodeConfig(
+            entries = listOf(EntryEndpointConfig(reality = "edge-tcp.example.com:443")),
+        )
+        assertEquals("edge-tcp.example.com:443", entriesOnly.displayEndpoint())
     }
 
     @Test

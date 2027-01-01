@@ -176,7 +176,7 @@ func runClient(args []string) {
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	// Auto-discover default config when launched with no arguments, -node, or no explicit endpoint.
-	if b.configPath == "" && b.uri == "" && (setFlags["node"] || (!setFlags["server"] && !setFlags["reality"])) {
+	if b.configPath == "" && b.uri == "" && (setFlags["node"] || (!setFlags["server"] && !setFlags["reality"] && !setFlags["entries"])) {
 		if path := findDefaultConfig(); path != "" {
 			b.configPath = path
 			if !b.listNodes {
@@ -202,8 +202,12 @@ func runClient(args []string) {
 				if name == bundle.Active {
 					mark = "*"
 				}
+				serverCol := nc.Server
+				if serverCol == "" && len(nc.Entries) > 0 {
+					serverCol = fmt.Sprintf("entries(%d):%s", len(nc.Entries), nc.Entries[0].Server)
+				}
 				fmt.Printf("%s %-8s listen=%-16s server=%-22s alt=%-28s reality=%-22s cover=%s sni=%s\n",
-					mark, name, nc.Listen, nc.Server, nc.Alternate, nc.Reality, nc.Cover, nc.SNI)
+					mark, name, nc.Listen, serverCol, nc.Alternate, nc.Reality, nc.Cover, nc.SNI)
 			}
 			return
 		}
@@ -443,6 +447,12 @@ func buildClientRunner(label string, cfg rill.ClientConfig) (net.Listener, *rill
 	endpointDesc := cfg.Server
 	if cfg.Alternate != "" {
 		endpointDesc = fmt.Sprintf("dual-stack %s + %s", cfg.Server, cfg.Alternate)
+	} else if endpointDesc == "" && len(cfg.Entries) > 0 {
+		first := cfg.Entries[0].Server
+		if first == "" {
+			first = cfg.Entries[0].Reality
+		}
+		endpointDesc = fmt.Sprintf("entries(%d) %s", len(cfg.Entries), first)
 	}
 	realityDesc := ""
 	if cfg.Reality != "" {
@@ -471,8 +481,8 @@ func runExport(args []string, asJSON bool) {
 	if b.identity == "" {
 		b.identity = "."
 	}
-	if b.server == "" && b.reality == "" {
-		log.Fatal("missing -server or -reality (expected host:port)")
+	if b.server == "" && b.reality == "" && b.entries == "" {
+		log.Fatal("missing -server, -reality, or -entries (expected host:port)")
 	}
 	if b.server != "" {
 		if _, _, err := net.SplitHostPort(b.server); err != nil {

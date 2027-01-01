@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+
+	"github.com/Chuyuuuu/Rill3/internal/rill"
 )
 
 // installCrashLog configures Go's runtime crash output (unhandled panics & fatal
@@ -35,6 +37,35 @@ func installCrashLog() {
 	_ = f.Close()
 }
 
+func mergeGUIPrefs(settings AppSettings, prefs guiPrefs, explicit map[string]bool) AppSettings {
+	if !explicit["listen"] && prefs.Settings.Listen != "" {
+		settings.Listen = prefs.Settings.Listen
+	}
+	if !explicit["lan"] {
+		settings.AllowLAN = prefs.Settings.AllowLAN
+	}
+	if !explicit["socks-only"] {
+		settings.SocksOnly = prefs.Settings.SocksOnly
+	}
+	if !explicit["mode"] && (prefs.Settings.Mode == "single" || prefs.Settings.Mode == "all") {
+		settings.Mode = prefs.Settings.Mode
+	}
+	if !explicit["multihome"] {
+		settings.Multihome = prefs.Settings.Multihome
+	}
+	if !explicit["interfaces"] && len(prefs.Settings.Interfaces) > 0 {
+		settings.Interfaces = append([]string(nil), prefs.Settings.Interfaces...)
+	}
+	if !explicit["mihomo"] {
+		settings.MihomoCompanion = prefs.Settings.MihomoCompanion
+	}
+	if !explicit["mihomo-sub"] && prefs.Settings.MihomoSubAddr != "" {
+		settings.MihomoSubAddr = prefs.Settings.MihomoSubAddr
+	}
+	settings.SilentStart = prefs.Settings.SilentStart
+	return settings
+}
+
 func Run() {
 	installCrashLog()
 
@@ -53,6 +84,8 @@ func Run() {
 	socksOnly := flag.Bool("socks-only", false, "disable HTTP/HTTPS auto-detection on proxy port")
 	modeFlag := flag.String("mode", "single", "run mode: single or all")
 	nodeFlag := flag.String("node", "", "override active node name")
+	multihomeFlag := flag.Bool("multihome", false, "enable multi-NIC egress multihoming across local interfaces")
+	ifacesFlag := flag.String("interfaces", "", "comma-separated egress interfaces for multihoming (e.g. en0,en7 or auto)")
 	autoConnect := flag.Bool("connect", false, "automatically connect active node on startup")
 	silentFlag := flag.Bool("silent", false, "start silently in menu bar / system tray without showing main window")
 	mihomoFlag := flag.Bool("mihomo", false, "enable Mihomo companion mode (all nodes + local YAML subscription)")
@@ -64,35 +97,20 @@ func Run() {
 	explicit := make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
+	parsedIfaces := rill.ParseInterfaceList(*ifacesFlag)
 	prefs, hasPrefs := loadGUIPrefs()
 	settings := AppSettings{
 		Listen:          *listen,
 		AllowLAN:        *allowLAN,
 		SocksOnly:       *socksOnly,
 		Mode:            *modeFlag,
+		Multihome:       *multihomeFlag || len(parsedIfaces) > 0,
+		Interfaces:      parsedIfaces,
 		MihomoCompanion: *mihomoFlag,
 		MihomoSubAddr:   *mihomoSubFlag,
 	}
 	if hasPrefs {
-		if !explicit["listen"] && prefs.Settings.Listen != "" {
-			settings.Listen = prefs.Settings.Listen
-		}
-		if !explicit["lan"] {
-			settings.AllowLAN = prefs.Settings.AllowLAN
-		}
-		if !explicit["socks-only"] {
-			settings.SocksOnly = prefs.Settings.SocksOnly
-		}
-		if !explicit["mode"] && (prefs.Settings.Mode == "single" || prefs.Settings.Mode == "all") {
-			settings.Mode = prefs.Settings.Mode
-		}
-		if !explicit["mihomo"] {
-			settings.MihomoCompanion = prefs.Settings.MihomoCompanion
-		}
-		if !explicit["mihomo-sub"] && prefs.Settings.MihomoSubAddr != "" {
-			settings.MihomoSubAddr = prefs.Settings.MihomoSubAddr
-		}
-		settings.SilentStart = prefs.Settings.SilentStart
+		settings = mergeGUIPrefs(settings, prefs, explicit)
 	}
 	if settings.Mode != "single" && settings.Mode != "all" {
 		settings.Mode = "single"

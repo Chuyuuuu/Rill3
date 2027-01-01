@@ -690,4 +690,31 @@ func TestDesktopMultihomeSettingsAndMultiEntrySave(t *testing.T) {
 	if !ok || !prefs.Settings.Multihome || len(prefs.Settings.Interfaces) != 2 || prefs.Settings.Interfaces[1] != "wlan0" {
 		t.Fatalf("multihome prefs not persisted: ok=%v prefs=%+v", ok, prefs)
 	}
+
+	// Verify startup prefs restore Multihome & Interfaces unless overridden by explicit CLI flags.
+	restored := mergeGUIPrefs(AppSettings{Listen: "127.0.0.1:18780", Mode: "single"}, prefs, map[string]bool{})
+	if !restored.Multihome || len(restored.Interfaces) != 2 || restored.Interfaces[0] != "eth0" || restored.Interfaces[1] != "wlan0" {
+		t.Fatalf("mergeGUIPrefs did not restore multihome prefs: %+v", restored)
+	}
+	overridden := mergeGUIPrefs(AppSettings{Multihome: false, Interfaces: []string{"en0"}}, prefs, map[string]bool{"multihome": true, "interfaces": true})
+	if overridden.Multihome || len(overridden.Interfaces) != 1 || overridden.Interfaces[0] != "en0" {
+		t.Fatalf("mergeGUIPrefs clobbered explicit flags: %+v", overridden)
+	}
+
+	// Verify multi-entry endpoint display fallback and Mihomo anti-loop DIRECT rules.
+	if ep := nodeDisplayEndpoint(cfg); !strings.Contains(ep, "edge1.example.com:443") || !strings.Contains(ep, "+1 entries") {
+		t.Fatalf("unexpected nodeDisplayEndpoint: %q", ep)
+	}
+	yamlText, err := mgr.BuildMihomoSubscriptionYAML()
+	if err != nil {
+		t.Fatalf("BuildMihomoSubscriptionYAML: %v", err)
+	}
+	for _, want := range []string{
+		"DOMAIN,edge1.example.com,DIRECT",
+		"DOMAIN,edge2.example.com,DIRECT",
+	} {
+		if !strings.Contains(yamlText, want) {
+			t.Errorf("Mihomo subscription YAML missing multi-entry DIRECT rule %q", want)
+		}
+	}
 }

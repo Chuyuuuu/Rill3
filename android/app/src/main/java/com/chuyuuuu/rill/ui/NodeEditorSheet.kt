@@ -45,7 +45,6 @@ fun NodeEditorDialog(
     onDismiss: () -> Unit,
     onSave: (oldName: String?, newName: String, config: NodeConfig) -> Unit,
 ) {
-    val isNew = initialConfig == null
     val base = initialConfig ?: NodeConfig(cover = "reality", elastic = true)
     var name by remember { mutableStateOf(oldName.orEmpty()) }
     var server by remember { mutableStateOf(base.server) }
@@ -212,7 +211,7 @@ fun NodeEditorDialog(
                     EditorField("自定义 cover", cover, { cover = it }, "reality / masque / upgen / quic")
 
                     Text(
-                        text = "首包防指纹拆分 (handshake_split)",
+                        text = "首包多路径拆分 (handshake_split)",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -275,6 +274,7 @@ fun NodeEditorDialog(
                         tcpRail = tcpRail.trim().ifBlank { "auto" },
                         sni = sni.trim().ifBlank { "www.cloudflare.com" },
                         masquePath = masquePath.trim(),
+                        caFile = base.caFile,
                         tlsInsecure = tlsInsecure,
                         noRacing = noRacing,
                         clientKey = clientKey.trim(),
@@ -286,7 +286,7 @@ fun NodeEditorDialog(
                         maxMbps = maxMbps.toDoubleOrNull() ?: 0.0,
                         targetMbps = targetMbps.toDoubleOrNull() ?: 0.0,
                         cipher = cipher.trim().ifBlank { "auto" },
-                        cover = cover.trim().ifBlank { if (isNew) "reality" else "quic" },
+                        cover = cover.trim().ifBlank { "reality" },
                         stealth = stealth.trim().ifBlank { "standard" },
                         handshakeSplit = handshakeSplit.trim().ifBlank { "auto" },
                         elastic = elastic,

@@ -112,6 +112,12 @@ func buildDaemonArgs(cfgPath, activeNode string, settings AppSettings) []string 
 	if settings.SocksOnly {
 		args = append(args, "-socks-only")
 	}
+	if settings.Multihome {
+		args = append(args, "-multihome")
+	}
+	if len(settings.Interfaces) > 0 {
+		args = append(args, "-interfaces", strings.Join(settings.Interfaces, ","))
+	}
 	if settings.MihomoCompanion {
 		args = append(args, "-mihomo")
 		if settings.MihomoSubAddr != "" {
