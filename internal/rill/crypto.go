@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"math/big"
 	randv2 "math/rand/v2"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -616,9 +617,49 @@ type SessionCrypto struct {
 	rxAEAD     [2]cipher.AEAD
 	rxHasPhase [2]bool
 
-	pqMu      sync.Mutex
-	pqDone    bool
-	pqReplyCT []byte // Cached encrypted ML-KEM ciphertext on server for idempotent UDP retries
+	pqMu          sync.Mutex
+	pqDone        bool
+	pqPeer        netip.AddrPort // Original ClientHello / PQ peer; retries MUST match this exact AddrPort
+	pqDoneAt      time.Time      // Timestamp when PQ upgrade completed (bounds retry grace window)
+	pqEKHash      [32]byte       // SHA-256 of accepted ML-KEM-768 EK (retries MUST carry same EK)
+	pqSeenSalts   [8]uint32      // Reject exact byte-for-byte nonceSalt replays even from same peer
+	pqSeenCount   int
+	pqRetries     int
+	pqReplyCT     []byte         // Cached encrypted ML-KEM ciphertext on server for bounded same-peer UDP retries
+	pqReplyActive atomic.Bool    // Fast lock-free flag cleared once first PQ-upgraded data packet arrives
+}
+
+const (
+	upgenPQRetryWindow = 10 * time.Second
+	upgenPQMaxRetries  = 4
+)
+
+// SetPQExpectedPeer binds the expected UPGen-UDP PQ upgrade peer to the ClientHello source.
+func (sc *SessionCrypto) SetPQExpectedPeer(from netip.AddrPort) {
+	if sc == nil || !from.IsValid() {
+		return
+	}
+	norm := netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+	sc.pqMu.Lock()
+	if !sc.pqPeer.IsValid() {
+		sc.pqPeer = norm
+	}
+	sc.pqMu.Unlock()
+}
+
+// ConfirmPQDataReceived immediately clears the cached UPGen-UDP PQServerCT reply once the
+// client proves it completed UpgradePQ by transmitting a valid PQ-encrypted data packet.
+func (sc *SessionCrypto) ConfirmPQDataReceived() {
+	if sc == nil || !sc.pqReplyActive.Load() {
+		return
+	}
+	sc.pqMu.Lock()
+	if len(sc.pqReplyCT) > 0 {
+		clear(sc.pqReplyCT)
+		sc.pqReplyCT = nil
+	}
+	sc.pqReplyActive.Store(false)
+	sc.pqMu.Unlock()
 }
 
 func NewSessionCrypto(id *Identity, server bool, cipherID byte, sessionID uint64, sharedSecret []byte, salt [12]byte) (*SessionCrypto, error) {

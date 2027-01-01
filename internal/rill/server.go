@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -75,6 +76,8 @@ type Server struct {
 	tcpGate        *tcpRealityGate
 	quicListeners  []*quic.Listener
 	quicTransports []*quic.Transport
+	upgenDrainOnce sync.Once
+	upgenDrainSem  chan struct{}
 }
 
 func (s *Server) effectiveRealityDest() string {
@@ -390,7 +393,7 @@ func (s *Server) Close() {
 func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from netip.AddrPort) {
 	peers := s.peerRegistry().Peers()
 
-	// 0. Hot-path O(1) UPGen data packets (per-peer ObfsKey-derived prefix + tag-masked header).
+	// 0. Hot-path O(1) UPGen data & PQ upgrade packets (per-peer ObfsKey-derived DataPrefix + tag-masked header).
 	if s.Options.Cover == CoverUPGen {
 		for _, pe := range peers {
 			if pe == nil || pe.ID == nil {
@@ -401,6 +404,19 @@ func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from n
 					b := v.(laneBinding)
 					b.session.HandleDataDatagramCovered(b.lane, CoverUPGen, pkt, nil, from)
 					return
+				}
+			}
+		}
+		if len(pkt) >= 1200 {
+			var pqHdr [WireHeaderLen]byte
+			for _, pe := range peers {
+				if pe == nil || pe.ID == nil {
+					continue
+				}
+				if pe.ID.UnmaskUPGenPQHeader(pkt, &pqHdr) && pqHdr[8]&0xF0 == PktTypePQClientKey {
+					if s.handleUPGenUDPPQUpgrade(pe.ID, sock, pkt, &pqHdr, from) {
+						return
+					}
 				}
 			}
 		}
@@ -441,7 +457,7 @@ func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from n
 		}
 	}
 
-	// 3. Masked raw Rill v2 packets (CoverRaw & UPGen UDP ML-KEM-768 upgrade).
+	// 3. Masked raw Rill v2 packets (CoverRaw).
 	var hdr [WireHeaderLen]byte
 	for _, pe := range peers {
 		if pe == nil || pe.ID == nil || !pe.ID.UnmaskHeaderInto(pkt, &hdr) {
@@ -453,10 +469,6 @@ func (s *Server) onPacket(sock *net.UDPConn, caps SocketCaps, pkt []byte, from n
 			if v, ok := s.laneTokens.Load(token); ok {
 				b := v.(laneBinding)
 				b.session.HandleDataDatagramCovered(b.lane, CoverRaw, pkt, &hdr, from)
-				return
-			}
-		case PktTypePQClientKey:
-			if s.handleUPGenUDPPQUpgrade(pe.ID, sock, pkt, &hdr, from) {
 				return
 			}
 		case PktTypeClientHello:
@@ -491,12 +503,42 @@ func (s *Server) handleUPGenUDPPQUpgrade(id *Identity, sock *net.UDPConn, pkt []
 		return false
 	}
 
+	normFrom := netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+	nonceSalt := be.Uint32(hdr[9:13])
+	ekHash := sha256.Sum256(ekBytes)
+
 	sess.crypto.pqMu.Lock()
 	defer sess.crypto.pqMu.Unlock()
-	if sess.crypto.pqDone {
-		if len(sess.crypto.pqReplyCT) > 0 {
-			_, _ = sock.WriteToUDPAddrPort(sess.crypto.pqReplyCT, from)
+
+	// Bind PQ upgrade strictly to the original ClientHello / handshake peer.
+	if sess.crypto.pqPeer.IsValid() && sess.crypto.pqPeer != normFrom {
+		return false
+	}
+	// Reject exact byte-for-byte nonceSalt replays even from the same peer within the retry window.
+	// Legitimate client retries in performUPGenUDPPQUpgrade always mint a fresh randomUint32() salt.
+	for i := range sess.crypto.pqSeenCount {
+		if sess.crypto.pqSeenSalts[i] == nonceSalt {
+			return false
 		}
+	}
+	if sess.crypto.pqDone {
+		if len(sess.crypto.pqReplyCT) == 0 ||
+			sess.crypto.pqRetries >= upgenPQMaxRetries ||
+			time.Since(sess.crypto.pqDoneAt) > upgenPQRetryWindow ||
+			ekHash != sess.crypto.pqEKHash {
+			if len(sess.crypto.pqReplyCT) > 0 {
+				clear(sess.crypto.pqReplyCT)
+				sess.crypto.pqReplyCT = nil
+				sess.crypto.pqReplyActive.Store(false)
+			}
+			return false
+		}
+		if sess.crypto.pqSeenCount < len(sess.crypto.pqSeenSalts) {
+			sess.crypto.pqSeenSalts[sess.crypto.pqSeenCount] = nonceSalt
+			sess.crypto.pqSeenCount++
+		}
+		sess.crypto.pqRetries++
+		_, _ = sock.WriteToUDPAddrPort(sess.crypto.pqReplyCT, from)
 		return true
 	}
 	encapKey, err := mlkem.NewEncapsulationKey768(ekBytes)
@@ -504,7 +546,7 @@ func (s *Server) handleUPGenUDPPQUpgrade(id *Identity, sock *net.UDPConn, pkt []
 		return false
 	}
 	mlkemSS, mlkemCT := encapKey.Encapsulate()
-	var replyBuf [WireHeaderLen + mlkem.CiphertextSize768 + WireTagLen]byte
+	var replyBuf [MaxWireDatagram]byte
 	replyPkt, err := sess.crypto.SealUPGenPQPacket(replyBuf[:], PktTypePQServerCT, randomUint32(), mlkemCT)
 	if err != nil {
 		return false
@@ -512,8 +554,14 @@ func (s *Server) handleUPGenUDPPQUpgrade(id *Identity, sock *net.UDPConn, pkt []
 	if err := sess.crypto.UpgradePQ(mlkemSS); err != nil {
 		return false
 	}
+	sess.crypto.pqPeer = normFrom
+	sess.crypto.pqDoneAt = time.Now()
+	sess.crypto.pqEKHash = ekHash
+	sess.crypto.pqSeenSalts[0] = nonceSalt
+	sess.crypto.pqSeenCount = 1
 	sess.crypto.pqReplyCT = append([]byte(nil), replyPkt...)
 	sess.crypto.pqDone = true
+	sess.crypto.pqReplyActive.Store(true)
 	_, _ = sock.WriteToUDPAddrPort(sess.crypto.pqReplyCT, from)
 	return true
 }
@@ -566,6 +614,9 @@ func (s *Server) handleClientHelloForID(id *Identity, sock *net.UDPConn, caps So
 	sc, err := NewSessionCrypto(id, true, cipherID, sessionID, shared, ch.Salt)
 	if err != nil {
 		return false
+	}
+	if coverMode == CoverUPGen {
+		sc.SetPQExpectedPeer(from)
 	}
 
 	sess := s.spawnSession(sessionID, sc, clientPublicKey(id.PeerPub), coverMode, int(ch.Lanes))

@@ -706,6 +706,9 @@ func (s *Server) ServeCoreIngressUDP(sock *net.UDPConn, relayPSK string) error {
 
 	srvCIDLen := stdQUICServerConnIDLen
 	if s.useRealityGate() {
+		// Restrict to QUIC v1 so QUIC v2 (0x6b3343cf) or future Long Header Initials can never
+		// bypass the v1 REALITY gate when originating from an already-admitted peer IP.
+		quicConf.Versions = []quic.Version{quic.Version1}
 		donorProf := s.getRealityDonorProfile()
 		srvCIDLen = donorProf.effectiveQUICServerCIDLen()
 		tlsConf.GetConfigForClient = func(chi *mtls.ClientHelloInfo) (*mtls.Config, error) {
@@ -851,44 +854,142 @@ func (c *coreIngressTCPConn) RemoteAddr() net.Addr {
 	return c.Conn.RemoteAddr()
 }
 
+const (
+	coreIngressTCPMaxPending = 256
+	coreIngressTCPReadyCap   = 128
+)
+
 type coreIngressTCPListener struct {
-	ln       net.Listener
-	rc       *relayCrypto
-	rxReplay *relayReplayTable
+	ln        net.Listener
+	rc        *relayCrypto
+	rxReplay  *relayReplayTable
+	ready     chan net.Conn
+	errReady  chan struct{}
+	acceptErr error
+	done      chan struct{}
+	sem       chan struct{}
+	closeOnce sync.Once
 }
 
-func (l *coreIngressTCPListener) Accept() (net.Conn, error) {
+func newCoreIngressTCPListener(ln net.Listener, rc *relayCrypto) *coreIngressTCPListener {
+	l := &coreIngressTCPListener{
+		ln:       ln,
+		rc:       rc,
+		rxReplay: newRelayReplayTable(),
+		ready:    make(chan net.Conn, coreIngressTCPReadyCap),
+		errReady: make(chan struct{}),
+		done:     make(chan struct{}),
+		sem:      make(chan struct{}, coreIngressTCPMaxPending),
+	}
+	go l.acceptLoop()
+	return l
+}
+
+func (l *coreIngressTCPListener) acceptLoop() {
 	for {
 		raw, err := l.ln.Accept()
 		if err != nil {
-			return nil, err
+			l.acceptErr = err
+			close(l.errReady)
+			return
 		}
-		if tc, ok := raw.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-		}
-		_ = raw.SetReadDeadline(time.Now().Add(5 * time.Second))
-		var preamble [relayTCPFrameLen]byte
-		if _, err := io.ReadFull(raw, preamble[:]); err != nil {
+		select {
+		case <-l.done:
 			_ = raw.Close()
-			continue
-		}
-		_ = raw.SetReadDeadline(time.Time{})
-		now := time.Now()
-		var plainBuf [relayInnerHdrLen]byte
-		eid, bootID, seq, clientAP, _, ok := openRelayPacket(l.rc, l.rc.r2cTCP, plainBuf[:0], preamble[:], now)
-		if !ok {
+			return
+		case l.sem <- struct{}{}:
+			go l.verifyConn(raw)
+		default:
+			// Pending preamble verification saturated: shed excess connections instead of HoL blocking.
 			_ = raw.Close()
-			continue
 		}
-		if accepted, _ := l.rxReplay.Accept(eid, bootID, seq, now); !accepted {
-			_ = raw.Close()
-			continue
-		}
-		return &coreIngressTCPConn{Conn: raw, entryID: eid, clientAP: clientAP}, nil
 	}
 }
 
-func (l *coreIngressTCPListener) Close() error   { return l.ln.Close() }
+func (l *coreIngressTCPListener) verifyConn(raw net.Conn) {
+	defer func() { <-l.sem }()
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	_ = raw.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var preamble [relayTCPFrameLen]byte
+	if _, err := io.ReadFull(raw, preamble[:]); err != nil {
+		_ = raw.Close()
+		return
+	}
+	_ = raw.SetReadDeadline(time.Time{})
+	now := time.Now()
+	var plainBuf [relayInnerHdrLen]byte
+	eid, bootID, seq, clientAP, _, ok := openRelayPacket(l.rc, l.rc.r2cTCP, plainBuf[:0], preamble[:], now)
+	if !ok {
+		_ = raw.Close()
+		return
+	}
+	if accepted, _ := l.rxReplay.Accept(eid, bootID, seq, now); !accepted {
+		_ = raw.Close()
+		return
+	}
+	conn := &coreIngressTCPConn{Conn: raw, entryID: eid, clientAP: clientAP}
+	select {
+	case <-l.done:
+		_ = raw.Close()
+		return
+	case <-l.errReady:
+		_ = raw.Close()
+		return
+	default:
+	}
+	select {
+	case l.ready <- conn:
+		select {
+		case <-l.done:
+			select {
+			case c := <-l.ready:
+				_ = c.Close()
+			default:
+			}
+		default:
+		}
+	case <-l.done:
+		_ = raw.Close()
+	case <-l.errReady:
+		_ = raw.Close()
+	}
+}
+
+func (l *coreIngressTCPListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ready:
+		return c, nil
+	default:
+	}
+	select {
+	case c := <-l.ready:
+		return c, nil
+	case <-l.errReady:
+		return nil, l.acceptErr
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *coreIngressTCPListener) Close() error {
+	var err error
+	l.closeOnce.Do(func() {
+		close(l.done)
+		err = l.ln.Close()
+		for {
+			select {
+			case c := <-l.ready:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	})
+	return err
+}
+
 func (l *coreIngressTCPListener) Addr() net.Addr { return l.ln.Addr() }
 
 // ServeCoreIngressTCP wraps a TCP listener to authenticate multi-entry Entry Relay preambles
@@ -898,11 +999,7 @@ func (s *Server) ServeCoreIngressTCP(ln net.Listener, relayPSK, fallbackAddr str
 	if err != nil {
 		return err
 	}
-	return s.ServeRealityTCP(&coreIngressTCPListener{
-		ln:       ln,
-		rc:       rc,
-		rxReplay: newRelayReplayTable(),
-	}, fallbackAddr)
+	return s.ServeRealityTCP(newCoreIngressTCPListener(ln, rc), fallbackAddr)
 }
 
 var _ *mtls.Config // keep mtls import explicit if needed

@@ -254,17 +254,28 @@ func (s *Server) ServeRealityTCP(ln net.Listener, fallbackAddr string) error {
 }
 
 func spliceWithPrefix(client net.Conn, prefix []byte, fallbackAddr string) {
-	defer client.Close()
 	if fallbackAddr == "" {
+		_ = client.Close()
 		return
 	}
 	up, err := net.DialTimeout("tcp", fallbackAddr, 5*time.Second)
 	if err != nil {
+		_ = client.Close()
 		return
 	}
+	splicePreDialedConn(client, up, prefix, nil)
+}
+
+func splicePreDialedConn(client, up net.Conn, clientPrefix, upPrefix []byte) {
+	defer client.Close()
 	defer up.Close()
-	if len(prefix) > 0 {
-		if _, err := up.Write(prefix); err != nil {
+	if len(clientPrefix) > 0 {
+		if _, err := up.Write(clientPrefix); err != nil {
+			return
+		}
+	}
+	if len(upPrefix) > 0 {
+		if _, err := client.Write(upPrefix); err != nil {
 			return
 		}
 	}

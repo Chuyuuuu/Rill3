@@ -533,7 +533,7 @@ func (c *Client) performUPGenUDPPQUpgrade(sock *net.UDPConn, sc *SessionCrypto) 
 	}
 	ekBytes := dk.Encapsulator().Bytes()
 
-	var txBuf [WireHeaderLen + mlkem.EncapsulationKeySize768 + WireTagLen]byte
+	var txBuf [MaxWireDatagram]byte
 	var rxBuf [MaxWireDatagram]byte
 	for attempt := range 5 {
 		if c.ctx.Err() != nil {
@@ -554,7 +554,7 @@ func (c *Client) performUPGenUDPPQUpgrade(sock *net.UDPConn, sc *SessionCrypto) 
 				break
 			}
 			var hdr [WireHeaderLen]byte
-			if !sc.id.UnmaskHeaderInto(rxBuf[:n], &hdr) {
+			if !sc.id.UnmaskUPGenPQHeader(rxBuf[:n], &hdr) {
 				continue
 			}
 			if hdr[8]&0xF0 != PktTypePQServerCT || be.Uint64(hdr[0:8]) != sc.sessionID {

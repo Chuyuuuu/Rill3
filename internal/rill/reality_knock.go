@@ -38,25 +38,28 @@ import (
 //     exposes another peer's knock gate.
 //   - BOTH TCP-REALITY and QUIC-REALITY cryptographically bind their pre-handshake knock
 //     to the exact ML-KEM-768 encapsulation key carried inside the TLS 1.3 ClientHello's
-//     X25519MLKEM768 key_share extension (1184B). An on-path attacker that intercepts/drops
-//     a legitimate ClientHello CANNOT substitute its own key_share to elicit and decrypt
-//     Rill's server certificate (IND-CCA2 post-quantum binding).
-//   - QUIC-REALITY embeds the 32-byte knock (salt[16] || HMAC[16]) inside TLS 1.3
-//     ClientHello.Random (allowing standard 8-byte QUIC client CIDs instead of an
-//     anomalous 16-byte knock SCID). The server reassembles ClientHello CRYPTO frames
-//     from RFC 9001 public-salt Initial packets BEFORE quic-go sees them and binds
-//     same-peer retransmissions strictly to (from, DCID, ekHash).
+//     X25519MLKEM768 key_share extension (1184B) AND to lower(SNI), while validating TLS 1.3
+//     cipher suites, ALPN ("h3"/"h2"), supported_versions, and signature_algorithms (0x0807
+//     Ed25519) before admission so mutated ClientHellos never elicit a server TLS alert.
+//   - QUIC-REALITY embeds salt[12] || preTag[8] || fullTag[12] inside TLS 1.3
+//     ClientHello.Random (allowing standard 8-byte QUIC client CIDs). Initial #1 must pass
+//     RFC 9000 §14.1 (>=1200B) and preTag verification in 0ms before allocating g.pending,
+//     eliminating both the 750ms incomplete-probe oracle and single-IP g.pending DoS.
+//     Non-v1-Initial Long Headers (including QUIC v2 0x6b3343cf) never bypass via authPeers.
 //   - TCP-REALITY embeds salt[16] || HMAC[16] inside TLS 1.3 ClientHello.SessionID
-//     (keeping ClientRandom untouched crypto/rand) while binding ClientRandom + ekHash.
-//   - All unauthenticated, replayed, or key_share-substituted probes are transparently
-//     L4-forwarded to the genuine donor HTTP/3 / HTTPS site.
+//     (keeping ClientRandom untouched crypto/rand) while binding ClientRandom + ekHash + SNI.
+//   - All unauthenticated, replayed, or mutated probes are transparently L4-forwarded to
+//     the genuine donor HTTP/3 / HTTPS site.
 
 const (
 	DefaultRealitySNI       = "www.cloudflare.com"     // Globally serves HTTP/3 + HTTP/2 + X25519MLKEM768 + TLS_AES_128_GCM_SHA256
 	DefaultRealityDest      = "www.cloudflare.com:443" // Dual-stack H3+H2 donor default (unlike TCP-only www.apple.com)
 	realityQUICClientCIDLen = 8                        // Standard 8-byte QUIC client CID (matches Safari/Firefox/Cloudflare)
 	realityQUICServerCIDLen = 8                        // Fallback REALITY server CID length when donor SCID length is unavailable
-	realitySaltLen          = 16
+	realitySaltLen          = 16                       // TCP-REALITY SessionID salt length (128-bit)
+	realityQUICSaltLen      = 12                       // QUIC-REALITY ClientRandom salt length (96-bit)
+	realityQUICPreTagLen    = 8                        // QUIC-REALITY Initial #1 early-admission tag (64-bit)
+	realityQUICFullTagLen   = 12                       // QUIC-REALITY full ClientHello binding tag (96-bit)
 	realityTimeBucketSec    = 30
 	realityReplayTTL        = 120 * time.Second
 	realitySamePeerTTL      = 15 * time.Second
@@ -64,31 +67,64 @@ const (
 	realityMaxReplays       = 16384
 	realityMaxAuthPeers     = 8192
 	realityMaxPendingInit   = 1024
+	realityMaxPendingPerIP  = 16
 	realityMaxPendingPkts   = 8
 	realityMaxPendingBytes  = 4096
 	// Covers high-RTT inter-packet jitter + 1st QUIC Initial PTO retransmit (~333-666ms)
-	// without delaying normal complete 1-packet or 2-packet probers (which flush in 0ms).
-	realityPendingFlushWait = 750 * time.Millisecond
-	realityFlushedCacheTTL  = 5 * time.Second
-	realityMaxDonorPace     = 80 * time.Millisecond
-	realityMinDonorPace     = 2 * time.Millisecond
-	realityDonorProbeWait   = 1500 * time.Millisecond
+	// ONLY for Initial #1 packets that already pass cryptographic preTag verification.
+	// Unauthenticated probes flush in 0ms without entering g.pending!
+	realityPendingFlushWait  = 750 * time.Millisecond
+	realityReorderFlushWait  = 150 * time.Millisecond
+	realityFlushedCacheTTL   = 5 * time.Second
+	realityMaxDonorPace      = 80 * time.Millisecond
+	realityMinDonorPace      = 2 * time.Millisecond
+	realityDonorProbeWait    = 1500 * time.Millisecond
 
 	realityDefaultCertLenMin = 3200
 	realityDefaultCertLenMax = 3800
 	realityCertLenCap        = 8192
 
-	tlsExtSupportedGroups   uint16 = 0x000a
-	tlsExtSupportedVersions uint16 = 0x002b
-	tlsExtKeyShare          uint16 = 0x0033
-	tlsGroupX25519MLKEM768  uint16 = 0x11ec
-	tlsX25519MLKEMShareLen         = mlkem.EncapsulationKeySize768 + 32 // 1184 + 32 = 1216
+	tlsExtServerName          uint16 = 0x0000
+	tlsExtSupportedGroups     uint16 = 0x000a
+	tlsExtSignatureAlgorithms uint16 = 0x000d
+	tlsExtALPN                uint16 = 0x0010
+	tlsExtPreSharedKey        uint16 = 0x0029
+	tlsExtEarlyData           uint16 = 0x002a
+	tlsExtSupportedVersions   uint16 = 0x002b
+	tlsExtSignatureAlgsCert   uint16 = 0x0032
+	tlsExtKeyShare            uint16 = 0x0033
+
+	tlsSigAlgPKCS1SHA256  uint16 = 0x0401
+	tlsSigAlgECDSAP256    uint16 = 0x0403
+	tlsSigAlgPKCS1SHA384  uint16 = 0x0501
+	tlsSigAlgECDSAP384    uint16 = 0x0503
+	tlsSigAlgECDSAP521    uint16 = 0x0603
+	tlsSigAlgRSAPSSSHA256 uint16 = 0x0804
+	tlsSigAlgRSAPSSSHA384 uint16 = 0x0805
+	tlsSigAlgRSAPSSSHA512 uint16 = 0x0806
+	tlsSigAlgEd25519      uint16 = 0x0807
+
+	tlsGroupP256           uint16 = 0x0017
+	tlsGroupP384           uint16 = 0x0018
+	tlsGroupX25519         uint16 = 0x001d
+	tlsGroupX25519MLKEM768 uint16 = 0x11ec
+	tlsX25519MLKEMShareLen        = mlkem.EncapsulationKeySize768 + 32 // 1184 + 32 = 1216
+
+	// Bitmask of all 7 core WebPKI TLS 1.3 signature schemes that Rill's metacubex/tls client
+	// always advertises: Ed25519 + ECDSA (P-256/P-384/P-521) + RSA-PSS (SHA-256/384/512).
+	// Requiring the full set blocks BOTH Ed25519 removal (0x0807->0x0403) AND Ed25519-only
+	// reverse active-MITM mutation ([0x0807]) against ECDSA/RSA donors on TCP & QUIC REALITY.
+	requiredTLS13SigMask uint16 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6)
+	requiredCertSigMask  uint16 = requiredTLS13SigMask | (1 << 7) | (1 << 8)
+	requiredGroupsMask   uint8  = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3)
+	requiredCiphersMask  uint8  = (1 << 0) | (1 << 1) | (1 << 2)
 )
 
 var (
-	realityKnockKeyDomain = []byte("rill4-reality-knock-key-v2:")
-	realityQUICTagDomain  = []byte("rill4-quic-reality-v2:")
-	realityTCPTagDomain   = []byte("rill4-tcp-reality-v2:")
+	realityKnockKeyDomain  = []byte("rill4-reality-knock-key-v2:")
+	realityQUICEarlyDomain = []byte("rill4-quic-early-v3:")
+	realityQUICTagDomain   = []byte("rill4-quic-reality-v3:")
+	realityTCPTagDomain    = []byte("rill4-tcp-reality-v3:")
 	// Standard CT Signed Certificate Timestamp List OID (present in real CA certs; no custom Rill OID).
 	realityCertPadOID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 11129, 2, 4, 2}
 
@@ -142,30 +178,45 @@ func realityTimeBucket(now time.Time) uint64 {
 	return uint64(sec / realityTimeBucketSec)
 }
 
-func computeQuicRealityTag(knockKey [32]byte, bucket uint64, ekHash [32]byte, salt [realitySaltLen]byte) [16]byte {
-	var msg [len("rill4-quic-reality-v2:") + 8 + 32 + realitySaltLen]byte
-	n := copy(msg[:], realityQUICTagDomain)
+func computeQuicRealityPreTag(knockKey [32]byte, bucket uint64, salt [realityQUICSaltLen]byte) [realityQUICPreTagLen]byte {
+	var msg [len("rill4-quic-early-v3:") + 8 + realityQUICSaltLen]byte
+	n := copy(msg[:], realityQUICEarlyDomain)
 	binary.BigEndian.PutUint64(msg[n:n+8], bucket)
 	n += 8
-	n += copy(msg[n:], ekHash[:])
 	copy(msg[n:], salt[:])
 	mac := hmac.New(sha256.New, knockKey[:])
 	mac.Write(msg[:])
-	var tag [16]byte
-	copy(tag[:], mac.Sum(nil)[:16])
+	var tag [realityQUICPreTagLen]byte
+	copy(tag[:], mac.Sum(nil)[:realityQUICPreTagLen])
 	return tag
 }
 
-func computeTCPRealityTag(knockKey [32]byte, bucket uint64, clientRandom [32]byte, ekHash [32]byte, salt [realitySaltLen]byte) [16]byte {
-	var msg [len("rill4-tcp-reality-v2:") + 8 + 32 + 32 + realitySaltLen]byte
-	n := copy(msg[:], realityTCPTagDomain)
-	binary.BigEndian.PutUint64(msg[n:n+8], bucket)
-	n += 8
-	n += copy(msg[n:], clientRandom[:])
-	n += copy(msg[n:], ekHash[:])
-	copy(msg[n:], salt[:])
+func computeQuicRealityFullTag(knockKey [32]byte, bucket uint64, ekHash [32]byte, salt [realityQUICSaltLen]byte, sni string) [realityQUICFullTagLen]byte {
+	sni = strings.ToLower(strings.TrimSpace(sni))
 	mac := hmac.New(sha256.New, knockKey[:])
-	mac.Write(msg[:])
+	mac.Write(realityQUICTagDomain)
+	var bBuf [8]byte
+	binary.BigEndian.PutUint64(bBuf[:], bucket)
+	mac.Write(bBuf[:])
+	mac.Write(ekHash[:])
+	mac.Write(salt[:])
+	mac.Write([]byte(sni))
+	var tag [realityQUICFullTagLen]byte
+	copy(tag[:], mac.Sum(nil)[:realityQUICFullTagLen])
+	return tag
+}
+
+func computeTCPRealityTag(knockKey [32]byte, bucket uint64, clientRandom [32]byte, ekHash [32]byte, salt [realitySaltLen]byte, sni string) [16]byte {
+	sni = strings.ToLower(strings.TrimSpace(sni))
+	mac := hmac.New(sha256.New, knockKey[:])
+	mac.Write(realityTCPTagDomain)
+	var bBuf [8]byte
+	binary.BigEndian.PutUint64(bBuf[:], bucket)
+	mac.Write(bBuf[:])
+	mac.Write(clientRandom[:])
+	mac.Write(ekHash[:])
+	mac.Write(salt[:])
+	mac.Write([]byte(sni))
 	var tag [16]byte
 	copy(tag[:], mac.Sum(nil)[:16])
 	return tag
@@ -173,12 +224,13 @@ func computeTCPRealityTag(knockKey [32]byte, bucket uint64, clientRandom [32]byt
 
 // realityKeyShareRand plugs directly into metacubex/tls.Config.Rand for BOTH TCP-REALITY
 // and QUIC-REALITY. It pre-generates the 64-byte ML-KEM-768 seed and binds its 1184-byte
-// encapsulation key hash into the ClientHello knock BEFORE feeding that exact 64-byte seed
-// back when metacubex/tls builds the X25519MLKEM768 key_share.
+// encapsulation key hash AND configured SNI into the ClientHello knock BEFORE feeding that
+// exact 64-byte seed back when metacubex/tls builds the X25519MLKEM768 key_share.
 // Works identically across Go 1.25, 1.26, and 1.27+ (independent of crypto/ecdh CustomReader).
 type realityKeyShareRand struct {
 	mu           sync.Mutex
 	knockKey     [32]byte
+	sni          string
 	isQUIC       bool
 	nowFn        func() time.Time
 	stage        int
@@ -189,17 +241,25 @@ type realityKeyShareRand struct {
 	clientRandom [32]byte
 }
 
-func newTCPRealityRand(knockKey [32]byte) io.Reader {
+func newTCPRealityRand(knockKey [32]byte, sni string) io.Reader {
+	if sni == "" {
+		sni = DefaultRealitySNI
+	}
 	return &realityKeyShareRand{
 		knockKey: knockKey,
+		sni:      strings.ToLower(strings.TrimSpace(sni)),
 		isQUIC:   false,
 		nowFn:    time.Now,
 	}
 }
 
-func newQUICRealityRand(knockKey [32]byte) io.Reader {
+func newQUICRealityRand(knockKey [32]byte, sni string) io.Reader {
+	if sni == "" {
+		sni = DefaultRealitySNI
+	}
 	return &realityKeyShareRand{
 		knockKey: knockKey,
+		sni:      strings.ToLower(strings.TrimSpace(sni)),
 		isQUIC:   true,
 		nowFn:    time.Now,
 	}
@@ -227,18 +287,23 @@ func (r *realityKeyShareRand) Read(p []byte) (int, error) {
 
 	if r.isQUIC {
 		// QUIC (RFC 9001 §8.4): no legacy_session_id.
-		// Call #1 (32B): ClientHello.Random = salt[16] || HMAC(knockKey, bucket || ekHash || salt)[:16]
+		// Call #1 (32B): ClientHello.Random = salt[12] || preTag[8] || fullTag[12]
+		//   - preTag allows Initial #1 zero-delay admission (eliminates 750ms active-probing oracle & pending DoS)
+		//   - fullTag cryptographically binds ekHash + SNI + salt + time bucket
 		if r.stage == 0 && len(p) == 32 {
 			if err := r.ensureMLKEMSeedLocked(); err != nil {
 				return 0, err
 			}
-			var salt [realitySaltLen]byte
+			var salt [realityQUICSaltLen]byte
 			if _, err := io.ReadFull(rand.Reader, salt[:]); err != nil {
 				return 0, err
 			}
-			tag := computeQuicRealityTag(r.knockKey, realityTimeBucket(r.nowFn()), r.ekHash, salt)
-			copy(p[0:16], salt[:])
-			copy(p[16:32], tag[:])
+			bucket := realityTimeBucket(r.nowFn())
+			preTag := computeQuicRealityPreTag(r.knockKey, bucket, salt)
+			fullTag := computeQuicRealityFullTag(r.knockKey, bucket, r.ekHash, salt, r.sni)
+			copy(p[0:realityQUICSaltLen], salt[:])
+			copy(p[realityQUICSaltLen:realityQUICSaltLen+realityQUICPreTagLen], preTag[:])
+			copy(p[realityQUICSaltLen+realityQUICPreTagLen:32], fullTag[:])
 			r.stage = 2
 			return 32, nil
 		}
@@ -254,7 +319,7 @@ func (r *realityKeyShareRand) Read(p []byte) (int, error) {
 			r.stage = 1
 			return 32, nil
 		}
-		// Call #2 (32B): ClientHello.SessionID = salt[16] || HMAC(knockKey, bucket || Random || ekHash || salt)[:16]
+		// Call #2 (32B): ClientHello.SessionID = salt[16] || HMAC(knockKey, bucket || Random || ekHash || salt || sni)[:16]
 		if r.stage == 1 && len(p) == 32 {
 			if err := r.ensureMLKEMSeedLocked(); err != nil {
 				return 0, err
@@ -263,7 +328,7 @@ func (r *realityKeyShareRand) Read(p []byte) (int, error) {
 			if _, err := io.ReadFull(rand.Reader, salt[:]); err != nil {
 				return 0, err
 			}
-			tag := computeTCPRealityTag(r.knockKey, realityTimeBucket(r.nowFn()), r.clientRandom, r.ekHash, salt)
+			tag := computeTCPRealityTag(r.knockKey, realityTimeBucket(r.nowFn()), r.clientRandom, r.ekHash, salt, r.sni)
 			copy(p[0:16], salt[:])
 			copy(p[16:32], tag[:])
 			r.stage = 2
@@ -285,18 +350,115 @@ func (r *realityKeyShareRand) Read(p []byte) (int, error) {
 // --- Full TLS 1.3 ClientHello Parser (Extracts Random, SessionID, ML-KEM-768 KeyShare) ---
 
 type parsedRealityClientHello struct {
-	clientRandom  [32]byte
-	hasSessionID  bool
-	sessionID     [32]byte
-	ekHash        [32]byte
-	hasMLKEMShare bool
-	hasMLKEMGroup bool
-	hasTLS13      bool
+	clientRandom       [32]byte
+	hasSessionID       bool
+	sessionID          [32]byte
+	ekHash             [32]byte
+	sni                string
+	hasAllTLS13Ciphers bool
+	hasMLKEMShare      bool
+	hasRequiredGroups  bool
+	hasTLS13           bool
+	hasRequiredSigAlgs bool
+	hasSigAlgsCert     bool
+	hasRequiredCertSig bool
+	hasALPNH3          bool
+	hasALPNH2          bool
+	hasALPNH11         bool
+	alpnCount          int
+}
+
+func sigAlgRequiredBit(alg uint16) uint16 {
+	switch alg {
+	case tlsSigAlgEd25519:
+		return 1 << 0
+	case tlsSigAlgECDSAP256:
+		return 1 << 1
+	case tlsSigAlgECDSAP384:
+		return 1 << 2
+	case tlsSigAlgECDSAP521:
+		return 1 << 3
+	case tlsSigAlgRSAPSSSHA256:
+		return 1 << 4
+	case tlsSigAlgRSAPSSSHA384:
+		return 1 << 5
+	case tlsSigAlgRSAPSSSHA512:
+		return 1 << 6
+	case tlsSigAlgPKCS1SHA256:
+		return 1 << 7
+	case tlsSigAlgPKCS1SHA384:
+		return 1 << 8
+	default:
+		return 0
+	}
+}
+
+// RFC 7748 Curve25519 low-order u-coordinates (with bit 255 cleared).
+var x25519LowOrderPoints = [7][32]byte{
+	// 0
+	{},
+	// 1
+	{0x01},
+	// 325606250916557431795983626356110631294008115727848805560023387167927233504
+	{0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
+		0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00},
+	// 39382357235489614581723060781553021112529911719440698176882885853963445705823
+	{0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b,
+		0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57},
+	// p - 1 = 2^255 - 20
+	{0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+	// p = 2^255 - 19
+	{0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+	// p + 1 = 2^255 - 18
+	{0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+}
+
+func isLowOrderX25519(pub []byte) bool {
+	if len(pub) != 32 {
+		return true
+	}
+	var masked [32]byte
+	copy(masked[:], pub)
+	masked[31] &= 0x7f
+	for i := range x25519LowOrderPoints {
+		if masked == x25519LowOrderPoints[i] {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSigAlgList(extData []byte) (mask uint16, ok bool) {
+	if len(extData) < 4 {
+		return 0, false
+	}
+	sl := int(be.Uint16(extData[0:2]))
+	if sl < 2 || sl%2 != 0 || 2+sl != len(extData) || sl/2 > 32 {
+		return 0, false
+	}
+	var seen [32]uint16
+	seenN := 0
+	for i := 2; i < 2+sl; i += 2 {
+		alg := be.Uint16(extData[i : i+2])
+		for j := range seenN {
+			if seen[j] == alg {
+				return 0, false
+			}
+		}
+		seen[seenN] = alg
+		seenN++
+		mask |= sigAlgRequiredBit(alg)
+	}
+	return mask, true
 }
 
 // parseTLSClientHelloHandshake parses a raw TLS Handshake message (starting at 0x01 ClientHello,
-// without the 5-byte TCP TLS record header) and extracts Random, SessionID, and the ML-KEM-768
-// encapsulation key hash from the X25519MLKEM768 key_share extension.
+// without the 5-byte TCP TLS record header) and strictly validates framing, TLS 1.3 cipher suites,
+// supported_groups, full WebPKI signature_algorithms / signature_algorithms_cert sets, ALPN, SNI,
+// and the ML-KEM-768 encapsulation key hash.
 func parseTLSClientHelloHandshake(hs []byte) (parsedRealityClientHello, bool) {
 	var out parsedRealityClientHello
 	// Handshake header: type(1)=0x01, len(3)
@@ -305,21 +467,24 @@ func parseTLSClientHelloHandshake(hs []byte) (parsedRealityClientHello, bool) {
 		return out, false
 	}
 	hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
-	if hsLen < 35 || 4+hsLen > len(hs) {
+	if hsLen < 35 || 4+hsLen != len(hs) {
 		return out, false
 	}
 	body := hs[4 : 4+hsLen]
-	// legacy_version (2) + random (32)
+	// legacy_version (must be TLS 1.2 = 0x0303 per RFC 8446 §4.1.2) + random (32)
+	if body[0] != 0x03 || body[1] != 0x03 {
+		return out, false
+	}
 	copy(out.clientRandom[:], body[2:34])
 	pos := 34
 
-	// legacy_session_id
+	// legacy_session_id (RFC 8446: 0 for QUIC or 32 for TCP middlebox compat)
 	if pos >= len(body) {
 		return out, false
 	}
 	sidLen := int(body[pos])
 	pos++
-	if pos+sidLen > len(body) {
+	if (sidLen != 0 && sidLen != 32) || pos+sidLen > len(body) {
 		return out, false
 	}
 	if sidLen == 32 {
@@ -337,18 +502,25 @@ func parseTLSClientHelloHandshake(hs []byte) (parsedRealityClientHello, bool) {
 	if csLen == 0 || csLen%2 != 0 || pos+csLen > len(body) {
 		return out, false
 	}
+	var csMask uint8
+	for i := pos; i+2 <= pos+csLen; i += 2 {
+		switch be.Uint16(body[i : i+2]) {
+		case 0x1301:
+			csMask |= 1 << 0
+		case 0x1302:
+			csMask |= 1 << 1
+		case 0x1303:
+			csMask |= 1 << 2
+		}
+	}
+	out.hasAllTLS13Ciphers = (csMask & requiredCiphersMask) == requiredCiphersMask
 	pos += csLen
 
-	// legacy_compression_methods
-	if pos+1 > len(body) {
+	// legacy_compression_methods (RFC 8446 §4.1.2: MUST be exact [0x01, 0x00])
+	if pos+2 > len(body) || body[pos] != 1 || body[pos+1] != 0x00 {
 		return out, false
 	}
-	compLen := int(body[pos])
-	pos++
-	if compLen == 0 || pos+compLen > len(body) {
-		return out, false
-	}
-	pos += compLen
+	pos += 2
 
 	// extensions
 	if pos+2 > len(body) {
@@ -356,77 +528,217 @@ func parseTLSClientHelloHandshake(hs []byte) (parsedRealityClientHello, bool) {
 	}
 	extTotal := int(be.Uint16(body[pos : pos+2]))
 	pos += 2
-	if pos+extTotal > len(body) {
+	if pos+extTotal != len(body) {
 		return out, false
 	}
 	exts := body[pos : pos+extTotal]
 
-	for ep := 0; ep+4 <= len(exts); {
+	var seenExts [32]uint16
+	seenExtN := 0
+	ep := 0
+	for ep+4 <= len(exts) {
 		extType := be.Uint16(exts[ep : ep+2])
 		extLen := int(be.Uint16(exts[ep+2 : ep+4]))
 		ep += 4
 		if ep+extLen > len(exts) {
 			return out, false
 		}
+		// RFC 8446 §4.2: duplicate extensions in ClientHello are forbidden.
+		if seenExtN >= len(seenExts) {
+			return out, false
+		}
+		for i := range seenExtN {
+			if seenExts[i] == extType {
+				return out, false
+			}
+		}
+		seenExts[seenExtN] = extType
+		seenExtN++
+
 		extData := exts[ep : ep+extLen]
 		ep += extLen
 
 		switch extType {
-		case tlsExtSupportedGroups:
-			if len(extData) >= 2 {
-				gl := int(be.Uint16(extData[0:2]))
-				if 2+gl <= len(extData) {
-					for i := 2; i+2 <= 2+gl; i += 2 {
-						if be.Uint16(extData[i:i+2]) == tlsGroupX25519MLKEM768 {
-							out.hasMLKEMGroup = true
-						}
+		case tlsExtEarlyData:
+			// Rill clients never send 0-RTT early data.
+			return out, false
+		case tlsExtPreSharedKey:
+			// RFC 8446 §4.2.11: pre_shared_key MUST be the final extension in ClientHello
+			// and have well-formed identities + binders lengths (allows decoy-ticket full handshake
+			// fallback while blocking malformed PSK injection alerts).
+			if ep != len(exts) || len(extData) < 6 {
+				return out, false
+			}
+			idLen := int(be.Uint16(extData[0:2]))
+			if idLen == 0 || 2+idLen+2 > len(extData) {
+				return out, false
+			}
+			bindLen := int(be.Uint16(extData[2+idLen : 4+idLen]))
+			if bindLen == 0 || 4+idLen+bindLen != len(extData) {
+				return out, false
+			}
+		case tlsExtServerName:
+			if len(extData) < 2 {
+				return out, false
+			}
+			nl := int(be.Uint16(extData[0:2]))
+			if 2+nl != len(extData) {
+				return out, false
+			}
+			sp := 2
+			for sp+3 <= 2+nl {
+				nt := extData[sp]
+				sl := int(be.Uint16(extData[sp+1 : sp+3]))
+				sp += 3
+				if sl == 0 || sp+sl > 2+nl {
+					return out, false
+				}
+				if nt == 0 {
+					if out.sni != "" {
+						return out, false
 					}
+					out.sni = strings.ToLower(strings.TrimSpace(string(extData[sp : sp+sl])))
+				}
+				sp += sl
+			}
+			if sp != 2+nl {
+				return out, false
+			}
+		case tlsExtSupportedGroups:
+			if len(extData) < 4 {
+				return out, false
+			}
+			gl := int(be.Uint16(extData[0:2]))
+			if gl == 0 || gl%2 != 0 || 2+gl != len(extData) {
+				return out, false
+			}
+			var gMask uint8
+			for i := 2; i < 2+gl; i += 2 {
+				switch be.Uint16(extData[i : i+2]) {
+				case tlsGroupX25519MLKEM768:
+					gMask |= 1 << 0
+				case tlsGroupX25519:
+					gMask |= 1 << 1
+				case tlsGroupP256:
+					gMask |= 1 << 2
+				case tlsGroupP384:
+					gMask |= 1 << 3
 				}
 			}
+			out.hasRequiredGroups = (gMask & requiredGroupsMask) == requiredGroupsMask
+		case tlsExtSignatureAlgorithms:
+			sigMask, ok := parseSigAlgList(extData)
+			if !ok {
+				return out, false
+			}
+			out.hasRequiredSigAlgs = (sigMask & requiredTLS13SigMask) == requiredTLS13SigMask
+		case tlsExtSignatureAlgsCert:
+			out.hasSigAlgsCert = true
+			certMask, ok := parseSigAlgList(extData)
+			if !ok {
+				return out, false
+			}
+			out.hasRequiredCertSig = (certMask & requiredCertSigMask) == requiredCertSigMask
+		case tlsExtALPN:
+			if len(extData) < 3 {
+				return out, false
+			}
+			al := int(be.Uint16(extData[0:2]))
+			if al == 0 || 2+al != len(extData) {
+				return out, false
+			}
+			ap := 2
+			for ap < 2+al {
+				pl := int(extData[ap])
+				ap++
+				if pl == 0 || ap+pl > 2+al {
+					return out, false
+				}
+				proto := string(extData[ap : ap+pl])
+				switch proto {
+				case "h3":
+					out.hasALPNH3 = true
+				case "h2":
+					out.hasALPNH2 = true
+				case "http/1.1":
+					out.hasALPNH11 = true
+				}
+				out.alpnCount++
+				ap += pl
+			}
+			if ap != 2+al {
+				return out, false
+			}
 		case tlsExtSupportedVersions:
-			if len(extData) >= 3 {
-				vl := int(extData[0])
-				if 1+vl <= len(extData) {
-					for i := 1; i+2 <= 1+vl; i += 2 {
-						if be.Uint16(extData[i:i+2]) == 0x0304 {
-							out.hasTLS13 = true
-						}
-					}
+			if len(extData) < 3 {
+				return out, false
+			}
+			vl := int(extData[0])
+			if vl < 2 || vl%2 != 0 || 1+vl != len(extData) {
+				return out, false
+			}
+			for i := 1; i < 1+vl; i += 2 {
+				if be.Uint16(extData[i:i+2]) == 0x0304 {
+					out.hasTLS13 = true
 				}
 			}
 		case tlsExtKeyShare:
-			if len(extData) >= 2 {
-				kl := int(be.Uint16(extData[0:2]))
-				if 2+kl <= len(extData) {
-					for kp := 2; kp+4 <= 2+kl; {
-						grp := be.Uint16(extData[kp : kp+2])
-						slen := int(be.Uint16(extData[kp+2 : kp+4]))
-						kp += 4
-						if kp+slen > 2+kl {
-							return out, false
-						}
-						if grp == tlsGroupX25519MLKEM768 && slen == tlsX25519MLKEMShareLen {
-							// X25519MLKEM768 layout (draft-ietf-tls-ecdhe-mlkem):
-							// ML-KEM-768 encapsulation key (1184B) || X25519 share (32B).
-							out.ekHash = sha256.Sum256(extData[kp : kp+mlkem.EncapsulationKeySize768])
-							out.hasMLKEMShare = true
-						}
-						kp += slen
+			if len(extData) < 2 {
+				return out, false
+			}
+			kl := int(be.Uint16(extData[0:2]))
+			if 2+kl != len(extData) {
+				return out, false
+			}
+			kp := 2
+			for kp+4 <= 2+kl {
+				grp := be.Uint16(extData[kp : kp+2])
+				slen := int(be.Uint16(extData[kp+2 : kp+4]))
+				kp += 4
+				if kp+slen > 2+kl {
+					return out, false
+				}
+				switch grp {
+				case tlsGroupX25519MLKEM768:
+					if slen != tlsX25519MLKEMShareLen {
+						return out, false
+					}
+					// X25519MLKEM768 layout (draft-ietf-tls-ecdhe-mlkem):
+					// ML-KEM-768 encapsulation key (1184B) || X25519 share (32B).
+					x25519Share := extData[kp+mlkem.EncapsulationKeySize768 : kp+tlsX25519MLKEMShareLen]
+					if isLowOrderX25519(x25519Share) {
+						return out, false
+					}
+					out.ekHash = sha256.Sum256(extData[kp : kp+mlkem.EncapsulationKeySize768])
+					out.hasMLKEMShare = true
+				case tlsGroupX25519:
+					if slen != 32 || isLowOrderX25519(extData[kp:kp+slen]) {
+						return out, false
 					}
 				}
+				kp += slen
+			}
+			if kp != 2+kl {
+				return out, false
 			}
 		}
+	}
+	if ep != len(exts) {
+		return out, false
 	}
 
 	return out, true
 }
 
-func verifyQuicRealityClientHello(knockKeys [][32]byte, ch parsedRealityClientHello, now time.Time) (salt [realitySaltLen]byte, ok bool) {
-	if len(knockKeys) == 0 || !ch.hasMLKEMShare || !ch.hasMLKEMGroup || !ch.hasTLS13 {
+// verifyQuicRealityPreTag validates the 64-bit Initial #1 early-admission tag embedded in
+// ClientHello.Random[12:20] so unauthenticated incomplete Initial #1 probes are NEVER buffered
+// for 750ms and NEVER consume g.pending slots.
+func verifyQuicRealityPreTag(knockKeys [][32]byte, clientRandom []byte, now time.Time) (salt [realityQUICSaltLen]byte, ok bool) {
+	if len(knockKeys) == 0 || len(clientRandom) != 32 {
 		return salt, false
 	}
-	copy(salt[:], ch.clientRandom[:realitySaltLen])
-	wireTag := ch.clientRandom[realitySaltLen:]
+	copy(salt[:], clientRandom[:realityQUICSaltLen])
+	wirePre := clientRandom[realityQUICSaltLen : realityQUICSaltLen+realityQUICPreTagLen]
 	cur := realityTimeBucket(now)
 	buckets := [3]uint64{cur, cur + 1, cur}
 	if cur > 0 {
@@ -434,8 +746,34 @@ func verifyQuicRealityClientHello(knockKeys [][32]byte, ch parsedRealityClientHe
 	}
 	for _, k := range knockKeys {
 		for _, b := range buckets {
-			want := computeQuicRealityTag(k, b, ch.ekHash, salt)
-			if subtle.ConstantTimeCompare(want[:], wireTag) == 1 {
+			want := computeQuicRealityPreTag(k, b, salt)
+			if subtle.ConstantTimeCompare(want[:], wirePre) == 1 {
+				return salt, true
+			}
+		}
+	}
+	return salt, false
+}
+
+func verifyQuicRealityClientHello(knockKeys [][32]byte, ch parsedRealityClientHello, now time.Time) (salt [realityQUICSaltLen]byte, ok bool) {
+	if len(knockKeys) == 0 || !ch.hasMLKEMShare || !ch.hasRequiredGroups || !ch.hasTLS13 || !ch.hasAllTLS13Ciphers ||
+		!ch.hasRequiredSigAlgs || !ch.hasSigAlgsCert || !ch.hasRequiredCertSig ||
+		!ch.hasALPNH3 || ch.alpnCount != 1 || ch.sni == "" {
+		return salt, false
+	}
+	copy(salt[:], ch.clientRandom[:realityQUICSaltLen])
+	wirePre := ch.clientRandom[realityQUICSaltLen : realityQUICSaltLen+realityQUICPreTagLen]
+	wireFull := ch.clientRandom[realityQUICSaltLen+realityQUICPreTagLen : 32]
+	cur := realityTimeBucket(now)
+	buckets := [3]uint64{cur, cur + 1, cur}
+	if cur > 0 {
+		buckets[2] = cur - 1
+	}
+	for _, k := range knockKeys {
+		for _, b := range buckets {
+			wantPre := computeQuicRealityPreTag(k, b, salt)
+			wantFull := computeQuicRealityFullTag(k, b, ch.ekHash, salt, ch.sni)
+			if subtle.ConstantTimeCompare(wantPre[:], wirePre) == 1 && subtle.ConstantTimeCompare(wantFull[:], wireFull) == 1 {
 				return salt, true
 			}
 		}
@@ -444,7 +782,9 @@ func verifyQuicRealityClientHello(knockKeys [][32]byte, ch parsedRealityClientHe
 }
 
 func verifyTCPRealityClientHello(knockKeys [][32]byte, ch parsedRealityClientHello, now time.Time) (salt [realitySaltLen]byte, ok bool) {
-	if len(knockKeys) == 0 || !ch.hasSessionID || !ch.hasMLKEMShare || !ch.hasMLKEMGroup || !ch.hasTLS13 {
+	if len(knockKeys) == 0 || !ch.hasSessionID || !ch.hasMLKEMShare || !ch.hasRequiredGroups || !ch.hasTLS13 || !ch.hasAllTLS13Ciphers ||
+		!ch.hasRequiredSigAlgs || !ch.hasSigAlgsCert || !ch.hasRequiredCertSig ||
+		!ch.hasALPNH2 || !ch.hasALPNH11 || ch.alpnCount != 2 || ch.sni == "" {
 		return salt, false
 	}
 	copy(salt[:], ch.sessionID[:realitySaltLen])
@@ -456,7 +796,7 @@ func verifyTCPRealityClientHello(knockKeys [][32]byte, ch parsedRealityClientHel
 	}
 	for _, k := range knockKeys {
 		for _, b := range buckets {
-			want := computeTCPRealityTag(k, b, ch.clientRandom, ch.ekHash, salt)
+			want := computeTCPRealityTag(k, b, ch.clientRandom, ch.ekHash, salt, ch.sni)
 			if subtle.ConstantTimeCompare(want[:], wireTag) == 1 {
 				return salt, true
 			}
@@ -691,11 +1031,12 @@ type quicRealityGate struct {
 
 	mu              sync.Mutex
 	closed          bool
-	replays         map[[realitySaltLen]byte]quicRealityReplay
+	replays         map[[realityQUICSaltLen]byte]quicRealityReplay
 	authDCIDs       map[quicPeerDCIDKey]time.Time
 	authPeerODCIDs  map[netip.AddrPort][]quicPeerODCIDEntry
 	authPeers       map[netip.AddrPort]time.Time
 	pending         map[quicPeerDCIDKey]*quicCryptoAssembler
+	pendingByIP     map[netip.Addr]int
 	flushedFallback map[quicPeerDCIDKey]time.Time
 	lastSweep       time.Time
 }
@@ -706,12 +1047,26 @@ func newQuicRealityGate(knockKeys [][32]byte, fallback *FallbackRelay) *quicReal
 		fallback:        fallback,
 		nowFn:           time.Now,
 		flushWait:       realityPendingFlushWait,
-		replays:         make(map[[realitySaltLen]byte]quicRealityReplay, 256),
+		replays:         make(map[[realityQUICSaltLen]byte]quicRealityReplay, 256),
 		authDCIDs:       make(map[quicPeerDCIDKey]time.Time, 256),
 		authPeerODCIDs:  make(map[netip.AddrPort][]quicPeerODCIDEntry, 256),
 		authPeers:       make(map[netip.AddrPort]time.Time, 256),
 		pending:         make(map[quicPeerDCIDKey]*quicCryptoAssembler, 64),
+		pendingByIP:     make(map[netip.Addr]int, 64),
 		flushedFallback: make(map[quicPeerDCIDKey]time.Time, 64),
+	}
+}
+
+func (g *quicRealityGate) deletePendingLocked(key quicPeerDCIDKey, asm *quicCryptoAssembler) {
+	if asm != nil && asm.timer != nil {
+		asm.timer.Stop()
+	}
+	delete(g.pending, key)
+	ip := key.peer.Addr()
+	if c := g.pendingByIP[ip]; c <= 1 {
+		delete(g.pendingByIP, ip)
+	} else {
+		g.pendingByIP[ip] = c - 1
 	}
 }
 
@@ -729,10 +1084,7 @@ func (g *quicRealityGate) Close() {
 	g.mu.Lock()
 	g.closed = true
 	for k, p := range g.pending {
-		if p.timer != nil {
-			p.timer.Stop()
-		}
-		delete(g.pending, k)
+		g.deletePendingLocked(k, p)
 	}
 	g.mu.Unlock()
 	if g.fallback != nil {
@@ -791,7 +1143,7 @@ func (g *quicRealityGate) flushPendingToFallback(key quicPeerDCIDKey, asm *quicC
 		g.mu.Unlock()
 		return
 	}
-	delete(g.pending, key)
+	g.deletePendingLocked(key, asm)
 	if len(g.flushedFallback) < realityMaxPendingInit {
 		g.flushedFallback[key] = g.nowFn().Add(realityFlushedCacheTTL)
 	}
@@ -912,11 +1264,56 @@ func (g *quicRealityGate) InspectPacketFunc(sendBack func([]byte, netip.AddrPort
 				}
 				return nil, true
 			}
-			// Multi-packet ClientHello (e.g. X25519MLKEM768 spanning 2 Initials): buffer Initial #1.
+			// Multi-packet ClientHello (e.g. X25519MLKEM768 spanning 2 Initials):
+			// Enforce RFC 9000 §14.1 >=1200B minimum size AND verify the 64-bit Initial #1 preTag
+			// BEFORE allocating a g.pending slot! Unauthenticated probes flush in 0ms (eliminating
+			// both the 750ms active-probing timing oracle and single-IP g.pending exhaustion DoS).
+			if len(raw) < quicMinInitialSize {
+				g.mu.Unlock()
+				if g.fallback != nil {
+					g.fallback.HandlePacketFunc(sendBack, from, raw)
+				}
+				return nil, true
+			}
+			wait := g.pendingFlushWait()
+			if stackAsm.hasRange(0, 38) {
+				preSalt, preOK := verifyQuicRealityPreTag(g.knockKeys, stackAsm.buf[6:38], now)
+				if !preOK {
+					g.mu.Unlock()
+					if g.fallback != nil {
+						g.fallback.HandlePacketFunc(sendBack, from, raw)
+					}
+					return nil, true
+				}
+				if rep, seen := g.replays[preSalt]; seen {
+					if rep.firstPeer != from || rep.dcid != dcidKey || now.Sub(rep.seenAt) > realitySamePeerTTL {
+						g.mu.Unlock()
+						if g.fallback != nil {
+							g.fallback.HandlePacketFunc(sendBack, from, raw)
+						}
+						return nil, true
+					}
+				}
+			} else if stackAsm.hasRange(0, 1) {
+				// Packet starts at CRYPTO offset 0 (Initial #1) yet doesn't even carry ClientHello.Random
+				// (bytes 0..37): synthetic/malformed probe -> flush immediately in 0ms!
+				g.mu.Unlock()
+				if g.fallback != nil {
+					g.fallback.HandlePacketFunc(sendBack, from, raw)
+				}
+				return nil, true
+			} else {
+				// Out-of-order Initial #2 arrived before Initial #1 (ClientHello.Random not yet present):
+				// cap wait tightly to reorder grace so active probes cannot stall for 750ms.
+				if wait > realityReorderFlushWait {
+					wait = realityReorderFlushWait
+				}
+			}
 			if len(g.pending) >= realityMaxPendingInit {
 				g.sweepLocked(now)
 			}
-			if len(g.pending) >= realityMaxPendingInit || g.closed {
+			ip := from.Addr()
+			if len(g.pending) >= realityMaxPendingInit || g.pendingByIP[ip] >= realityMaxPendingPerIP || g.closed {
 				g.mu.Unlock()
 				if g.fallback != nil {
 					g.fallback.HandlePacketFunc(sendBack, from, raw)
@@ -930,11 +1327,11 @@ func (g *quicRealityGate) InspectPacketFunc(sendBack func([]byte, netip.AddrPort
 			cp := make([]byte, len(raw))
 			copy(cp, raw)
 			heapAsm.rawPkts = [][]byte{cp}
-			wait := g.pendingFlushWait()
 			heapAsm.timer = time.AfterFunc(wait, func() {
 				g.flushPendingToFallback(pdKey, heapAsm)
 			})
 			g.pending[pdKey] = heapAsm
+			g.pendingByIP[ip]++
 			g.mu.Unlock()
 			return nil, true
 		}
@@ -955,10 +1352,7 @@ func (g *quicRealityGate) InspectPacketFunc(sendBack func([]byte, netip.AddrPort
 			}
 		}
 		if !validChunks || (!dupPkt && len(asm.rawPkts) >= realityMaxPendingPkts) {
-			if asm.timer != nil {
-				asm.timer.Stop()
-			}
-			delete(g.pending, pdKey)
+			g.deletePendingLocked(pdKey, asm)
 			buffered := asm.rawPkts
 			g.mu.Unlock()
 			if g.fallback != nil {
@@ -977,13 +1371,24 @@ func (g *quicRealityGate) InspectPacketFunc(sendBack func([]byte, netip.AddrPort
 
 		chBytes, complete := asm.completeClientHello()
 		if !complete {
+			// If ClientHello.Random just arrived via out-of-order Initial #1, validate preTag immediately!
+			if asm.hasRange(0, 38) {
+				if _, preOK := verifyQuicRealityPreTag(g.knockKeys, asm.buf[6:38], now); !preOK {
+					g.deletePendingLocked(pdKey, asm)
+					buffered := asm.rawPkts
+					g.mu.Unlock()
+					if g.fallback != nil {
+						for _, p := range buffered {
+							g.fallback.HandlePacketFunc(sendBack, from, p)
+						}
+					}
+					return nil, true
+				}
+			}
 			g.mu.Unlock()
 			return nil, true
 		}
-		if asm.timer != nil {
-			asm.timer.Stop()
-		}
-		delete(g.pending, pdKey)
+		g.deletePendingLocked(pdKey, asm)
 		buffered := asm.rawPkts
 		authorized := g.authorizeCompleteClientHelloLocked(from, dcidKey, chBytes, now)
 		g.mu.Unlock()
@@ -999,7 +1404,30 @@ func (g *quicRealityGate) InspectPacketFunc(sendBack func([]byte, netip.AddrPort
 		return nil, true
 	}
 
-	// Non-Initial packets (Handshake, 1-RTT CUBIC, ACKs): allow only already-authorized peers.
+	// Non-v1-Initial Long Header packets (QUIC v2 Initial 0xD0 / 0x6b3343cf, Version Negotiation,
+	// 0-RTT, Retry, Handshake): NEVER admit via authPeers[from] alone! Only admit QUIC v1
+	// Handshake (0xE0) packets whose (from, DCID) matches an active server-issued authDCIDs entry.
+	// Everything else (including QUIC v2 Initials from an active authPeers IP:port!) routes to Donor!
+	if len(raw) >= 7 && raw[0]&0x80 != 0 {
+		ver, dcid, _, ok := parseQUICLongHeaderCIDs(raw)
+		if ok && ver == 1 && raw[0]&0xF0 == 0xE0 && len(dcid) >= 4 && len(dcid) <= 20 {
+			pdKey := quicPeerDCIDKey{peer: from, dcid: makeCIDKey(dcid)}
+			g.mu.Lock()
+			if exp, authed := g.authDCIDs[pdKey]; authed && now.Before(exp) {
+				g.authPeers[from] = now.Add(realityPeerAuthTTL)
+				g.mu.Unlock()
+				return nil, false
+			}
+			g.mu.Unlock()
+		}
+		if g.fallback != nil {
+			g.fallback.HandlePacketFunc(sendBack, from, raw)
+		}
+		return nil, true
+	}
+
+	// Short Header packets (1-RTT CUBIC, ACKs): cannot initiate a new TLS handshake;
+	// allow only already-authorized peers.
 	g.mu.Lock()
 	g.maybeSweepLocked(now)
 	exp, authed := g.authPeers[from]
@@ -1116,12 +1544,10 @@ func (g *quicRealityGate) sweepLocked(now time.Time) {
 			delete(g.authPeers, peer)
 		}
 	}
+	pendingTTL := g.pendingFlushWait()
 	for k, p := range g.pending {
-		if now.Sub(p.created) > 2*time.Second {
-			if p.timer != nil {
-				p.timer.Stop()
-			}
-			delete(g.pending, k)
+		if now.Sub(p.created) >= pendingTTL {
+			g.deletePendingLocked(k, p)
 		}
 	}
 	for k, exp := range g.flushedFallback {
@@ -1158,15 +1584,25 @@ func (g *tcpRealityGate) AuthorizeClientHello(br *bufio.Reader) bool {
 		return false
 	}
 	hdr, err := br.Peek(5)
-	if err != nil || hdr[0] != 0x16 || hdr[1] != 0x03 {
+	if err != nil {
+		return false
+	}
+	// Plaintext non-TLS traffic (e.g. HTTP GET /) or invalid TLS major version: forward immediately.
+	if hdr[0] < 0x14 || hdr[0] > 0x17 || hdr[1] != 0x03 {
 		return false
 	}
 	recLen := int(be.Uint16(hdr[3:5]))
-	if recLen < 71 || recLen > 16384 {
+	// RFC 8446 §5.1 invalid record lengths (0 or >16384): Donor itself alerts immediately.
+	if recLen == 0 || recLen > 16384 {
 		return false
 	}
+	// Always peek the full declared TLS record BEFORE checking hdr[0] == 0x16 or recLen >= 71,
+	// eliminating the recLen=70 vs 71 and 0x16 vs 0x17 incomplete-record timing cliffs.
 	fullRec, err := br.Peek(5 + recLen)
 	if err != nil {
+		return false
+	}
+	if hdr[0] != 0x16 || recLen < 71 {
 		return false
 	}
 	parsed, ok := parseTLSClientHelloHandshake(fullRec[5:])

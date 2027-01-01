@@ -219,8 +219,8 @@ func buildMasqueQUICClientTLSConfig(id *Identity, sni string, opts SessionOption
 		ClientSessionCache:     noOpMetaSessionCache{},
 	}
 	if opts.Cover.IsReality() && id != nil && len(id.PeerPub) == ed25519.PublicKeySize {
-		// Embed ML-KEM-768 key_share-bound knock in ClientHello.Random (standard 8B QUIC CID!).
-		cfg.Rand = newQUICRealityRand(deriveRealityKnockKey(id))
+		// Embed ML-KEM-768 key_share + SNI bound knock in ClientHello.Random (standard 8B QUIC CID!).
+		cfg.Rand = newQUICRealityRand(deriveRealityKnockKey(id), sni)
 		// In bare-IP REALITY mode (no custom CA provided), pin the server's Ed25519 certificate
 		// during TLS 1.3 handshake so bearer auth tokens are NEVER leaked if redirected to a donor site.
 		if opts.CAFile == "" && len(opts.CAPEM) == 0 && !opts.TLSInsecure {
@@ -254,9 +254,9 @@ func buildMasqueTCPClientTLSConfig(id *Identity, sni string, opts SessionOptions
 		ClientSessionCache:     noOpMetaSessionCache{},
 	}
 	if opts.Cover.IsReality() && id != nil && len(id.PeerPub) == ed25519.PublicKeySize {
-		// Embed time-bound replay-resistant ML-KEM-768 key_share-bound knock into TLS 1.3
+		// Embed time-bound replay-resistant ML-KEM-768 key_share + SNI bound knock into TLS 1.3
 		// ClientHello.SessionID while keeping ClientRandom 100% unmodified crypto/rand.
-		cfg.Rand = newTCPRealityRand(deriveRealityKnockKey(id))
+		cfg.Rand = newTCPRealityRand(deriveRealityKnockKey(id), sni)
 		if opts.CAFile == "" && len(opts.CAPEM) == 0 && !opts.TLSInsecure {
 			peerPub := id.PeerPub
 			cfg.InsecureSkipVerify = true
@@ -1252,14 +1252,28 @@ func (s *Server) serveMasqueTCP(ln net.Listener, fallbackAddr string) error {
 				}
 				// Buffer full TLS 1.3 PQ ClientHello record (up to 16 KiB + 5B record header)
 				// so tcpGate verifies the ML-KEM-768 key_share binding without consuming stream bytes.
+				// For stalled/incomplete TLS records (>80ms), speculatively open an idle TCP socket to
+				// the donor (sending zero bytes) so incomplete probes close in lockstep with Donor's
+				// own timeout instead of stacking peekDeadline + T_donor.
 				br := bufio.NewReaderSize(rc, 16384+16)
-				_ = rc.SetReadDeadline(time.Now().Add(6 * time.Second))
+				specDial := startTCPRealitySpecDial(s.ctx, rc, donorAddr)
+				_ = rc.SetReadDeadline(time.Now().Add(tcpRealityPeekDeadline))
 				authed := tcpGate.AuthorizeClientHello(br)
 				_ = rc.SetReadDeadline(time.Time{})
 				if !authed {
+					up, upPrefix, donorClosed := specDial.takeForFallback()
+					if donorClosed {
+						_ = rc.Close()
+						return
+					}
+					if up != nil {
+						splicePreDialedConn(&prefixedConn{Conn: rc, r: br}, up, nil, upPrefix)
+						return
+					}
 					spliceWithPrefix(&prefixedConn{Conn: rc, r: br}, nil, donorAddr)
 					return
 				}
+				specDial.cancelAndClose()
 				// Align local ServerHello RTT with VPS <-> Donor handshake RTT so active probes
 				// cannot separate authorized vs. donor-spliced TCP-REALITY connections by latency.
 				sleepWithContext(s.ctx, s.getRealityDonorProfile().tcpPaceDelay())
@@ -1380,6 +1394,159 @@ type tlsPrefixedConn struct {
 	*stdtls.Conn
 	r       io.Reader
 	entryID uint16
+}
+
+const (
+	tcpRealityPeekDeadline = 4 * time.Second
+	tcpRealitySpecDialWait = 80 * time.Millisecond
+)
+
+var tcpRealitySpecDialSem = make(chan struct{}, 128)
+
+// tcpRealitySpecDial aligns stalled/incomplete TCP-REALITY probe timeouts with the
+// donor's own handshake deadline. Fast complete ClientHellos (<80ms) never trigger it;
+// stalled probes open an idle donor socket at 80ms (forwarding zero bytes before auth
+// fails) so Donor's timeout clock runs in parallel rather than stacking after peek timeout.
+type tcpRealitySpecDial struct {
+	mu          sync.Mutex
+	timer       *time.Timer
+	started     bool
+	abandon     bool
+	handoff     bool
+	dialCancel  context.CancelFunc
+	done        chan struct{}
+	up          net.Conn
+	firstByte   [1]byte
+	hasFirst    bool
+	donorClosed atomic.Bool
+}
+
+func startTCPRealitySpecDial(parent context.Context, rc net.Conn, donorAddr string) *tcpRealitySpecDial {
+	if donorAddr == "" {
+		return nil
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	dialCtx, dialCancel := context.WithCancel(parent)
+	d := &tcpRealitySpecDial{
+		dialCancel: dialCancel,
+		done:       make(chan struct{}),
+	}
+	d.timer = time.AfterFunc(tcpRealitySpecDialWait, func() {
+		d.mu.Lock()
+		if d.abandon || d.handoff {
+			d.mu.Unlock()
+			return
+		}
+		d.started = true
+		d.mu.Unlock()
+		defer close(d.done)
+
+		select {
+		case tcpRealitySpecDialSem <- struct{}{}:
+			defer func() { <-tcpRealitySpecDialSem }()
+		default:
+			return
+		}
+
+		dialer := net.Dialer{Timeout: 3 * time.Second}
+		up, err := dialer.DialContext(dialCtx, "tcp", donorAddr)
+		if err != nil {
+			return
+		}
+
+		d.mu.Lock()
+		if d.abandon {
+			d.mu.Unlock()
+			_ = up.Close()
+			return
+		}
+		d.up = up
+		if d.handoff {
+			d.mu.Unlock()
+			return
+		}
+		d.mu.Unlock()
+
+		n, rerr := up.Read(d.firstByte[:])
+		if n > 0 {
+			d.mu.Lock()
+			d.hasFirst = true
+			d.mu.Unlock()
+			return
+		}
+		if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			return
+		}
+		d.mu.Lock()
+		abandoned := d.abandon
+		d.mu.Unlock()
+		if !abandoned {
+			d.donorClosed.Store(true)
+			_ = rc.SetReadDeadline(time.Now())
+		}
+	})
+	return d
+}
+
+func (d *tcpRealitySpecDial) cancelAndClose() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.abandon = true
+	d.timer.Stop()
+	up := d.up
+	d.up = nil
+	d.mu.Unlock()
+	d.dialCancel()
+	if up != nil {
+		_ = up.Close()
+	}
+}
+
+func (d *tcpRealitySpecDial) takeForFallback() (net.Conn, []byte, bool) {
+	if d == nil {
+		return nil, nil, false
+	}
+	d.mu.Lock()
+	d.handoff = true
+	d.timer.Stop()
+	started := d.started
+	up := d.up
+	d.mu.Unlock()
+
+	if !started {
+		d.dialCancel()
+		return nil, nil, false
+	}
+	if up != nil {
+		_ = up.SetReadDeadline(time.Now())
+	}
+	<-d.done
+	d.dialCancel()
+
+	d.mu.Lock()
+	up = d.up
+	var first []byte
+	if d.hasFirst {
+		first = []byte{d.firstByte[0]}
+	}
+	d.up = nil
+	d.mu.Unlock()
+
+	if d.donorClosed.Load() {
+		if up != nil {
+			_ = up.Close()
+		}
+		return nil, nil, true
+	}
+	if up == nil {
+		return nil, nil, false
+	}
+	_ = up.SetReadDeadline(time.Time{})
+	return up, first, false
 }
 
 func (p *tlsPrefixedConn) Read(b []byte) (int, error) { return p.r.Read(b) }

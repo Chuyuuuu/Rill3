@@ -1593,6 +1593,9 @@ func (s *Session) HandleDataDatagramCovered(l *laneState, mode CoverMode, pkt []
 	if err != nil {
 		return
 	}
+	if mode == CoverUPGen && s.server {
+		s.crypto.ConfirmPQDataReceived()
+	}
 	l.rxBytes.Add(uint64(len(pkt)))
 	s.Stats.WireRxBytes.Add(uint64(len(pkt)))
 	s.observePeerSize(l, len(pkt))

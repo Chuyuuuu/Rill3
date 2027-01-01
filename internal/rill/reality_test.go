@@ -988,35 +988,70 @@ func TestDualStackREALITY_HighJitterInitial2_And_ProbeFlush(t *testing.T) {
 		t.Fatalf("Initial #1 prematurely flushed to donor under 250ms jitter (fallback flows=%d, want 0)", flows)
 	}
 
-	// Part B: Verify incomplete probe flushes to donor after flushWait and marks flushedFallback.
+	// Part B: Verify unauthenticated incomplete Initial #1 flushes in 0ms (no 750ms probe oracle),
+	// while a preTag-authenticated incomplete Initial #1 (legitimate client whose Initial #2 dropped)
+	// waits for flushWait before flushing to donor and marking flushedFallback.
 	fb, err := NewFallbackRelay(donorAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate := newQuicRealityGate([][32]byte{deriveRealityKnockKey(srvID)}, fb)
+	knockKey := deriveRealityKnockKey(srvID)
+	gate := newQuicRealityGate([][32]byte{knockKey}, fb)
 	gate.flushWait = 40 * time.Millisecond
 	defer gate.Close()
 
-	// Build a minimal real QUIC v1 Initial carrying only a truncated ClientHello header (declares 1400B body, sends 64B).
-	var truncCH [68]byte
-	truncCH[0] = 0x01 // ClientHello
-	truncCH[1] = 0x00
-	truncCH[2] = 0x05
-	truncCH[3] = 0x78 // 1400 bytes total -> incomplete!
-	truncInit := buildTestQUICInitialPacket(t, []byte{1, 2, 3, 4, 5, 6, 7, 8}, []byte{9, 8, 7, 6, 5, 4, 3, 2}, truncCH[:])
-	peer := netip.MustParseAddrPort("198.51.100.77:54321")
-	if _, intercepted := gate.InspectPacketFunc(func([]byte, netip.AddrPort) {}, truncInit, peer); !intercepted {
-		t.Fatal("expected incomplete Initial #1 to be buffered (intercepted)")
+	// B1: Unauthenticated truncated ClientHello (bogus ClientRandom) MUST flush immediately (0ms).
+	var unauthCH [68]byte
+	unauthCH[0] = 0x01 // ClientHello
+	unauthCH[1] = 0x00
+	unauthCH[2] = 0x05
+	unauthCH[3] = 0x78 // 1400 bytes total -> incomplete
+	unauthCH[4] = 0x03
+	unauthCH[5] = 0x03
+	unauthInit := buildTestQUICInitialPacket(t, []byte{1, 2, 3, 4, 5, 6, 7, 8}, []byte{9, 8, 7, 6, 5, 4, 3, 2}, unauthCH[:])
+	unauthPeer := netip.MustParseAddrPort("198.51.100.76:54321")
+	if _, intercepted := gate.InspectPacketFunc(func([]byte, netip.AddrPort) {}, unauthInit, unauthPeer); !intercepted {
+		t.Fatal("expected unauthenticated incomplete Initial #1 to be intercepted")
 	}
-	if fb.Stats().Flows != 0 {
-		t.Fatal("incomplete Initial #1 flushed before flushWait elapsed")
+	if fb.Stats().Flows != 1 {
+		t.Fatalf("unauthenticated incomplete Initial #1 was NOT flushed in 0ms (flows=%d, want 1)", fb.Stats().Flows)
+	}
+	gate.mu.Lock()
+	if len(gate.pending) != 0 {
+		gate.mu.Unlock()
+		t.Fatalf("unauthenticated incomplete Initial #1 polluted g.pending")
+	}
+	gate.mu.Unlock()
+
+	// B2: PreTag-authenticated truncated ClientHello (legitimate client missing Initial #2)
+	// buffers for flushWait, then flushes and populates flushedFallback.
+	var authCH [68]byte
+	authCH[0] = 0x01 // ClientHello
+	authCH[1] = 0x00
+	authCH[2] = 0x05
+	authCH[3] = 0x78 // 1400 bytes total -> incomplete
+	authCH[4] = 0x03
+	authCH[5] = 0x03
+	var salt [realityQUICSaltLen]byte
+	_, _ = rand.Read(salt[:])
+	preTag := computeQuicRealityPreTag(knockKey, realityTimeBucket(time.Now()), salt)
+	copy(authCH[6:6+realityQUICSaltLen], salt[:])
+	copy(authCH[6+realityQUICSaltLen:6+realityQUICSaltLen+realityQUICPreTagLen], preTag[:])
+
+	authInit := buildTestQUICInitialPacket(t, []byte{2, 2, 3, 4, 5, 6, 7, 8}, []byte{9, 8, 7, 6, 5, 4, 3, 2}, authCH[:])
+	peer := netip.MustParseAddrPort("198.51.100.77:54321")
+	if _, intercepted := gate.InspectPacketFunc(func([]byte, netip.AddrPort) {}, authInit, peer); !intercepted {
+		t.Fatal("expected authenticated incomplete Initial #1 to be buffered (intercepted)")
+	}
+	if fb.Stats().Flows != 1 {
+		t.Fatalf("authenticated incomplete Initial #1 flushed before flushWait elapsed (flows=%d, want 1)", fb.Stats().Flows)
 	}
 	time.Sleep(100 * time.Millisecond)
-	if fb.Stats().Flows == 0 {
-		t.Fatal("incomplete Initial #1 did NOT flush to donor after flushWait")
+	if fb.Stats().Flows < 2 {
+		t.Fatalf("authenticated incomplete Initial #1 did NOT flush to donor after flushWait (flows=%d, want >=2)", fb.Stats().Flows)
 	}
 	// Late duplicate/stray fragment after flush must go straight to fallback without re-buffering.
-	if _, intercepted := gate.InspectPacketFunc(func([]byte, netip.AddrPort) {}, truncInit, peer); !intercepted {
+	if _, intercepted := gate.InspectPacketFunc(func([]byte, netip.AddrPort) {}, authInit, peer); !intercepted {
 		t.Fatal("expected post-flush stray Initial to forward directly to fallback")
 	}
 	gate.mu.Lock()

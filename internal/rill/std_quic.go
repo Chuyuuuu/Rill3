@@ -924,6 +924,8 @@ func (s *Server) serveStdQUIC(sockets ...*net.UDPConn) error {
 	if s.useRealityGate() {
 		donorProf = s.getRealityDonorProfile()
 		srvCIDLen = donorProf.effectiveQUICServerCIDLen()
+		// Restrict bare-IP REALITY strictly to QUIC v1 so QUIC v2 Initials can never bypass quicRealityGate.
+		quicConf.Versions = []quic.Version{quic.Version1}
 	}
 	if !cubicMode || donorProf != nil {
 		tlsConf.GetConfigForClient = func(chi *mtls.ClientHelloInfo) (*mtls.Config, error) {
