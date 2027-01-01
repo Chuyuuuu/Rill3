@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Chuyuuuu/Rill3/internal/rill"
@@ -261,19 +264,68 @@ type mihomoProxyEntry struct {
 	Port   int
 }
 
-func (m *AppManager) snapshotMihomoEntries() ([]mihomoProxyEntry, []string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+type mihomoSnapshot struct {
+	entries       []mihomoProxyEntry
+	directDomains []string
+	directIPRules []string
+	excludeCIDRs  []string
+}
 
+func isMihomoPublicIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	fakeV4 := netip.MustParsePrefix("198.18.0.0/15")
+	tunV4 := netip.MustParsePrefix("172.19.0.0/24")
+	tunV6 := netip.MustParsePrefix("fdfe:dcba:9876::/48")
+	if fakeV4.Contains(addr) || tunV4.Contains(addr) || tunV6.Contains(addr) {
+		return false
+	}
+	return true
+}
+
+func defaultMihomoResolveHost(ctx context.Context, host string) ([]netip.Addr, error) {
+	return rill.ResolveHostBypassTUN(ctx, host, false)
+}
+
+func (m *AppManager) snapshotMihomoEntries() (mihomoSnapshot, error) {
+	m.mu.Lock()
 	if len(m.bundle.Nodes) == 0 {
-		return nil, nil, fmt.Errorf("no Rill nodes configured")
+		m.mu.Unlock()
+		return mihomoSnapshot{}, fmt.Errorf("no Rill nodes configured")
 	}
 
 	names := sortedNames(m.bundle.Nodes)
 	planned := resolveNodeListenMap(m.bundle.Nodes)
+	resolveFn := m.mihomoResolveHost
 	entries := make([]mihomoProxyEntry, 0, len(names))
-	directRulesSet := make(map[string]bool)
-	var directRules []string
+	domainSet := make(map[string]struct{})
+	ipRuleSet := make(map[string]struct{})
+	excludeSet := make(map[string]struct{})
+
+	addDirectIP := func(addr netip.Addr, includeExclude bool) {
+		addr = addr.Unmap()
+		if !addr.IsValid() || addr.IsLoopback() {
+			return
+		}
+		var cidr, rule string
+		if addr.Is4() {
+			cidr = addr.String() + "/32"
+			rule = "IP-CIDR," + cidr + ",DIRECT,no-resolve"
+		} else {
+			cidr = addr.String() + "/128"
+			rule = "IP-CIDR6," + cidr + ",DIRECT,no-resolve"
+		}
+		ipRuleSet[rule] = struct{}{}
+		if includeExclude && isMihomoPublicIP(addr) {
+			excludeSet[cidr] = struct{}{}
+		}
+	}
 
 	addDirectHost := func(hostPort string) {
 		hostPort = strings.TrimSpace(hostPort)
@@ -284,27 +336,15 @@ func (m *AppManager) snapshotMihomoEntries() ([]mihomoProxyEntry, []string, erro
 		if err != nil {
 			host = strings.Trim(hostPort, "[]")
 		}
+		host = strings.TrimSpace(host)
 		if host == "" {
 			return
 		}
-		var rule string
 		if addr, perr := netip.ParseAddr(host); perr == nil {
-			addr = addr.Unmap()
-			if addr.IsLoopback() {
-				return
-			}
-			if addr.Is4() {
-				rule = fmt.Sprintf("IP-CIDR,%s/32,DIRECT,no-resolve", addr.String())
-			} else {
-				rule = fmt.Sprintf("IP-CIDR6,%s/128,DIRECT,no-resolve", addr.String())
-			}
-		} else {
-			rule = fmt.Sprintf("DOMAIN,%s,DIRECT", host)
+			addDirectIP(addr, true)
+			return
 		}
-		if !directRulesSet[rule] {
-			directRulesSet[rule] = true
-			directRules = append(directRules, rule)
-		}
+		domainSet[strings.ToLower(host)] = struct{}{}
 	}
 
 	for _, name := range names {
@@ -339,11 +379,68 @@ func (m *AppManager) snapshotMihomoEntries() ([]mihomoProxyEntry, []string, erro
 			Port:   p,
 		})
 	}
-	sort.Strings(directRules)
+	m.mu.Unlock()
+
 	if len(entries) == 0 {
-		return nil, nil, fmt.Errorf("no valid local proxy ports")
+		return mihomoSnapshot{}, fmt.Errorf("no valid local proxy ports")
 	}
-	return entries, directRules, nil
+
+	domains := make([]string, 0, len(domainSet))
+	for dom := range domainSet {
+		domains = append(domains, dom)
+	}
+	sort.Strings(domains)
+
+	// Concurrently resolve Rill upstream server domains outside m.mu (with a tight timeout)
+	// so TUN mode has explicit IP-CIDR anti-loop rules and tun.route-exclude-address entries
+	// even if DNS/Sniffer are overridden by a third-party client.
+	if len(domains) > 0 {
+		if resolveFn == nil {
+			resolveFn = defaultMihomoResolveHost
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+		var wg sync.WaitGroup
+		var resMu sync.Mutex
+		for _, dom := range domains {
+			dom := dom
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ips, err := resolveFn(ctx, dom)
+				if err != nil || len(ips) == 0 {
+					return
+				}
+				resMu.Lock()
+				for _, ip := range ips {
+					if isMihomoPublicIP(ip) {
+						addDirectIP(ip, true)
+					}
+				}
+				resMu.Unlock()
+			}()
+		}
+		wg.Wait()
+		cancel()
+	}
+
+	ipRules := make([]string, 0, len(ipRuleSet))
+	for r := range ipRuleSet {
+		ipRules = append(ipRules, r)
+	}
+	sort.Strings(ipRules)
+
+	excludeCIDRs := make([]string, 0, len(excludeSet))
+	for c := range excludeSet {
+		excludeCIDRs = append(excludeCIDRs, c)
+	}
+	sort.Strings(excludeCIDRs)
+
+	return mihomoSnapshot{
+		entries:       entries,
+		directDomains: domains,
+		directIPRules: ipRules,
+		excludeCIDRs:  excludeCIDRs,
+	}, nil
 }
 
 func sanitizeYAMLName(s string) string {
@@ -355,24 +452,57 @@ func sanitizeYAMLName(s string) string {
 	return out
 }
 
+func mihomoAntiLoopProcesses() []string {
+	base := []string{
+		"Rill",
+		"rill-gui",
+		"rill-gui-windows-amd64.exe",
+		"rill-gui-linux-amd64",
+		"rill-gui-linux-arm64",
+		"rill-tty-linux-amd64",
+		"rill-tty-linux-arm64",
+		"rill-client",
+		"rill-cli-darwin-arm64",
+		"rill-cli-darwin-amd64",
+		"rill-cli-linux-amd64",
+		"rill-cli-linux-arm64",
+		"rill-cli-windows-amd64.exe",
+	}
+	seen := make(map[string]struct{}, len(base)+1)
+	for _, p := range base {
+		seen[p] = struct{}{}
+	}
+	if exe, err := os.Executable(); err == nil {
+		name := strings.TrimSpace(filepath.Base(exe))
+		if name != "" && !strings.HasSuffix(name, ".test") {
+			if _, ok := seen[name]; !ok {
+				base = append(base, name)
+			}
+		}
+	}
+	return base
+}
+
 // BuildMihomoProvidersYAML builds a pure `proxies:` YAML usable as a Mihomo proxy-provider.
 func (m *AppManager) BuildMihomoProvidersYAML() (string, error) {
-	entries, _, err := m.snapshotMihomoEntries()
+	snap, err := m.snapshotMihomoEntries()
 	if err != nil {
 		return "", err
 	}
 	var sb strings.Builder
 	sb.WriteString("proxies:\n")
-	for _, e := range entries {
+	for _, e := range snap.entries {
 		fmt.Fprintf(&sb, "  - { name: %q, type: socks5, server: %s, port: %d, udp: true }\n", e.Name, e.Server, e.Port)
 	}
 	return sb.String(), nil
 }
 
 // BuildMihomoSubscriptionYAML generates a ready-to-use Mihomo/Clash subscription with
-// automatic Rill server anti-loop rules, LAN/private direct rules, and built-in direct/proxy routing rules.
+// built-in Fake-IP DNS (without binding port 53 to avoid dnsmasq/systemd-resolved conflicts),
+// TLS/HTTP/QUIC sniffer, Rill server anti-loop & TUN route-exclude-address rules, LAN/private
+// direct rules, CN direct routing, and proxied HTTP/3 QUIC fallback to TCP.
 func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
-	entries, directServerRules, err := m.snapshotMihomoEntries()
+	snap, err := m.snapshotMihomoEntries()
 	if err != nil {
 		return "", err
 	}
@@ -383,8 +513,95 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 	sb.WriteString("ipv6: true\n")
 	sb.WriteString("log-level: info\n\n")
 
-	sb.WriteString("proxies:\n")
-	for _, e := range entries {
+	// Built-in Fake-IP DNS so TUN mode works cleanly without DNS poisoning or host :53 conflicts.
+	sb.WriteString("dns:\n")
+	sb.WriteString("  enable: true\n")
+	sb.WriteString("  ipv6: true\n")
+	sb.WriteString("  enhanced-mode: fake-ip\n")
+	sb.WriteString("  fake-ip-range: 198.18.0.1/16\n")
+	sb.WriteString("  fake-ip-range6: fdfe:dcba:9876::1/64\n")
+	sb.WriteString("  fake-ip-filter-mode: blacklist\n")
+	sb.WriteString("  use-hosts: true\n")
+	sb.WriteString("  use-system-hosts: true\n")
+	sb.WriteString("  respect-rules: false\n")
+	sb.WriteString("  fake-ip-filter:\n")
+	for _, dom := range snap.directDomains {
+		fmt.Fprintf(&sb, "    - %q\n", dom)
+	}
+	for _, pat := range []string{
+		"+.lan",
+		"+.local",
+		"+.localdomain",
+		"+.localhost",
+		"+.home.arpa",
+		"+.arpa",
+		"+.test",
+		"time.*.com",
+		"ntp.*.com",
+		"+.pool.ntp.org",
+		"+.msftconnecttest.com",
+		"+.msftncsi.com",
+		"localhost.ptlogin2.qq.com",
+		"+.stun.*.*",
+		"+.stun.*.*.*",
+	} {
+		fmt.Fprintf(&sb, "    - %q\n", pat)
+	}
+	sb.WriteString("  default-nameserver:\n")
+	sb.WriteString("    - 223.5.5.5\n")
+	sb.WriteString("    - 119.29.29.29\n")
+	sb.WriteString("    - 8.8.8.8\n")
+	sb.WriteString("    - 1.1.1.1\n")
+	sb.WriteString("  proxy-server-nameserver:\n")
+	sb.WriteString("    - 223.5.5.5\n")
+	sb.WriteString("    - 119.29.29.29\n")
+	sb.WriteString("  direct-nameserver:\n")
+	sb.WriteString("    - https://doh.pub/dns-query\n")
+	sb.WriteString("    - https://dns.alidns.com/dns-query\n")
+	sb.WriteString("    - 223.5.5.5\n")
+	sb.WriteString("    - 119.29.29.29\n")
+	sb.WriteString("  nameserver:\n")
+	sb.WriteString("    - https://doh.pub/dns-query\n")
+	sb.WriteString("    - https://dns.alidns.com/dns-query\n")
+	sb.WriteString("  nameserver-policy:\n")
+	for _, dom := range snap.directDomains {
+		fmt.Fprintf(&sb, "    %q:\n", dom)
+		sb.WriteString("      - 223.5.5.5\n")
+		sb.WriteString("      - 119.29.29.29\n")
+	}
+	for _, localDom := range []string{"+.lan", "+.local", "+.localdomain", "+.localhost", "+.home.arpa", "+.test"} {
+		fmt.Fprintf(&sb, "    %q: system\n", localDom)
+	}
+
+	// Domain sniffer recovers hostnames for apps bypassing Fake-IP (e.g. browser DoH / direct IPs).
+	sb.WriteString("\nsniffer:\n")
+	sb.WriteString("  enable: true\n")
+	sb.WriteString("  parse-pure-ip: true\n")
+	sb.WriteString("  override-destination: true\n")
+	sb.WriteString("  sniff:\n")
+	sb.WriteString("    HTTP:\n")
+	sb.WriteString("      ports: [80, 8080-8880]\n")
+	sb.WriteString("      override-destination: true\n")
+	sb.WriteString("    TLS:\n")
+	sb.WriteString("      ports: [443, 8443]\n")
+	sb.WriteString("    QUIC:\n")
+	sb.WriteString("      ports: [443, 8443]\n")
+	sb.WriteString("  skip-domain:\n")
+	sb.WriteString("    - \"Mijia Cloud\"\n")
+	sb.WriteString("    - \"+.push.apple.com\"\n")
+
+	// Exclude Rill upstream server IPs from TUN auto-route so Rill's own encrypted lanes
+	// never double-traverse TUN even on clients without socket-level interface binding.
+	if len(snap.excludeCIDRs) > 0 {
+		sb.WriteString("\ntun:\n")
+		sb.WriteString("  route-exclude-address:\n")
+		for _, cidr := range snap.excludeCIDRs {
+			fmt.Fprintf(&sb, "    - %s\n", cidr)
+		}
+	}
+
+	sb.WriteString("\nproxies:\n")
+	for _, e := range snap.entries {
 		fmt.Fprintf(&sb, "  - { name: %q, type: socks5, server: %s, port: %d, udp: true }\n", e.Name, e.Server, e.Port)
 	}
 
@@ -394,7 +611,7 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 	sb.WriteString("    proxies:\n")
 	sb.WriteString("      - 自动测速\n")
 	sb.WriteString("      - 故障转移\n")
-	for _, e := range entries {
+	for _, e := range snap.entries {
 		fmt.Fprintf(&sb, "      - %q\n", e.Name)
 	}
 	sb.WriteString("      - DIRECT\n")
@@ -405,7 +622,7 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 	sb.WriteString("    interval: 300\n")
 	sb.WriteString("    tolerance: 50\n")
 	sb.WriteString("    proxies:\n")
-	for _, e := range entries {
+	for _, e := range snap.entries {
 		fmt.Fprintf(&sb, "      - %q\n", e.Name)
 	}
 
@@ -414,25 +631,20 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 	sb.WriteString("    url: https://www.gstatic.com/generate_204\n")
 	sb.WriteString("    interval: 300\n")
 	sb.WriteString("    proxies:\n")
-	for _, e := range entries {
+	for _, e := range snap.entries {
 		fmt.Fprintf(&sb, "      - %q\n", e.Name)
 	}
 
 	sb.WriteString("\nrules:\n")
 	// 1) Anti-loop protection: bypass Rill processes & Rill upstream server endpoints even in TUN mode.
 	sb.WriteString("  # Rill anti-loop rules (prevent TUN / system proxy loop)\n")
-	for _, proc := range []string{
-		"Rill",
-		"rill-gui",
-		"rill-gui-windows-amd64.exe",
-		"rill-gui-linux-amd64",
-		"rill-gui-linux-arm64",
-		"rill-tty-linux-amd64",
-		"rill-tty-linux-arm64",
-	} {
+	for _, proc := range mihomoAntiLoopProcesses() {
 		fmt.Fprintf(&sb, "  - PROCESS-NAME,%s,DIRECT\n", proc)
 	}
-	for _, rule := range directServerRules {
+	for _, dom := range snap.directDomains {
+		fmt.Fprintf(&sb, "  - DOMAIN,%s,DIRECT\n", dom)
+	}
+	for _, rule := range snap.directIPRules {
 		fmt.Fprintf(&sb, "  - %s\n", rule)
 	}
 
@@ -466,9 +678,14 @@ func (m *AppManager) BuildMihomoSubscriptionYAML() (string, error) {
 		fmt.Fprintf(&sb, "  - DOMAIN-SUFFIX,%s,DIRECT\n", dom)
 	}
 	sb.WriteString("  - GEOIP,LAN,DIRECT,no-resolve\n")
-	sb.WriteString("  - GEOIP,CN,DIRECT,no-resolve\n")
+	sb.WriteString("  - GEOIP,CN,DIRECT\n")
 
-	// 4) Default routed traffic through Rill.
+	// 4) Reject proxied HTTP/3 QUIC (UDP/443) so browsers cleanly fall back to HTTP/2 TCP
+	// instead of suffering QUIC-over-tunnel double congestion control and datagram MTU drops.
+	sb.WriteString("  # Avoid proxied QUIC-over-tunnel stalls (domestic/LAN UDP 443 already matched DIRECT above)\n")
+	sb.WriteString("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n")
+
+	// 5) Default routed traffic through Rill.
 	sb.WriteString("  # Default proxy traffic via Rill\n")
 	sb.WriteString("  - MATCH,节点选择\n")
 

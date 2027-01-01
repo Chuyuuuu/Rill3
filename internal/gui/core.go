@@ -161,8 +161,9 @@ type AppManager struct {
 	upMbps        float64
 	traffic       *trafficStore
 	logs          *logBuffer
-	onChange      func()
-	subHTTPClient *http.Client
+	onChange          func()
+	subHTTPClient     *http.Client
+	mihomoResolveHost func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 func newAppManager(cfgPath string, settings AppSettings, logs *logBuffer) *AppManager {
@@ -575,7 +576,7 @@ func (m *AppManager) ApplyConfigJSON(filename, content string) (string, error) {
 	return dst, nil
 }
 
-func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverride string, allowLAN, socksOnly bool, globalIfaces []string) (*runningNode, error) {
+func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverride string, allowLAN, socksOnly, autoBypassTUN bool, globalIfaces []string) (*runningNode, error) {
 	applyDefaults(&cfg)
 	if listenOverride != "" {
 		cfg.Listen = listenOverride
@@ -679,6 +680,7 @@ func (m *AppManager) startRunner(name string, cfg rill.ClientConfig, listenOverr
 			Stats:           false,
 			Interface:       cfg.Interface,
 			Interfaces:      globalIfaces,
+			AutoBypassTUN:   autoBypassTUN,
 			ServerPorts:     parsedPorts,
 		},
 	}
@@ -871,7 +873,7 @@ func (m *AppManager) connectOp(nodeName, mode string) error {
 
 	started := make(map[string]*runningNode, len(targets))
 	for _, tgt := range targets {
-		rn, err := m.startRunner(tgt.name, tgt.cfg, tgt.listen, settings.AllowLAN, settings.SocksOnly, tgt.effIfaces)
+		rn, err := m.startRunner(tgt.name, tgt.cfg, tgt.listen, settings.AllowLAN, settings.SocksOnly, settings.MihomoCompanion, tgt.effIfaces)
 		if err != nil {
 			for name, r := range started {
 				_ = r.ln.Close()
@@ -1154,7 +1156,7 @@ func (m *AppManager) ProbeNode(name string) probeResult {
 		proxyAddr = existing.listen
 	} else {
 		effIfaces := resolveEffectiveInterfaces(cfg, settings)
-		rn, err := m.startRunner(name+"-probe", cfg, "127.0.0.1:0", false, false, effIfaces)
+		rn, err := m.startRunner(name+"-probe", cfg, "127.0.0.1:0", false, false, settings.MihomoCompanion, effIfaces)
 		if err != nil {
 			res := probeResult{OK: false, Error: err.Error(), TestedAt: time.Now().Unix()}
 			m.mu.Lock()

@@ -28,6 +28,9 @@ func bindInterface(d *net.Dialer, name string) error {
 		var e error
 		if err := c.Control(func(fd uintptr) {
 			if network == "tcp6" || network == "udp6" {
+				if network == "udp6" {
+					_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1)
+				}
 				e = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF, iface.Index)
 			} else {
 				e = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, iface.Index)

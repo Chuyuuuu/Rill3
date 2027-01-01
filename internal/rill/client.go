@@ -74,6 +74,15 @@ type Client struct {
 	dynInterfaces []string
 	laneDialSeq   atomic.Uint32
 
+	// Short-TTL cache for dynamic primary physical uplink interface discovery (TUN bypass).
+	bypassMu         sync.Mutex
+	bypassCacheV4    string
+	bypassCacheV4At  time.Time
+	bypassCacheV6    string
+	bypassCacheV6At  time.Time
+	proxyTunCacheVal bool
+	proxyTunCacheAt  time.Time
+
 	// Active SOCKS5 UDP ASSOCIATE local relays keyed by flowID.
 	udpMu    sync.RWMutex
 	udpFlows map[uint32]*clientUDPRelay
@@ -165,6 +174,92 @@ func (c *Client) Close() {
 	}
 }
 
+const bypassIfaceCacheTTL = 3 * time.Second
+
+func (c *Client) shouldAutoBypassTUN() bool {
+	if c.BindSocketFunc != nil {
+		return false
+	}
+	if c.Options.AutoBypassTUN {
+		return true
+	}
+	now := time.Now()
+	c.bypassMu.Lock()
+	if !c.proxyTunCacheAt.IsZero() && now.Sub(c.proxyTunCacheAt) < bypassIfaceCacheTTL {
+		v := c.proxyTunCacheVal
+		c.bypassMu.Unlock()
+		return v
+	}
+	c.bypassMu.Unlock()
+
+	active := IsProxyTunActive()
+	c.bypassMu.Lock()
+	c.proxyTunCacheVal = active
+	c.proxyTunCacheAt = time.Now()
+	c.bypassMu.Unlock()
+	return active
+}
+
+func (c *Client) cachedPrimaryPhysicalIface(isV6 bool) string {
+	now := time.Now()
+	c.bypassMu.Lock()
+	if isV6 {
+		if !c.bypassCacheV6At.IsZero() && now.Sub(c.bypassCacheV6At) < bypassIfaceCacheTTL {
+			v := c.bypassCacheV6
+			c.bypassMu.Unlock()
+			return v
+		}
+	} else {
+		if !c.bypassCacheV4At.IsZero() && now.Sub(c.bypassCacheV4At) < bypassIfaceCacheTTL {
+			v := c.bypassCacheV4
+			c.bypassMu.Unlock()
+			return v
+		}
+	}
+	c.bypassMu.Unlock()
+
+	found := DiscoverPrimaryPhysicalInterface(isV6)
+	c.bypassMu.Lock()
+	if isV6 {
+		c.bypassCacheV6 = found
+		c.bypassCacheV6At = time.Now()
+	} else {
+		c.bypassCacheV4 = found
+		c.bypassCacheV4At = time.Now()
+	}
+	c.bypassMu.Unlock()
+	return found
+}
+
+func (c *Client) invalidateBypassIfaceCache() {
+	c.bypassMu.Lock()
+	c.bypassCacheV4 = ""
+	c.bypassCacheV4At = time.Time{}
+	c.bypassCacheV6 = ""
+	c.bypassCacheV6At = time.Time{}
+	c.proxyTunCacheAt = time.Time{}
+	c.bypassMu.Unlock()
+}
+
+// effectiveBypassIface returns the interface to bind for an outbound upstream socket.
+// Explicit per-entry/per-node/multihome interface pinning always wins; otherwise, for
+// public internet endpoints when TUN bypass is active, returns the primary physical NIC.
+func (c *Client) effectiveBypassIface(targetIP netip.Addr, explicitIface string) string {
+	if s := strings.TrimSpace(explicitIface); s != "" {
+		return s
+	}
+	if c.BindSocketFunc != nil {
+		return ""
+	}
+	if targetIP.IsValid() && !isPublicRoutableAddr(targetIP) {
+		return ""
+	}
+	if !c.shouldAutoBypassTUN() {
+		return ""
+	}
+	return c.cachedPrimaryPhysicalIface(targetIP.Is6())
+}
+
 func (c *Client) resolveTarget(endpoint string, portOverride uint16) (netip.AddrPort, bool, error) {
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil {
@@ -181,14 +276,30 @@ func (c *Client) resolveTarget(endpoint string, portOverride uint16) (netip.Addr
 		ip = ip.Unmap()
 		return netip.AddrPortFrom(ip, uint16(portNum)), ip.Is6(), nil
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(c.ctx, "ip4", host)
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
 	if err != nil || len(ips) == 0 {
-		ips, err = net.DefaultResolver.LookupNetIP(c.ctx, "ip", host)
-		if err != nil || len(ips) == 0 {
-			return netip.AddrPort{}, false, err
+		ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
+	realIPs := filterRealTargetIPs(ips)
+	if len(realIPs) == 0 && (len(ips) > 0 || c.shouldAutoBypassTUN()) {
+		// System resolver either returned a Fake-IP (198.18.x.x / fdfe:dcba:9876::x) or failed
+		// while a proxy TUN was switching DNS; resolve directly over the physical uplink NIC.
+		if bypassIPs, berr := ResolveHostBypassTUN(ctx, host, true); berr == nil && len(bypassIPs) > 0 {
+			realIPs = bypassIPs
+			err = nil
 		}
 	}
-	ip := ips[0].Unmap()
+	if len(realIPs) == 0 {
+		if err != nil {
+			return netip.AddrPort{}, false, err
+		}
+		return netip.AddrPort{}, false, fmt.Errorf("no real IP resolved for %s", host)
+	}
+	ip := realIPs[0].Unmap()
 	return netip.AddrPortFrom(ip, uint16(portNum)), ip.Is6(), nil
 }
 
@@ -201,7 +312,25 @@ func (c *Client) dialEndpoint(endpoint string, portOverride uint16) (*net.UDPCon
 	if isV6 {
 		network = "udp6"
 	}
-	conn, err := c.dialer.DialContext(c.ctx, network, remote.String())
+	explicitIface := strings.TrimSpace(c.Options.Interface)
+	effIface := c.effectiveBypassIface(remote.Addr(), explicitIface)
+	autoBypass := explicitIface == "" && effIface != ""
+	var conn net.Conn
+	if autoBypass {
+		d := net.Dialer{Timeout: 6 * time.Second}
+		if berr := bindInterface(&d, effIface); berr == nil {
+			conn, err = d.DialContext(c.ctx, network, remote.String())
+			if err != nil {
+				c.invalidateBypassIfaceCache()
+				conn, err = c.dialer.DialContext(c.ctx, network, remote.String())
+			}
+		} else {
+			c.invalidateBypassIfaceCache()
+			conn, err = c.dialer.DialContext(c.ctx, network, remote.String())
+		}
+	} else {
+		conn, err = c.dialer.DialContext(c.ctx, network, remote.String())
+	}
 	if err != nil {
 		return nil, netip.AddrPort{}, false, SocketCaps{}, err
 	}

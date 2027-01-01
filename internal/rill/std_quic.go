@@ -1369,7 +1369,16 @@ func (c *Client) dialStdQUICConnWithTarget(
 	}
 	cubicMode := strings.EqualFold(c.Options.QuicCC, "cubic")
 	maybeDisableUnusedQuicECN(c.Options.QuicCC)
-	sock, err = c.listenClientQUICSocketForIface(isV6, ifaceName)
+	explicitIface := strings.TrimSpace(ifaceName)
+	effIface := c.effectiveBypassIface(remote.Addr(), explicitIface)
+	autoBypass := explicitIface == "" && effIface != ""
+	sock, err = c.listenClientQUICSocketForIface(isV6, effIface)
+	if err != nil && autoBypass {
+		c.invalidateBypassIfaceCache()
+		effIface = ""
+		autoBypass = false
+		sock, err = c.listenClientQUICSocketForIface(isV6, "")
+	}
 	if err != nil {
 		return
 	}
@@ -1399,6 +1408,9 @@ func (c *Client) dialStdQUICConnWithTarget(
 
 	conn, err = tr.Dial(dialCtx, net.UDPAddrFromAddrPort(remote), tlsConf, quicConf)
 	if err != nil {
+		if autoBypass {
+			c.invalidateBypassIfaceCache()
+		}
 		_ = tr.Close()
 		_ = sock.Close()
 		return

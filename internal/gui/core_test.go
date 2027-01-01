@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -178,6 +179,15 @@ func TestMihomoCompanionAndSubscriptionYAML(t *testing.T) {
 		Mode:          "single",
 		MihomoSubAddr: "127.0.0.1:0",
 	}, newLogBuffer(64, io.Discard))
+	mgr.mihomoResolveHost = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "proxy.example.com" {
+			return []netip.Addr{
+				netip.MustParseAddr("198.18.0.99"), // Fake-IP must be filtered out
+				netip.MustParseAddr("198.51.100.42"),
+			}, nil
+		}
+		return nil, nil
+	}
 
 	if err := mgr.SetMihomoCompanion(true); err != nil {
 		t.Fatalf("SetMihomoCompanion(true): %v", err)
@@ -186,6 +196,15 @@ func TestMihomoCompanionAndSubscriptionYAML(t *testing.T) {
 		mgr.StopMihomoSub()
 		mgr.Disconnect()
 	}()
+
+	mgr.mu.Lock()
+	for name, rn := range mgr.runners {
+		if !rn.cli.Options.AutoBypassTUN {
+			mgr.mu.Unlock()
+			t.Fatalf("runner %q expected AutoBypassTUN=true in Mihomo Companion mode", name)
+		}
+	}
+	mgr.mu.Unlock()
 
 	subURL, provURL, running := mgr.MihomoSubURLs()
 	if !running {
@@ -204,6 +223,17 @@ func TestMihomoCompanionAndSubscriptionYAML(t *testing.T) {
 	yamlText := string(bodyBytes)
 
 	mustContain := []string{
+		`dns:`,
+		`enable: true`,
+		`enhanced-mode: fake-ip`,
+		`fake-ip-range: 198.18.0.1/16`,
+		`"proxy.example.com"`,
+		`sniffer:`,
+		`parse-pure-ip: true`,
+		`route-exclude-address:`,
+		`203.0.113.10/32`,
+		`2001:db8::10/128`,
+		`198.51.100.42/32`,
 		`name: "Rill-hk", type: socks5, server: 127.0.0.1`,
 		`name: "Rill-us", type: socks5, server: 127.0.0.1`,
 		`udp: true`,
@@ -212,15 +242,24 @@ func TestMihomoCompanionAndSubscriptionYAML(t *testing.T) {
 		`name: 故障转移`,
 		`PROCESS-NAME,Rill,DIRECT`,
 		`IP-CIDR,203.0.113.10/32,DIRECT,no-resolve`,
+		`IP-CIDR,198.51.100.42/32,DIRECT,no-resolve`,
 		`IP-CIDR6,2001:db8::10/128,DIRECT,no-resolve`,
 		`DOMAIN,proxy.example.com,DIRECT`,
-		`GEOIP,CN,DIRECT,no-resolve`,
+		`GEOIP,LAN,DIRECT,no-resolve`,
+		`GEOIP,CN,DIRECT`,
+		`AND,((NETWORK,UDP),(DST-PORT,443)),REJECT`,
 		`MATCH,节点选择`,
 	}
 	for _, want := range mustContain {
 		if !strings.Contains(yamlText, want) {
 			t.Errorf("subscription YAML missing %q\n--- YAML ---\n%s", want, yamlText)
 		}
+	}
+	if strings.Contains(yamlText, "198.18.0.99") {
+		t.Errorf("subscription YAML must filter Fake-IP 198.18.0.99 out of rules/exclude:\n%s", yamlText)
+	}
+	if strings.Contains(yamlText, "listen: :53") {
+		t.Errorf("subscription YAML must not bind host port 53:\n%s", yamlText)
 	}
 
 	respP, err := http.Get(provURL)

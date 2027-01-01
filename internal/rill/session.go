@@ -70,6 +70,7 @@ type SessionOptions struct {
 	Stats           bool
 	Interface       string
 	Interfaces      []string // Optional multi-interface list for TrafficSliver multihoming
+	AutoBypassTUN   bool     // Automatically bind public upstream sockets to the primary physical NIC to bypass proxy TUN interfaces
 	ServerPorts     []uint16
 }
 

@@ -192,16 +192,21 @@ func isVirtualMultihomeIfaceName(name string) bool {
 		return true
 	}
 	for _, prefix := range []string{
-		"lo", "utun", "awdl", "llw", "anpi", "ap", "bridge", "gif", "stf", "vmenet",
+		"lo", "utun", "awdl", "llw", "anpi", "ap", "bridge", "gif", "stf", "vmenet", "feth",
 		"docker", "br-", "veth", "cni", "flannel", "kube", "virbr", "vmnet", "vboxnet",
-		"tailscale", "zt", "wg", "tun", "tap", "clash", "mihomo", "meta", "sing",
+		"tailscale", "zt", "wg", "tun", "tap", "clash", "mihomo", "meta", "sing", "easytier",
+		"flclash", "verge", "surge", "stash", "ipsec", "nebula",
 		"wintun", "vethernet", "npcap", "teredo", "isatap", "loopback",
 	} {
 		if strings.HasPrefix(low, prefix) {
 			return true
 		}
 	}
-	for _, sub := range []string{"loopback", "wintun", "vmware", "virtualbox", "hyper-v", "tailscale", "wireguard", "zerotier"} {
+	for _, sub := range []string{
+		"loopback", "wintun", "vmware", "virtualbox", "hyper-v", "tailscale", "wireguard",
+		"zerotier", "easytier", "clash", "mihomo", "sing-box", "flclash", "openvpn",
+		"tap-windows", "nordlynx", "mullvad", "trustagent",
+	} {
 		if strings.Contains(low, sub) {
 			return true
 		}
@@ -216,7 +221,191 @@ var (
 )
 
 func isProxyTunReservedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
 	return fakeIPPrefix.Contains(addr) || rillTunV4.Contains(addr) || rillTunV6.Contains(addr)
+}
+
+func isPublicRoutableAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
+		isProxyTunReservedAddr(addr) {
+		return false
+	}
+	return true
+}
+
+func interfaceHasRoutableFamily(ifc *net.Interface, isV6 bool) bool {
+	if ifc == nil {
+		return false
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.Is6() != isV6 || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
+			addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
+			isProxyTunReservedAddr(addr) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// IsProxyTunActive reports whether a local proxy TUN interface (Mihomo / Clash Verge /
+// FlClash / sing-box / Surge, identified by reserved Fake-IP / TUN subnets) is currently up.
+func IsProxyTunActive() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, aerr := ifc.Addrs()
+		if aerr != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ipNet.IP)
+			if ok && isProxyTunReservedAddr(addr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// DiscoverPrimaryPhysicalInterface locates the active physical uplink NIC carrying the
+// default route for the requested address family (falling back to discovered physical NICs).
+// Used to bind Rill upstream sockets directly to the physical interface so proxy TUNs
+// (Mihomo / Clash Verge / sing-box) never capture Rill's own tunnel traffic.
+func DiscoverPrimaryPhysicalInterface(isV6 bool) string {
+	if name := discoverDefaultPhysicalInterfaceOS(isV6); name != "" {
+		return name
+	}
+	ifaces := DiscoverMultihomeInterfaces()
+	for _, mi := range ifaces {
+		if isV6 && mi.IPv6 != "" {
+			return mi.Name
+		}
+		if !isV6 && mi.IPv4 != "" {
+			return mi.Name
+		}
+	}
+	return ""
+}
+
+func filterRealTargetIPs(ips []netip.Addr) []netip.Addr {
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for _, raw := range ips {
+		ip := raw.Unmap()
+		if !ip.IsValid() || isProxyTunReservedAddr(ip) {
+			continue
+		}
+		out = append(out, ip)
+	}
+	return out
+}
+
+// ResolveHostBypassTUN resolves host directly over the primary physical uplink interface,
+// bypassing TUN dns-hijack / Fake-IP resolvers (198.18.0.0/15, fdfe:dcba:9876::/48).
+func ResolveHostBypassTUN(ctx context.Context, host string, preferV4 bool) ([]netip.Addr, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil, errWire
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dnsCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+
+	primaryIface := DiscoverPrimaryPhysicalInterface(false)
+	servers := []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"}
+	network := "ip"
+	if preferV4 {
+		network = "ip4"
+	}
+
+	type dnsRes struct {
+		ips []netip.Addr
+		err error
+	}
+	resCh := make(chan dnsRes, len(servers))
+	for _, srv := range servers {
+		srv := srv
+		go func() {
+			r := &net.Resolver{
+				PreferGo: true,
+				Dial: func(dctx context.Context, netw, _ string) (net.Conn, error) {
+					d := net.Dialer{Timeout: 1500 * time.Millisecond}
+					if primaryIface != "" {
+						_ = bindInterface(&d, primaryIface)
+					}
+					return d.DialContext(dctx, netw, srv)
+				},
+			}
+			ips, err := r.LookupNetIP(dnsCtx, network, host)
+			if (err != nil || len(ips) == 0) && preferV4 {
+				ips, err = r.LookupNetIP(dnsCtx, "ip", host)
+			}
+			if err == nil {
+				ips = filterRealTargetIPs(ips)
+			}
+			resCh <- dnsRes{ips: ips, err: err}
+		}()
+	}
+
+	var lastErr error
+	for range servers {
+		select {
+		case res := <-resCh:
+			if len(res.ips) > 0 {
+				return res.ips, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+		case <-dnsCtx.Done():
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, dnsCtx.Err()
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("bypass-tun dns lookup returned no real IPs for %s", host)
 }
 
 type laneDialTarget struct {
@@ -619,9 +808,17 @@ func (c *Client) listenUDPBoundToIface(isV6 bool, ifaceName string) (*net.UDPCon
 }
 
 func (c *Client) dialTCPBoundToIface(ctx context.Context, addr, ifaceName string) (net.Conn, error) {
-	ifaceName = strings.TrimSpace(ifaceName)
-	if ifaceName == "" {
-		return c.dialer.DialContext(ctx, "tcp", addr)
+	explicitIface := strings.TrimSpace(ifaceName)
+	dialAddr := addr
+	var resolvedIP netip.Addr
+	if remote, _, rerr := c.resolveTarget(addr, 0); rerr == nil && remote.IsValid() {
+		dialAddr = remote.String()
+		resolvedIP = remote.Addr()
+	}
+	effIface := c.effectiveBypassIface(resolvedIP, explicitIface)
+	autoBypass := explicitIface == "" && effIface != ""
+	if effIface == "" {
+		return c.dialer.DialContext(ctx, "tcp", dialAddr)
 	}
 	if c.BindSocketFunc != nil {
 		d := net.Dialer{
@@ -629,36 +826,50 @@ func (c *Client) dialTCPBoundToIface(ctx context.Context, addr, ifaceName string
 			Control: func(netw, _ string, raw syscall.RawConn) error {
 				var bindErr error
 				if err := raw.Control(func(fd uintptr) {
-					bindErr = c.BindSocketFunc(ifaceName, netw, fd)
+					bindErr = c.BindSocketFunc(effIface, netw, fd)
 				}); err != nil {
 					return err
 				}
 				return bindErr
 			},
 		}
-		if conn, err := d.DialContext(ctx, "tcp", addr); err == nil {
+		if conn, err := d.DialContext(ctx, "tcp", dialAddr); err == nil {
 			return conn, nil
 		}
 	}
 	d := net.Dialer{Timeout: 6 * time.Second}
-	if err := bindInterface(&d, ifaceName); err == nil {
-		conn, derr := d.DialContext(ctx, "tcp", addr)
+	if err := bindInterface(&d, effIface); err == nil {
+		conn, derr := d.DialContext(ctx, "tcp", dialAddr)
 		if derr == nil {
 			return conn, nil
+		}
+		if autoBypass {
+			c.invalidateBypassIfaceCache()
+			if fbConn, fbErr := c.dialer.DialContext(ctx, "tcp", dialAddr); fbErr == nil {
+				return fbConn, nil
+			}
+			return nil, derr
 		}
 		if !errors.Is(derr, syscall.EPERM) && !errors.Is(derr, syscall.EACCES) {
 			return nil, derr
 		}
 	}
-	isV6 := endpointFamily(addr) == 6
-	if lip, ok := resolveIfaceLocalIP(ifaceName, isV6); ok {
+	isV6 := resolvedIP.IsValid() && resolvedIP.Is6()
+	if !resolvedIP.IsValid() {
+		isV6 = endpointFamily(dialAddr) == 6
+	}
+	if lip, ok := resolveIfaceLocalIP(effIface, isV6); ok {
 		ld := net.Dialer{
 			Timeout:   6 * time.Second,
 			LocalAddr: &net.TCPAddr{IP: lip.AsSlice()},
 		}
-		if conn, derr := ld.DialContext(ctx, "tcp", addr); derr == nil {
+		if conn, derr := ld.DialContext(ctx, "tcp", dialAddr); derr == nil {
 			return conn, nil
 		}
 	}
-	return nil, fmt.Errorf("dial TCP %s via interface %q failed", addr, ifaceName)
+	if autoBypass {
+		c.invalidateBypassIfaceCache()
+		return c.dialer.DialContext(ctx, "tcp", dialAddr)
+	}
+	return nil, fmt.Errorf("dial TCP %s via interface %q failed", addr, effIface)
 }
