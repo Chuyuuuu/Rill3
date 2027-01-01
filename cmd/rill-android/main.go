@@ -15,25 +15,70 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
+const defaultAndroidCertDirs = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts:/data/misc/keychain/certs-added"
+
+func init() {
+	configureAndroidCACertEnv()
+}
+
+// configureAndroidCACertEnv ensures Go's crypto/x509 finds Android's system CA roots
+// even when compiled with CGO_ENABLED=0 GOOS=linux (where x509/root_linux.go skips
+// Android paths and does not include Android 14+ Conscrypt APEX /apex/com.android.conscrypt/cacerts).
+func configureAndroidCACertEnv() {
+	if os.Getenv("SSL_CERT_FILE") != "" || os.Getenv("SSL_CERT_DIR") != "" {
+		return
+	}
+	var dirs []string
+	for _, dir := range strings.Split(defaultAndroidCertDirs, ":") {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			dirs = append(dirs, dir)
+		}
+	}
+	if len(dirs) > 0 {
+		_ = os.Setenv("SSL_CERT_DIR", strings.Join(dirs, ":"))
+	}
+}
+
 var (
-	bootstrapDNSMu sync.RWMutex
-	bootstrapDNS   = []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"}
+	bootstrapDNSMu   sync.RWMutex
+	bootstrapDNS     = []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"}
+	bootstrapDNSRoll atomic.Uint64
 )
 
 func setAndroidBootstrapDNS(spec string) {
 	var list []string
-	for _, p := range strings.Split(spec, ",") {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
+	seen := make(map[string]struct{}, 8)
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
 		}
-		list = append(list, normalizeDNSAddr(p))
+		// Strip IPv6 zone suffixes (e.g. fe80::1%wlan0) and skip link-local entries.
+		if idx := strings.IndexByte(raw, '%'); idx >= 0 {
+			raw = raw[:idx]
+		}
+		low := strings.ToLower(raw)
+		if strings.HasPrefix(low, "fe80:") || strings.HasPrefix(low, "[fe80:") {
+			return
+		}
+		norm := normalizeDNSAddr(raw)
+		if _, dup := seen[norm]; dup {
+			return
+		}
+		seen[norm] = struct{}{}
+		list = append(list, norm)
 	}
-	list = append(list, "223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53")
+	for _, p := range strings.Split(spec, ",") {
+		add(p)
+	}
+	for _, fb := range []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"} {
+		add(fb)
+	}
 	bootstrapDNSMu.Lock()
 	bootstrapDNS = list
 	bootstrapDNSMu.Unlock()
@@ -41,7 +86,7 @@ func setAndroidBootstrapDNS(spec string) {
 
 // installAndroidResolver replaces net.DefaultResolver because Android has no /etc/resolv.conf
 // for CGO_ENABLED=0 pure-Go binaries. Every domain lookup cleanly queries Android's active
-// link DNS servers with fallback to reliable public resolvers.
+// link DNS servers with rotating failover to reliable public resolvers.
 func installAndroidResolver() {
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
@@ -49,10 +94,18 @@ func installAndroidResolver() {
 			bootstrapDNSMu.RLock()
 			servers := append([]string(nil), bootstrapDNS...)
 			bootstrapDNSMu.RUnlock()
+			if len(servers) == 0 {
+				servers = []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"}
+			}
+			// Rotate starting server on consecutive dial attempts so a silent/blackholed
+			// link DNS (where UDP connect() succeeds locally) immediately fails over to
+			// public DNS on Go resolver retry instead of hammering servers[0].
+			start := int((bootstrapDNSRoll.Add(1) - 1) % uint64(len(servers)))
 
 			d := &net.Dialer{Timeout: 3 * time.Second}
 			var lastErr error
-			for _, srv := range servers {
+			for i := range servers {
+				srv := servers[(start+i)%len(servers)]
 				c, err := d.DialContext(ctx, network, srv)
 				if err == nil {
 					return c, nil

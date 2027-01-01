@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.util.Base64
 import android.util.Log
 import com.chuyuuuu.rill.data.CoreApiClient
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +16,10 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileDescriptor
 import java.io.IOException
+import java.net.Inet4Address
+import java.security.KeyStore
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 /**
  * Manages the pure-Go Rill/4 native core binary (librillcore.so) extracted by Android
@@ -77,11 +82,21 @@ object CoreProcessManager {
             "-bootstrap-dns", bootstrapDns,
         )
 
+        val caBundle = withContext(Dispatchers.IO) { exportAndroidCaRootsBundle(appCtx.cacheDir) }
         val started = withContext(Dispatchers.IO) {
-            ProcessBuilder(cmd)
+            val pb = ProcessBuilder(cmd)
                 .directory(appCtx.filesDir)
                 .redirectErrorStream(true)
-                .start()
+            val env = pb.environment()
+            // librillcore.so is compiled with CGO_ENABLED=0 GOOS=linux, so Go's crypto/x509
+            // does not scan Android's CA stores automatically (especially Android 14+ Conscrypt
+            // APEX /apex/com.android.conscrypt/cacerts). Pass both the Java TrustManager PEM
+            // bundle and Android CA directories so real-cert MASQUE/HTTPS nodes verify cleanly.
+            env["SSL_CERT_DIR"] = ANDROID_SSL_CERT_DIRS
+            if (caBundle != null) {
+                env["SSL_CERT_FILE"] = caBundle.absolutePath
+            }
+            pb.start()
         }
         process = started
         tunSocketPath = tunSock.absolutePath
@@ -157,18 +172,78 @@ object CoreProcessManager {
         }
     }
 
+    private const val ANDROID_SSL_CERT_DIRS =
+        "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts:/data/misc/keychain/certs-added"
+
+    /**
+     * Exports all system & user trusted root CA certificates from Android's platform
+     * TrustManager into a PEM bundle readable by the pure-Go librillcore.so subprocess.
+     */
+    private fun exportAndroidCaRootsBundle(cacheDir: File): File? = runCatching {
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        tmf.init(null as KeyStore?)
+        val issuers = tmf.trustManagers
+            .filterIsInstance<X509TrustManager>()
+            .flatMap { it.acceptedIssuers.toList() }
+        if (issuers.isEmpty()) return null
+
+        val sb = StringBuilder(issuers.size * 1400)
+        val seen = HashSet<String>(issuers.size)
+        for (cert in issuers) {
+            val b64 = Base64.encodeToString(cert.encoded, Base64.NO_WRAP)
+            if (!seen.add(b64)) continue
+            sb.append("-----BEGIN CERTIFICATE-----\n")
+            var idx = 0
+            while (idx < b64.length) {
+                val end = minOf(idx + 64, b64.length)
+                sb.append(b64, idx, end).append('\n')
+                idx = end
+            }
+            sb.append("-----END CERTIFICATE-----\n")
+        }
+        if (seen.isEmpty()) return null
+
+        val dst = File(cacheDir, "rill-ca-roots.pem")
+        val tmp = File(cacheDir, "rill-ca-roots.pem.tmp")
+        tmp.writeText(sb.toString(), Charsets.US_ASCII)
+        if (!tmp.renameTo(dst)) {
+            dst.writeText(sb.toString(), Charsets.US_ASCII)
+            tmp.delete()
+        }
+        dst
+    }.onFailure { e ->
+        Log.w(TAG, "exportAndroidCaRootsBundle failed, falling back to SSL_CERT_DIR: ${e.message}")
+    }.getOrNull()
+
     fun resolveSystemDnsServers(context: Context): String {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val list = mutableListOf<String>()
+        val v4 = mutableListOf<String>()
+        val v6 = mutableListOf<String>()
         if (cm != null) {
             val active = cm.activeNetwork
             val props = active?.let { cm.getLinkProperties(it) }
             props?.dnsServers?.forEach { addr ->
-                val host = addr.hostAddress
-                if (!host.isNullOrBlank() && !host.startsWith("172.19.0.") && !host.startsWith("fdfe:dcba:")) {
-                    list.add(host)
+                val raw = addr.hostAddress ?: return@forEach
+                val host = raw.substringBefore('%')
+                if (host.isBlank() ||
+                    host.startsWith("172.19.0.") ||
+                    host.startsWith("fdfe:dcba:") ||
+                    host.startsWith("fe80:", ignoreCase = true) ||
+                    addr.isLinkLocalAddress ||
+                    addr.isLoopbackAddress
+                ) {
+                    return@forEach
+                }
+                if (addr is Inet4Address) {
+                    v4.add(host)
+                } else {
+                    v6.add(host)
                 }
             }
+        }
+        val list = mutableListOf<String>().apply {
+            addAll(v4)
+            addAll(v6)
         }
         if (list.isEmpty()) {
             list.addAll(listOf("223.5.5.5", "119.29.29.29"))

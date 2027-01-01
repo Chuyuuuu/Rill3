@@ -300,3 +300,31 @@ func TestAndroidEngine_RealHandshakeAndLiveSpeed(t *testing.T) {
 		t.Fatalf("unexpected total bytes rx=%d tx=%d", status.TotalRxBytes, status.TotalTxBytes)
 	}
 }
+
+func TestAndroidBootstrapDNSFilteringAndTCPMode(t *testing.T) {
+	setAndroidBootstrapDNS("fe80::1%wlan0, 240e::1%rmnet0, 192.168.1.1, 223.5.5.5")
+	bootstrapDNSMu.RLock()
+	got := append([]string(nil), bootstrapDNS...)
+	bootstrapDNSMu.RUnlock()
+
+	for _, s := range got {
+		if strings.Contains(s, "fe80:") || strings.Contains(s, "%") {
+			t.Fatalf("bootstrap DNS leaked link-local or zone id: %q in %v", s, got)
+		}
+	}
+	if len(got) < 3 || got[0] != "[240e::1]:53" || got[1] != "192.168.1.1:53" || got[2] != "223.5.5.5:53" {
+		t.Fatalf("unexpected normalized bootstrap DNS order: %v", got)
+	}
+
+	udpAndTCP := rill.ClientConfig{Server: "us-phx.example.com:443", Reality: "us-phx.example.com:8443", TCPMode: "auto"}
+	if mode := effectiveAndroidTCPMode(udpAndTCP, false); mode != "off" {
+		t.Fatalf("expected tcp fallback OFF to force tcp_rail=off on UDP node, got %q", mode)
+	}
+	if mode := effectiveAndroidTCPMode(udpAndTCP, true); mode != "auto" {
+		t.Fatalf("expected tcp fallback ON to preserve node tcp_rail=auto, got %q", mode)
+	}
+	tcpOnly := rill.ClientConfig{Reality: "us-phx.example.com:8443", TCPMode: "auto"}
+	if mode := effectiveAndroidTCPMode(tcpOnly, false); mode != "auto" {
+		t.Fatalf("expected pure-TCP node to remain enabled even when tcp fallback is OFF, got %q", mode)
+	}
+}

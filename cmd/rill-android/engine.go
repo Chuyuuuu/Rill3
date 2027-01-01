@@ -443,6 +443,9 @@ func (e *AndroidEngine) Connect(req connectRequest) error {
 		cli.Close()
 		msg := hsErr.Error()
 		log.Printf("handshake failed node=%q server=%s: %s", req.NodeName, androidDisplayEndpoint(req.Config), msg)
+		if strings.Contains(msg, "x509:") || strings.Contains(msg, "failed to verify certificate") {
+			return fmt.Errorf("TLS 证书校验失败（请确认系统时间准确或服务器证书有效）: %s", msg)
+		}
 		if strings.Contains(msg, "authentication failed") ||
 			strings.Contains(msg, "CRYPTO_ERROR") ||
 			strings.Contains(msg, "Application error 0x100") {
