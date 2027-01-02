@@ -7,7 +7,7 @@ mkdir -p "$DIST_DIR"
 
 GO_BIN="${GO_BIN:-$(command -v go)}"
 MOD_CACHE="$("$GO_BIN" env GOMODCACHE)"
-RILL_VERSION="${RILL_VERSION:-v1.1.1}"
+RILL_VERSION="${RILL_VERSION:-v1.1.2-beta}"
 
 build_arch() {
   local ARCH="$1"

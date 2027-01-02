@@ -12,7 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ANDROID_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$ANDROID_DIR/.." && pwd)"
 JNILIBS_DIR="$ANDROID_DIR/app/src/main/jniLibs"
-RILL_VERSION="${RILL_VERSION:-v1.1.1}"
+RILL_VERSION="${RILL_VERSION:-v1.1.2-beta}"
 
 if [ -n "${GO_BIN:-}" ]; then
   GO="$GO_BIN"

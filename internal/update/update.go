@@ -25,7 +25,7 @@ const (
 
 // CurrentVersion is the compiled client release tag. Override at build time with:
 // -ldflags "-X github.com/Chuyuuuu/Rill3/internal/update.CurrentVersion=v1.2.0"
-var CurrentVersion = "v1.1.1"
+var CurrentVersion = "v1.1.2-beta"
 
 type ClientKind string
 

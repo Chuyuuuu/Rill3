@@ -49,8 +49,8 @@ android {
         applicationId = "com.chuyuuuu.rill"
         minSdk = 26
         targetSdk = 36
-        versionCode = 114
-        versionName = "1.1.1"
+        versionCode = 115
+        versionName = "1.1.2-beta"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
