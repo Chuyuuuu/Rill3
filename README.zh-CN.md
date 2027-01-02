@@ -20,7 +20,7 @@
 
 - **QUIC v1 与 TLS 1.3** — 支持 `X25519MLKEM768` 混合后量子密钥交换和 `X25519`、ALPN `h3`、服务端公钥固定、绑定 TLS Exporter 的 Ed25519 客户端签名，以及可选的零拷贝 1-RTT 数据面（`-cover reality|masque|upgen|quic`、`-quic-cc rill|cubic`）。
 - **双栈与多网卡聚合** — 原生 SOCKS5 与 HTTP/HTTPS 代理，用户态多路径调度。单条下载连接即可在同一网卡上同时经由 IPv4 和 IPv6 传输不同数据段（服务端 `-dual`，客户端 `-server` 与 `-alternate`），亦支持多网卡（`-interfaces`）与多入口中继（`-entries`）。
-- **零主动冗余与选择性重传** — Rill/4 移除了前向纠错（FEC），省去校验流量与纠错编解码开销。两端开启 `-no-racing`、客户端设置 `-tcp-rail off` 时，每段数据只首发一次，丢包按需补发。五站 IPv4 实测中位数为每交付 1 MiB 双端合计发送 1.204 MiB，客户端消耗 22.71 ms CPU 时间。
+- **零主动冗余与选择性重传** — Rill/4 移除了前向纠错（FEC），省去校验流量与纠错编解码开销。两端开启 `-no-racing`、客户端设置 `-tcp-rail off` 时，每段数据只首发一次，丢包按需补发。五站 IPv4 实测中位数为每交付 1 MiB 双端合计发送 1.274 MiB，客户端消耗 22.28 ms CPU 时间。
 - **自适应拥塞控制与并发调度** — 同一地址族的 UDP 路径共享拥塞预算，按交付速率、排队延迟与丢包反馈调整发送节奏。支持交互流优先调度、大流批量收发及可选的 TLS 1.3 TCP 通道（`-reality`、`-tcp-rail auto|always`）。
 - **全平台客户端** — 提供 `rill`（服务端 + SOCKS5 TCP/UDP）、`rill-client`（混合 SOCKS5 + HTTP/HTTPS、多节点 JSON、`rill://` 链接）、`rill-gui`（原生 GPU Gio 桌面端、macOS/Windows 托盘、系统代理接管、终端交互菜单与 Universal `Rill.app`）以及 **Android Kotlin + Jetpack Compose MD3 原生 VPN 客户端**（`android/` + 纯 Go `cmd/rill-android`）。
 
