@@ -1228,6 +1228,7 @@ func (s *Server) handleStdQUICAuthStream(ctx context.Context, conn *quic.Conn, s
 								lane.cc.SRTT = sr
 								lane.cc.LatestRTT = sr
 								lane.cc.MinRTT = lane.cc.MinRTTFilter.Update(sr, now)
+								sess.redistributeLocked(sess.fabric.GroupFor(lane))
 							}
 							sess.stateMu.Unlock()
 						}
@@ -1568,6 +1569,7 @@ func (c *Client) attachClientStdQUICLane(
 			l.cc.SRTT = hsRTT
 			l.cc.LatestRTT = hsRTT
 			l.cc.MinRTT = l.cc.MinRTTFilter.Update(hsRTT, now)
+			sess.redistributeLocked(sess.fabric.GroupFor(l))
 		}
 		sess.stateMu.Unlock()
 	}

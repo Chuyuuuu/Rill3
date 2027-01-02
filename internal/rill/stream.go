@@ -656,6 +656,12 @@ func (st *Stream) unsentBytesLocked() int {
 	return u
 }
 
+func (st *Stream) remainingBytes() (uint64, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return uint64(st.unsentBytesLocked()), st.localEOF
+}
+
 // 首个非空片段可能只是应用在两次 Write 之间的一个短暂前缀。
 // 标记和检查在同一把锁下完成，等下一次写入时不持有流锁。
 func (st *Stream) coalescePrefix(capacity int) bool {

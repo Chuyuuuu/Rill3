@@ -578,6 +578,10 @@ func (g *GroupCC) OnPacketSent(now time.Time) {
 	if g.idle(now) {
 		g.deliveryAt = time.Time{}
 		g.started = time.Time{}
+		g.recoverRate = 0
+		if g.State == CCDrain {
+			g.State = CCProbeBW
+		}
 		g.cancelStartupCredit()
 		g.sample = ackSample{}
 		g.prev = ackSample{}
@@ -615,6 +619,7 @@ func (g *GroupCC) OnAckPacket(now time.Time, meta *SentPktMeta) {
 		g.started = now
 	}
 	if g.sameTrain(meta) {
+		g.short.service += meta.service
 		g.short.observe(now, meta)
 	}
 	g.sample.service += meta.service
@@ -646,6 +651,7 @@ func (g *GroupCC) OnPacketLost(meta *SentPktMeta) {
 		return
 	}
 	if g.sameTrain(meta) {
+		g.short.service += meta.service
 		g.short.dropped += uint64(meta.Bytes)
 		g.short.packets++
 	}
@@ -712,15 +718,16 @@ func (g *GroupCC) resetOnOverload(now time.Time) bool {
 	if a.lastSent.Sub(a.firstSent) < maxAckDelay || a.dropped <= a.delivered || a.delivered == 0 {
 		return false
 	}
+	// 样本包数过少（< 24）时 12ms 短窗二项方差极大，交由整轮 control 决策，避免窄带随机丢包触发误判崩盘。
+	if a.packets < 24 {
+		return false
+	}
 	// 在收、丢各半时，单包二项分布样本均值的标准差上限是
 	// 1/(2√n)。取两倍作为探测余量。突发丢包相关，不能当作置信区间。
 	resolution := 1 / math.Sqrt(float64(a.packets))
 	escalated := g.highLossEscalated()
 	overloadFloor := 0.5
 	if escalated {
-		if a.packets < 24 {
-			return false
-		}
 		overloadFloor = max(highLossOverloadFloor, min(g.nonCongestLoss, highLossMaxCompensate)+0.22)
 	}
 	if a.loss() <= overloadFloor+resolution {
@@ -735,13 +742,17 @@ func (g *GroupCC) resetOnOverload(now time.Time) bool {
 	anchor := min(g.Rate, max(g.peakDelivery, g.sample.deliveryRate()))
 	if g.sample.packets > a.packets && g.horizon > 0 {
 		coverage := min(1., max(a.lastSent.Sub(a.firstSent), a.lastACK.Sub(a.firstACK)).Seconds()/g.horizon.Seconds())
-		recent := min(anchor*(1-a.loss()), g.sample.deliveryRate())
+		recent := min(anchor, g.sample.deliveryRate())
 		measured += max(0., recent-measured) * (1 - coverage)
 	}
 	target := measured * (1 + resolution)
-	if escalated {
-		// 高丢包基底线路上止损时保留打折后的无排队丢包估计，避免清零后速率跌到裸 goodput 引发下行螺旋。
-		safeLoss := min(g.nonCongestLoss*0.80, 0.40)
+	if escalated || (g.ProvenRandomLoss && g.BaseRandomLoss >= highLossEnterThreshold) {
+		// 高丢包基底线路上止损时保留打折后的无排队随机丢包估计，使退速落在 C = G/(1-p_r) 而非裸 goodput。
+		base := g.nonCongestLoss
+		if !escalated || g.BaseRandomLoss > base {
+			base = g.BaseRandomLoss
+		}
+		safeLoss := min(base*0.85, 0.40)
 		target = measured * (1 + resolution) / (1 - safeLoss)
 		g.nonCongestLoss = safeLoss
 		g.BaseRandomLoss = min(g.BaseRandomLoss, safeLoss)
@@ -750,7 +761,15 @@ func (g *GroupCC) resetOnOverload(now time.Time) bool {
 		g.BaseRandomLoss, g.ProvenRandomLoss = 0, false
 	}
 	g.Rate = min(g.Rate, max(g.TargetFloor, float64(minGroupRateBytes), target))
-	g.recoverRate = max(g.recoverRate, anchor)
+	// 若刚退速或仍在恢复窗口内再次过载，说明原 recoverRate 高于真实容量（硬限速桶/降容），
+	// 不得继续保留陈旧高位作为下次瞬时弹跳目标。
+	if g.State == CCDrain || (!g.reducedAt.IsZero() && g.horizon > 0 && now.Sub(g.reducedAt) < 4*g.horizon) {
+		if g.recoverRate > 0 {
+			g.recoverRate = min(g.recoverRate, g.Rate)
+		}
+	} else {
+		g.recoverRate = max(g.recoverRate, anchor)
+	}
 	g.LastDeliveredBps = a.deliveryRate()
 	g.deliveryAt = a.lastACK
 	g.drain(now, measured, resolution)
@@ -869,7 +888,16 @@ func (g *GroupCC) Tick(now time.Time, paths []*PathCC, appLimited bool) {
 		feedbackRTT = maxSRTT
 	}
 	g.horizon = max(feedbackRTT, 2*maxAckDelay)
-	if g.resetOnOverload(now) || (!appLimited && g.endStartup(now)) {
+	// 应用已断供且短窗发送量远低于当前节奏预算时，测到的是稀疏控制/尾包速率，
+	// 不能据此触发过载重置覆盖整条链路的容量峰值。
+	shortSpan := g.short.lastSent.Sub(g.short.firstSent)
+	shortUnderfed := appLimited && g.short.service > 0 && shortSpan >= maxAckDelay &&
+		g.short.service*(1+maxProbeFraction) < shortSpan.Seconds()
+	if shortUnderfed && g.short.lastACK.Sub(g.short.firstACK) >= maxAckDelay {
+		g.short = ackSample{train: g.short.train}
+		g.epoch.short++
+	}
+	if (!shortUnderfed && g.resetOnOverload(now)) || (!appLimited && g.endStartup(now)) {
 		g.distributeToPaths(paths, minRTT, maxSRTT)
 		return
 	}
@@ -880,10 +908,13 @@ func (g *GroupCC) Tick(now time.Time, paths []*PathCC, appLimited bool) {
 	if (g.State == CCStartup || recovering) && !appLimited && g.previousQueue <= maxAckDelay.Seconds() {
 		// 缺口只扣除对应的增长额度。单个丢包不应冻结整轮启动，
 		// 但未交付的字节多于已交付字节时不得继续增长；
-		// 受控高丢包态下仅扣除超出无排队基底的超额丢包，防止 30-45% 随机丢包冻死启动爬坡。
+		// 无排队高丢包链路上（首轮无排队高丢包后即可按折算基底扣除），防止 15-45% 随机丢包拖慢启动爬坡。
 		droppedEff := float64(g.sample.dropped)
 		if g.highLossEscalated() {
 			expected := float64(g.sample.delivered+g.sample.dropped) * min(g.nonCongestLoss, 0.40)
+			droppedEff = max(0., droppedEff-expected)
+		} else if g.highLossRounds >= 1 && g.nonCongestLoss >= highLossEnterThreshold {
+			expected := float64(g.sample.delivered+g.sample.dropped) * min(g.nonCongestLoss*0.75, 0.35)
 			droppedEff = max(0., droppedEff-expected)
 		}
 		positive := max(0., float64(g.sample.delivered)-droppedEff)
@@ -1007,19 +1038,32 @@ func (g *GroupCC) control(a ackSample, queue, baseRTT float64, appLimited bool) 
 	stalled := had && x.wire > prev.wire*(1+e) && !growing
 	worse := had && p > g.prev.loss()+uncertainty
 	// 只有增加负载仍得到同比交付，才把两轮共有的损失纳入线速折算。
+	// 无排队时用平滑下行追踪替代单向 min 棘轮，防止偶然一轮低丢包永久锁低随机丢包基线。
 	proportional := had && growing && !rising && !standing && x.wire > prev.wire*(1+e) && math.Abs(p-g.prev.loss()) <= uncertainty
 	if proportional {
-		g.BaseRandomLoss = min(p, g.prev.loss())
+		g.BaseRandomLoss = max(g.BaseRandomLoss, min(p, g.prev.loss()))
 	}
-	g.BaseRandomLoss = min(p, g.BaseRandomLoss)
-
-	// 可控高丢包基线追踪：仅在无排队（!standing && !rising）且非死顶（新增线速有边际收益或稳态未坍塌）时激活。
-	// 一旦排队抬头立即退回常规保守模式，绝不误伤拥塞 FIFO 链路或硬令牌桶限速。
 	if standing || rising {
+		g.BaseRandomLoss = min(p, g.BaseRandomLoss)
+	} else if p < g.BaseRandomLoss {
+		g.BaseRandomLoss = 0.70*g.BaseRandomLoss + 0.30*p
+	}
+
+	// 可控高丢包基线追踪：持续排队（standing）立即清零退出高丢包态；单轮抖动（rising && !standing）
+	// 仅温和回退 1 轮避免跨洋抖动瞬时打掉已证实的随机丢包底色。低速窄带（>= 12 包/RTT）连续两轮
+	// 无排队高丢包同样可恢复升阶，且仅当发送低于历史峰值或交付维持峰值附近时允许 steadyOK，
+	// 确保硬限速桶悬崖（x.wire >= peakDelivery 且 x.good << peakDelivery）绝不误升阶。
+	if standing {
 		g.highLossRounds = 0
 		g.nonCongestLoss *= 0.5
-	} else if p >= highLossEnterThreshold && a.packets >= 24 {
-		steadyOK := x.wire <= prev.wire*(1+e) && !worse && x.good >= prev.good*(1-e)
+	} else if rising {
+		if g.highLossRounds > 0 {
+			g.highLossRounds--
+		}
+		g.nonCongestLoss *= 0.85
+	} else if p >= highLossEnterThreshold && a.packets >= 12 {
+		steadyOK := (g.highLossEscalated() || x.good >= g.peakDelivery*(1-e) || x.wire < g.peakDelivery*(1-e)) &&
+			x.wire <= prev.wire*(1+e) && !worse && x.good >= prev.good*(1-e)
 		marginalOK := !had || steadyOK || proportional ||
 			(growing && x.wire > prev.wire*(1+e) && (x.good-prev.good) >= highLossMinMarginalYield*(x.wire-prev.wire))
 		if marginalOK {
@@ -1032,6 +1076,17 @@ func (g *GroupCC) control(a ackSample, queue, baseRTT float64, appLimited bool) 
 			} else {
 				g.nonCongestLoss = 0.65*g.nonCongestLoss + 0.35*capped
 			}
+		} else if stalled || worse {
+			floorRounds := 0
+			if g.BaseRandomLoss >= highLossEnterThreshold {
+				floorRounds = 2
+			}
+			if g.highLossRounds > floorRounds {
+				g.highLossRounds--
+			}
+			if floorRounds == 0 {
+				g.nonCongestLoss *= 0.85
+			}
 		}
 	} else if p < highLossEnterThreshold*0.6 {
 		if g.highLossRounds > 0 {
@@ -1042,7 +1097,12 @@ func (g *GroupCC) control(a ackSample, queue, baseRTT float64, appLimited bool) 
 
 	effBase := g.effectiveBaseLoss()
 	g.ProvenRandomLoss = g.BaseRandomLoss > e || g.highLossEscalated()
-	excess := p > effBase+e
+	// BBRv3 对齐：无排队时保留 2% 突发噪声容差，防止高速高包数下 1/sqrt(N) 趋近 1.5% 导致自然抖动误触发 CCDrain。
+	lossMargin := e
+	if !standing && !rising {
+		lossMargin = max(e, 0.02)
+	}
+	excess := p > effBase+lossMargin
 
 	if !excess && !standing && x.good > g.PeakCleanGroupBW {
 		g.PeakCleanGroupBW = x.good
@@ -1097,17 +1157,30 @@ func (g *GroupCC) control(a ackSample, queue, baseRTT float64, appLimited bool) 
 		g.State = CCProbeBW
 		g.Rate = min(g.recoverRate, limit)
 		g.flatRounds = 0
-	case g.State != CCStartup && proportional && best && !excess:
+	case g.State != CCStartup && proportional && !excess && (best || x.wire < g.CruiseRate):
 		// 把新增负载中得到确认的部分作为下一轮可探索的比例。
-		// 先扣除采样分辨率，只有在净交付可重复增长时才重新加速。
+		// 临近已知上限（已触发过退速且线速 >= 0.75*CruiseRate）时对齐 BBRv3 ProbeBW_UP (1.25x)，
+		// 避免在硬限速桶边缘一步跃升 +70% 撞墙；低于已证实巡航速率时保持快速恢复。
 		marginal := (x.good - prev.good*(1+e)) / (x.wire - prev.wire)
-		g.gain = min(maxProbeFraction, max(e, marginal))
+		if !g.reducedAt.IsZero() && x.wire >= g.CruiseRate*0.75 {
+			g.gain = min(0.25, max(e, marginal))
+		} else {
+			g.gain = min(maxProbeFraction, max(e, 0.25, marginal))
+		}
 		g.Rate = min(limit, max(before, x.wire*(1+g.gain)))
 		g.State = CCProbeBW
 	case best && growing:
 		// 以交付的增长率限制下一次探测。丢失增多时不外推旧的增益。
-		if !had || g.State == CCStartup && !worse && x.wire > prev.wire*(1+e) {
+		if g.State == CCStartup && (!had || (!worse && x.wire > prev.wire*(1+e))) {
 			g.gain = maxProbeFraction
+		} else if !had {
+			// 非启动态（过载重置或空闲重启后）：已触发过过载退速时用 BBRv3 风格 +25% 温和探测防撞限速桶，
+			// 未过载过且尚在探索容量时用 +50% 加速爬坡。
+			if !g.reducedAt.IsZero() {
+				g.gain = min(maxProbeFraction, max(e, 0.25))
+			} else {
+				g.gain = min(maxProbeFraction, max(e, 0.50))
+			}
 		} else {
 			g.gain = min(maxProbeFraction, max(e, x.good/prev.good-1))
 		}
@@ -1116,13 +1189,18 @@ func (g *GroupCC) control(a ackSample, queue, baseRTT float64, appLimited bool) 
 		g.State = CCProbeBW
 		g.gain = max(e, g.gain/2)
 		g.Rate = min(before, g.CruiseRate*(1+g.gain))
-	case g.flatRounds >= 2 || (!excess && g.Rate < g.CruiseRate):
-		// 未形成明显斜率时，刚好跨过两轮测量分辨率再比较交付。
+	case g.flatRounds >= 2 || (!excess && g.Rate < g.CruiseRate) ||
+		(g.State == CCDrain && g.flatRounds >= 1 && !standing && !rising && !stalled && !worse):
+		// 未形成明显斜率时，至少跨过测量分辨率；排空态后首轮无排队且不恶化时立即温和试探，
+		// 避免初发过载压低后在纯随机丢包链路上多等额外 RTT 才能重新探测出随机丢包比例。
 		g.State = CCProbeBW
 		g.gain = min(maxProbeFraction, uncertainty)
-		if g.highLossEscalated() && !standing && !rising && !excess {
-			// 受控高丢包平台期用平滑的 12%..25% 探测步长，避免被极小采样分辨率锁死在低位。
-			g.gain = min(0.25, max(g.gain, 0.12))
+		if !standing && !rising && !excess {
+			if g.highLossEscalated() {
+				g.gain = min(0.25, max(g.gain, 0.14))
+			} else if g.Rate < g.CruiseRate {
+				g.gain = min(maxProbeFraction, max(g.gain, 0.12))
+			}
 		}
 		// 退速后只从本轮实际线速重新探索。旧巡航值可能已高于
 		// 新容量，直接套用会在两者之间永久振荡。
@@ -1201,7 +1279,10 @@ func (g *GroupCC) distributeToPaths(paths []*PathCC, minRTT, maxSRTT time.Durati
 			}
 		}
 		batch := int64(BatchMax * MaxWireDatagram)
-		warm := int64(progress * min(1., g.InitialRate/budget) * p.PacingRate * rtt)
+		// 组内已证实交付高于初始速率时，为弹性扩容或轮换后的新路径继承已证实组 BDP，
+		// 消除高速链路扩容后新路径 3-4 个 RTT 的在途饿死与 underfed 冻结。
+		warmRate := max(g.InitialRate, g.peakDelivery)
+		warm := int64(progress * min(1., warmRate/budget) * p.PacingRate * rtt)
 		// 初始在途量与已返回的 ACK 是两类额度。若二者仅取较大值，
 		// 第一轮确认只能替换旧包，无法支撑已获准的速率增长。
 		credit := max(warm, batch) + int64(p.DeliveredBytes)

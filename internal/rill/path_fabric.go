@@ -485,21 +485,55 @@ func (f *PathFabric) EvaluateFabric(lanes []*laneState, now time.Time, lastDataA
 		}
 		bestSibLoss := 1.0
 		for _, sib := range lanes {
-			if sib != l && sib.phase == laneActive && !sib.isTCP && sib.cc != nil && sib.cc.GroupID == l.cc.GroupID && !sib.cc.TrialMode && sib.cc.FastDecided >= 20 {
+			if sib != l && sib.phase == laneActive && !sib.isTCP && sib.cc != nil && sib.cc.GroupID == l.cc.GroupID && !sib.cc.TrialMode && !sib.cc.Quarantined && sib.cc.FastDecided >= 16 {
 				if el := sib.cc.EffectiveLoss(); el < bestSibLoss {
 					bestSibLoss = el
 				}
 			}
 		}
 		if bestSibLoss == 1.0 {
-			bestSibLoss = 0.08
+			if g != nil && g.effectiveBaseLoss() > 0 {
+				bestSibLoss = g.effectiveBaseLoss()
+			} else {
+				bestSibLoss = 0.08
+			}
 		}
-		if l.cc.FastLoss <= bestSibLoss+0.05 || l.cc.FastLoss < 0.06 {
+		if l.cc.FastLoss <= bestSibLoss+0.08 || l.cc.FastLoss < 0.06 {
 			l.cc.TrialMode = false
 			l.cc.Quarantined = false
 		} else if l.cc.FastLoss >= bestSibLoss+0.18 && l.cc.FastLoss >= 0.20 {
 			l.cc.TrialMode = false
 			l.cc.Quarantined = true
+		} else if l.cc.FastDecided >= 32 {
+			// Decisive resolution after 32 decided packets so a lane never stays trapped
+			// in TrialMode limbo on moderate/high baseline-loss links.
+			l.cc.TrialMode = false
+			l.cc.Quarantined = l.cc.FastLoss >= bestSibLoss+0.15 && l.cc.FastLoss >= 0.20
+		}
+	}
+
+	// Ensure every active non-TCP group retains at least one primary (non-TrialMode) lane
+	// so concurrent rotations can never collapse aggregate group pacing to trial-only rates.
+	for _, g := range f.groups {
+		if g.IsTCP {
+			continue
+		}
+		hasPrimary := false
+		var bestTrial *laneState
+		for _, l := range lanes {
+			if l.phase != laneActive || l.isTCP || l.cc == nil || l.cc.GroupID != g.ID || l.cc.Quarantined {
+				continue
+			}
+			if !l.cc.TrialMode {
+				hasPrimary = true
+				break
+			}
+			if bestTrial == nil || l.cc.FastLoss < bestTrial.cc.FastLoss {
+				bestTrial = l
+			}
+		}
+		if !hasPrimary && bestTrial != nil {
+			bestTrial.cc.TrialMode = false
 		}
 	}
 
@@ -843,18 +877,75 @@ func ComputeDapsAheadOffset(l *laneState, lanes []*laneState, now time.Time) uin
 	return uint64(aheadBytes)
 }
 
-// 为新数据选择主路径都能承载的报文大小，防止某一路探测值多几个
-// 字节就把重传永久锁到那一路。控制帧、MTU 探测和不可靠数据报单独选长。
+// 为新数据选择同组已探测主路径都能承载的报文大小，避免新接入未完成 DPLPMTUD 的
+// 1200B 冷路径或异族（如 IPv6）较窄路由拉低整个组的载荷效率；跨族重传由 rescueOversizedSymbol 拆包兜底。
 func sharedStreamMTU(l *laneState, lanes []*laneState) int {
 	mtu := int(l.mtu.Load())
+	gid := uint32(0)
+	if l.cc != nil {
+		gid = l.cc.GroupID
+	}
 	for _, x := range lanes {
 		if x == l || x.phase != laneActive || x.isTCP || x.cc == nil || x.cc.TrialMode ||
 			x.cc.Quarantined || x.ptoBlackholes > 0 || x.cc.SRTT == 0 {
 			continue
 		}
+		if gid != 0 && x.cc.GroupID != gid {
+			continue
+		}
+		if !x.probedMid && x.cc.FastDecided < 8 {
+			continue
+		}
 		mtu = min(mtu, int(x.mtu.Load()))
 	}
 	return mtu
+}
+
+// ecfSlowPathBlocked implements Earliest Completion First (Lim et al., CoNEXT '17) for finite
+// tails (<= 128 KiB): returns true only when ready (CanSend) faster UDP paths with >30ms
+// arrival advantage can finish remainingBytes (sharing fastRate across activeBulkCnt flows)
+// strictly earlier than sending on slower lane l.
+func (f *PathFabric) ecfSlowPathBlocked(l *laneState, lanes []*laneState, now time.Time, remainingBytes uint64, activeBulkCnt int, server bool) bool {
+	if remainingBytes == 0 || l == nil || l.cc == nil || l.isTCP || l.cc.SRTT == 0 {
+		return false
+	}
+	myArr := PredictedArrival(l, now)
+	var fastRate float64
+	var bestFastArr time.Time
+	for _, other := range lanes {
+		if other == l || other.phase != laneActive || other.isTCP || other.cc == nil {
+			continue
+		}
+		if other.cc.Quarantined || other.cc.TrialMode || other.ptoBlackholes > 0 || other.cc.SRTT == 0 || !other.cc.CanSend() {
+			continue
+		}
+		if server && other.railSend == nil && !other.remoteAddr.IsValid() {
+			continue
+		}
+		if other.railCanSend != nil && !other.railCanSend() {
+			continue
+		}
+		oArr := PredictedArrival(other, now)
+		if myArr.Sub(oArr) <= 30*time.Millisecond {
+			continue
+		}
+		eff := other.cc.EffectivePacingRate() * (1.0 - min(0.50, other.cc.EffectiveLoss()))
+		if eff <= 0 {
+			continue
+		}
+		fastRate += eff
+		if bestFastArr.IsZero() || oArr.Before(bestFastArr) {
+			bestFastArr = oArr
+		}
+	}
+	if fastRate <= 0 || bestFastArr.IsZero() {
+		return false
+	}
+	if activeBulkCnt > 1 {
+		fastRate /= float64(activeBulkCnt)
+	}
+	finishFast := bestFastArr.Add(time.Duration(float64(remainingBytes) / fastRate * float64(time.Second)))
+	return !finishFast.After(myArr)
 }
 
 // 仅比较当前时钟和窗口允许的路径，避免等待某一路时堵住其他流的修复。
@@ -865,16 +956,58 @@ func (f *PathFabric) PickRepairLane(lanes []*laneState, now time.Time, excludeID
 	return l
 }
 
-// 只剩修复时，允许等到已验证路径可发送的时刻。等待只占用本来
-// 就没有其他业务的空档，唤醒后重新检查 ACK、限速、窗口和队首。
+// groupInflightBudget returns total current inflight and combined inflight cap across
+// all active non-quarantined, non-trial lanes in the same bottleneck group.
+// When an interactive stream or tail-only repair borrows the group's pacing clock onto a
+// single clean lane, it can safely use the group's aggregate inflight headroom without
+// exceeding the group's total congestion window.
+func (f *PathFabric) groupInflightBudget(lanes []*laneState, gid uint32) (inflight, cap int64) {
+	for _, x := range lanes {
+		if x.phase != laneActive || x.isTCP || x.cc == nil || x.cc.GroupID != gid {
+			continue
+		}
+		inflight += x.cc.Inflight
+		if !x.cc.Quarantined && !x.cc.TrialMode && x.ptoBlackholes == 0 {
+			cap += x.cc.InflightCap
+		}
+	}
+	return inflight, cap
+}
+
+// 只剩修复时，允许等到已验证路径可发送的时刻并借用组时钟与组在途额度，让尾包修复
+// 集中在最佳单一路径的包号空间内，便于连续快速重传而非散落到多路等 PTO。
 func (f *PathFabric) pickRepairPath(lanes []*laneState, now time.Time, excludeID uint32, minMTU int, server, tail bool) (*laneState, time.Time) {
+	l, at, _, _, _ := f.pickRepairPathBudget(lanes, now, excludeID, minMTU, server, tail)
+	return l, at
+}
+
+func (f *PathFabric) pickRepairPathBudget(lanes []*laneState, now time.Time, excludeID uint32, minMTU int, server, tail bool) (*laneState, time.Time, float64, int64, int64) {
 	var best *laneState
 	bestCost := math.Inf(1)
+	var rate float64
+	var bestInf, bestCap int64
 	for _, l := range lanes {
 		if l.phase != laneActive || l.cc == nil || l.isTCP || int(l.mtu.Load()) < minMTU ||
 			l.ptoBlackholes > 0 || l.cc.Quarantined || l.cc.TrialMode ||
-			!l.cc.CanSend() || (!tail && l.cc.NextSend.After(now)) || l.cc.SRTT == 0 ||
+			(!tail && l.cc.NextSend.After(now)) || l.cc.SRTT == 0 ||
 			(server && l.railSend == nil && !l.remoteAddr.IsValid()) || (l.railCanSend != nil && !l.railCanSend()) {
+			continue
+		}
+		var candRate float64
+		candInf, candCap := l.cc.Inflight, l.cc.InflightCap
+		if tail {
+			if g := f.GroupFor(l); g != nil && g.Rate > 0 && g.State != CCDrain {
+				candRate = g.Rate
+				if l.cc.groupShare > 0 && l.cc.PacingRate < l.cc.groupShare {
+					candRate *= l.cc.PacingRate / l.cc.groupShare
+				}
+				gInf, gCap := f.groupInflightBudget(lanes, g.ID)
+				if gCap > candCap {
+					candInf, candCap = gInf, gCap
+				}
+			}
+		}
+		if candInf >= candCap {
 			continue
 		}
 		p := l.cc.EffectiveLoss()
@@ -884,26 +1017,35 @@ func (f *PathFabric) pickRepairPath(lanes []*laneState, now time.Time, excludeID
 		rtt := l.cc.SRTT.Seconds()
 		cost := max(0., l.cc.NextSend.Sub(now).Seconds()) + rtt/2 + l.cc.EffectiveQueueDelay().Seconds() + rtt*p/(1-p)
 		if cost < bestCost || (cost == bestCost && best != nil && best.id == excludeID) {
-			best, bestCost = l, cost
+			best, bestCost, rate, bestInf, bestCap = l, cost, candRate, candInf, candCap
 		}
 	}
-	if best != nil && best.cc.NextSend.After(now) {
-		return nil, best.cc.NextSend
+	if best == nil {
+		return nil, time.Time{}, 0, 0, 0
 	}
-	return best, time.Time{}
+	if best.cc.NextSend.After(now) {
+		return nil, best.cc.NextSend, 0, 0, 0
+	}
+	return best, time.Time{}, rate, bestInf, bestCap
 }
 
 // pickStreamPath 先比较预计到达时刻，再决定是否等待。慢路当前可发
 // 并不代表它能抢在快路的下一批之前交付。独占一组时借用该组的
-// 发送时钟，不把已有在途字节再按排空时间计入延迟。
+// 发送时钟与在途额度，不把已有在途字节再按排空时间计入延迟。
 func (f *PathFabric) pickStreamPath(lanes []*laneState, now time.Time, alone, server bool) (*laneState, time.Time, float64) {
+	l, at, rate, _, _ := f.pickStreamPathBudget(lanes, now, alone, server)
+	return l, at, rate
+}
+
+func (f *PathFabric) pickStreamPathBudget(lanes []*laneState, now time.Time, alone, server bool) (*laneState, time.Time, float64, int64, int64) {
 	var best *laneState
 	var bestAt, ready time.Time
 	var rate float64
+	var bestInf, bestCap int64
 	for _, l := range lanes {
 		p := l.cc
 		if l.phase != laneActive || p == nil || l.isTCP || p.TrialMode || p.Quarantined ||
-			l.ptoBlackholes > 0 || p.SRTT <= 0 || !p.CanSend() ||
+			l.ptoBlackholes > 0 || p.SRTT <= 0 ||
 			(server && l.railSend == nil && !l.remoteAddr.IsValid()) ||
 			(l.railCanSend != nil && !l.railCanSend()) {
 			continue
@@ -913,24 +1055,32 @@ func (f *PathFabric) pickStreamPath(lanes []*laneState, now time.Time, alone, se
 		}
 		at := p.NextSend
 		var groupRate float64
+		candInf, candCap := p.Inflight, p.InflightCap
 		if g := f.GroupFor(l); alone && g != nil && g.Rate > 0 && g.State != CCDrain {
 			groupRate = g.Rate
 			if p.groupShare > 0 && p.PacingRate < p.groupShare {
 				groupRate *= p.PacingRate / p.groupShare
 			}
+			gInf, gCap := f.groupInflightBudget(lanes, g.ID)
+			if gCap > candCap {
+				candInf, candCap = gInf, gCap
+			}
+		}
+		if candInf >= candCap {
+			continue
 		}
 		if at.Before(now) {
 			at = now
 		}
 		eta := at.Add(p.SRTT/2 + p.EffectiveQueueDelay() + time.Duration(p.EffectiveLoss()*float64(p.SRTT)))
 		if best == nil || eta.Before(bestAt) {
-			best, bestAt, ready, rate = l, eta, at, groupRate
+			best, bestAt, ready, rate, bestInf, bestCap = l, eta, at, groupRate, candInf, candCap
 		}
 	}
 	if ready.After(now) {
-		return nil, ready, 0
+		return nil, ready, 0, 0, 0
 	}
-	return best, time.Time{}, rate
+	return best, time.Time{}, rate, bestInf, bestCap
 }
 
 // PickSendLane 优先满足交互流的路径亲和，大流在同一路径按批次发送。

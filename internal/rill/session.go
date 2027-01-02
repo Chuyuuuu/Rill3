@@ -26,7 +26,8 @@ import (
 
 const (
 	sentRingSize         = 4096
-	packetLossThreshold  = 5 // Tolerates 3-4 pkt fabric micro-reordering without inflating loss
+	packetLossThreshold  = 5 // Absorbs OCI/ISP micro-reordering; per-lane adaptive up to 8 on real reordering (RFC 8985)
+	maxLossThreshold     = 8
 	maxAckDelay          = 12 * time.Millisecond
 	laneRotateCooldown   = 2500 * time.Millisecond
 	ecmpHuntCooldown     = 4000 * time.Millisecond
@@ -117,6 +118,9 @@ type laneState struct {
 	socket         *net.UDPConn
 	remoteAddr     netip.AddrPort
 	localIP        netip.Addr
+	remoteCache    atomic.Pointer[netip.AddrPort]
+	localIPCache   atomic.Pointer[netip.Addr]
+	notJoining     atomic.Bool
 	caps           SocketCaps
 	isV6           bool
 	isTCP          bool
@@ -157,6 +161,7 @@ type laneState struct {
 
 	// Per-path CC telemetry & zero-pointer sent ring.
 	cc            *PathCC
+	lossThreshold int
 	nextPktNum    uint64
 	largestAcked  uint64
 	lossBefore    uint64
@@ -166,20 +171,21 @@ type laneState struct {
 	sentOverflow  map[uint64]*sentSlot
 
 	// Per-path RX anti-replay & instant SACK generation.
-	rxMu        sync.Mutex
-	rxReplay    ReplayFilter
-	rxLargest   uint64
-	rxCumAck    uint64
-	rxLargestAt time.Time
-	rxBitmap    uint64
+	rxMu             sync.Mutex
+	rxReplay         ReplayFilter
+	rxLargest        uint64
+	rxCumAck         uint64
+	rxLargestAt      time.Time
+	rxBitmap         uint64
 	// 保留本轮和上一轮最早的新包号。64 位图之外只补这两轮的范围，
 	// 既能覆盖一次 ACK 丢失，又不会在路径首次丢包后永久重扫旧历史。
-	rxFirstNew     uint64
-	rxPrevFirst    uint64
-	rxAckDirty     bool
-	rxAckDirtyFlag atomic.Bool
-	rxUnackedPkts  int
-	rxAckDeadline  time.Time
+	rxFirstNew       uint64
+	rxPrevFirst      uint64
+	rxAckDirty       bool
+	rxAckDirtyFlag   atomic.Bool
+	rxImmediateAck   bool
+	rxUnackedPkts    int
+	rxAckDeadline    time.Time
 	lastPtoAt      time.Time
 	rttVar         time.Duration
 
@@ -223,6 +229,7 @@ func newLaneState(id uint32, token uint64, sock *net.UDPConn, remote netip.AddrP
 		phase:           phase,
 		createdAt:       now,
 		cc:              cc,
+		lossThreshold:   packetLossThreshold,
 		nextPktNum:      1,
 		oldestUnacked:   1,
 		sentOverflow:    make(map[uint64]*sentSlot),
@@ -235,6 +242,13 @@ func newLaneState(id uint32, token uint64, sock *net.UDPConn, remote netip.AddrP
 	}
 	l.lastRxNano.Store(now.UnixNano())
 	l.mtu.Store(MinSafeDatagram)
+	if remote.IsValid() {
+		cp := remote
+		l.remoteCache.Store(&cp)
+	}
+	if phase != laneJoining {
+		l.notJoining.Store(true)
+	}
 	return l
 }
 
@@ -414,6 +428,7 @@ func (l *laneState) snapshotAckInto(now, epoch time.Time, rangeDst []AckRange) (
 	}
 	l.rxPrevFirst, l.rxFirstNew = l.rxFirstNew, 0
 	l.rxAckDirty = false
+	l.rxImmediateAck = false
 	l.rxAckDirtyFlag.Store(false)
 	l.rxUnackedPkts = 0
 	return largest, cumAck, delayUS, rxMonoUS, bitmap, count, true
@@ -432,7 +447,7 @@ func (l *laneState) ackDeadline(now time.Time, lossy bool) time.Time {
 	if !l.rxAckDirty {
 		return time.Time{}
 	}
-	if l.rxUnackedPkts >= ackPacketThreshold(lossy) {
+	if l.rxImmediateAck || l.rxUnackedPkts >= ackPacketThreshold(lossy) {
 		return now
 	}
 	if lossy {
@@ -635,7 +650,7 @@ func newSessionInternal(parent context.Context, server bool, sessionID uint64, c
 		epoch:            now,
 		server:           server,
 		opts:             opts,
-		interactiveBytes: max(MaxWireDatagram, uint64(opts.InitialMbps*1e6/8*maxAckDelay.Seconds())),
+		interactiveBytes: max(128<<10, uint64(opts.InitialMbps*1e6/8*maxAckDelay.Seconds())),
 		sessionID:        sessionID,
 		crypto:           crypto,
 		retiredLaneIDs:   make(map[uint32]struct{}),
@@ -906,9 +921,10 @@ func (s *Session) makePathCC(now time.Time) *PathCC {
 func (s *Session) attachLaneLocked(l *laneState, now time.Time, trial bool) {
 	g := s.fabric.AssignGroup(l, now)
 	if trial && !l.isTCP {
-		// Trial-before-trust ONLY when another active same-family sibling already exists!
+		// Trial-before-trust ONLY when at least one active, non-trial, non-quarantined sibling exists in the same group!
 		for _, sib := range s.lanes {
-			if sib.phase == laneActive && !sib.isTCP && sib.isV6 == l.isV6 {
+			if sib.phase == laneActive && !sib.isTCP && sib.cc != nil && sib.cc.GroupID == g.ID &&
+				!sib.cc.TrialMode && !sib.cc.Quarantined {
 				l.cc.TrialMode = true
 				break
 			}
@@ -951,6 +967,7 @@ func (s *Session) reclaimIdleLocked(g *GroupCC, now time.Time) {
 func (s *Session) activateLaneLocked(l *laneState) {
 	if l.phase != laneActive {
 		l.phase = laneActive
+		l.notJoining.Store(true)
 		s.redistributeLocked(s.fabric.GroupFor(l))
 	}
 }
@@ -1083,11 +1100,18 @@ func (s *Session) AddLane(laneID uint32, token uint64, sock *net.UDPConn, remote
 	for _, existing := range s.lanes {
 		if existing.id == laneID {
 			existing.remoteAddr = remote
+			if remote.IsValid() {
+				cp := remote
+				existing.remoteCache.Store(&cp)
+			}
 			existing.socket = sock
 			if phase == laneActive {
 				s.activateLaneLocked(existing)
 			} else if existing.phase == laneJoining {
 				existing.phase = phase
+				if phase != laneJoining {
+					existing.notJoining.Store(true)
+				}
 			}
 			s.stateMu.Unlock()
 			s.wakeTX()
@@ -1132,6 +1156,10 @@ func (s *Session) AcceptLaneJoin(laneID uint32, laneToken, joinSeq uint64, sock 
 				return false
 			}
 			existing.remoteAddr = from
+			if from.IsValid() {
+				cp := from
+				existing.remoteCache.Store(&cp)
+			}
 			existing.socket = sock
 			s.stateMu.Unlock()
 			return true
@@ -1602,12 +1630,26 @@ func (s *Session) SetLaneLocalIP(l *laneState, localIP netip.Addr) {
 	if l == nil || !localIP.IsValid() {
 		return
 	}
+	ip := localIP.Unmap()
+	if p := l.localIPCache.Load(); p != nil && *p == ip {
+		return
+	}
 	s.stateMu.Lock()
-	l.localIP = localIP.Unmap()
+	if l.localIP != ip {
+		l.localIP = ip
+		cp := ip
+		l.localIPCache.Store(&cp)
+	}
 	s.stateMu.Unlock()
 }
 
 func (s *Session) laneLocalIP(l *laneState) netip.Addr {
+	if l == nil {
+		return netip.Addr{}
+	}
+	if p := l.localIPCache.Load(); p != nil {
+		return *p
+	}
 	s.stateMu.Lock()
 	ip := l.localIP
 	s.stateMu.Unlock()
@@ -1716,17 +1758,30 @@ func (s *Session) processPlainDatagram(l *laneState, pktNum uint64, plain []byte
 	}
 	s.lastActivity.Store(now.UnixNano())
 	if s.server {
-		s.stateMu.Lock()
-		if from.IsValid() {
-			l.remoteAddr = from
+		needAddr := from.IsValid()
+		if needAddr {
+			if rp := l.remoteCache.Load(); rp != nil && *rp == from {
+				needAddr = false
+			}
 		}
-		if l.phase == laneJoining {
-			s.activateLaneLocked(l)
+		if needAddr || !l.notJoining.Load() {
+			s.stateMu.Lock()
+			if from.IsValid() && l.remoteAddr != from {
+				l.remoteAddr = from
+				cp := from
+				l.remoteCache.Store(&cp)
+			}
+			if l.phase == laneJoining {
+				s.activateLaneLocked(l)
+			} else {
+				l.notJoining.Store(true)
+			}
+			s.stateMu.Unlock()
 		}
-		s.stateMu.Unlock()
 	}
 
 	ackEliciting := false
+	sawFin := false
 	hadGap := s.arqRx.HasGap()
 	var acks *ackFrames
 	_ = ParseFrames(plain, func(f Frame) error {
@@ -1737,8 +1792,12 @@ func (s *Session) processPlainDatagram(l *laneState, pktNum uint64, plain []byte
 			acks.add(f)
 			return nil
 		}
-		if s.dispatchFrame(l, f, now) {
+		ae, fin := s.dispatchFrame(l, f, now)
+		if ae {
 			ackEliciting = true
+		}
+		if fin {
+			sawFin = true
 		}
 		return nil
 	})
@@ -1755,6 +1814,13 @@ func (s *Session) processPlainDatagram(l *laneState, pktNum uint64, plain []byte
 		l.rxAckDirtyFlag.Store(true)
 		l.rxUnackedPkts++
 		unacked := l.rxUnackedPkts
+		immediate := false
+		// 收到流 FIN 时立即回复 ACK，消除 6-12ms 尾包延迟确认；
+		// 常规中间空洞沿用自然延迟确认周期以吸收骨干微乱序。
+		if sawFin {
+			l.rxImmediateAck = true
+			immediate = true
+		}
 		l.rxMu.Unlock()
 		// 先登记路径 ACK，再通知发送线程。缺口仍在扩大时只按包数或期限反馈。
 		gap := s.arqRx.HasGap()
@@ -1766,31 +1832,34 @@ func (s *Session) processPlainDatagram(l *laneState, pktNum uint64, plain []byte
 			alarm := s.ackIdleWake.Load()
 			first = alarm == 0 || alarm > int64(now.Sub(s.epoch)+maxAckDelay/2)
 		}
-		if gap != hadGap || first || unacked == ackPacketThreshold(lossy) {
+		if immediate || gap != hadGap || first || unacked == ackPacketThreshold(lossy) {
 			s.wakeTX()
 		}
 	}
 }
 
-func (s *Session) dispatchFrame(l *laneState, f Frame, now time.Time) bool {
+func (s *Session) dispatchFrame(l *laneState, f Frame, now time.Time) (ackEliciting, sawFin bool) {
 	switch f.Type {
 	case FrameSymAck:
 		if s.arqTx.ApplySymAck(f.CumSym, f.SymBitmap) {
 			s.wakeTX()
 		}
-		return false
+		return false, false
 	case FrameSymSkip:
 		s.arqRx.OnSource(f.SymID)
-		return true
+		return true, false
 	case FrameSymTail:
 		s.lastDataActivity.Store(now.UnixNano())
 		if len(f.Body) > 0 && s.arqRx.OnSource(f.SymID) {
 			_ = ParseFrames(f.Body, func(inner Frame) error {
+				if inner.Type == FrameStreamData && inner.Flags&StreamFlagFIN != 0 {
+					sawFin = true
+				}
 				s.dispatchInnerFrame(l, inner)
 				return nil
 			})
 		}
-		return true
+		return true, sawFin
 	case FramePing:
 		s.txQMu.Lock()
 		s.pingQ = append(s.pingQ, struct {
@@ -1802,37 +1871,44 @@ func (s *Session) dispatchFrame(l *laneState, f Frame, now time.Time) bool {
 		s.syncTxQFlagsLocked()
 		s.txQMu.Unlock()
 		s.wakeTX()
-		return false
+		return false, false
 	case FramePong:
 		s.stateMu.Lock()
 		if f.Token != 0 && f.Token == l.midProbeTok && l.midProbeSize > int(l.mtu.Load()) {
 			l.mtu.Store(int32(l.midProbeSize))
 			l.probedMid = true
 			l.largeConsecLos = 0
+			// Mid MTU probe succeeded: schedule wide probe immediately on next tick instead of waiting 350-650ms.
+			if !l.probedWide {
+				l.nextProbeAt = now
+			}
 		} else if f.Token != 0 && f.Token == l.wideProbeTok && l.wideProbeSize > int(l.mtu.Load()) {
 			l.mtu.Store(int32(l.wideProbeSize))
 			l.probedWide = true
 			l.largeConsecLos = 0
 		}
 		s.stateMu.Unlock()
-		return false
+		return false, false
 	case FrameDropWindow:
 		if s.dropWin != nil {
 			s.dropWin.SetPeerWindow(f.DropLow, f.DropHigh)
 		}
-		return false
+		return false, false
 	case FrameQoSHint:
 		s.peerQoSHint.Store(uint32(f.QoSHint))
 		if s.fabric != nil {
 			s.fabric.SetPeerQoSHint(f.QoSHint)
 		}
-		return true
+		return true, false
 	case FrameLaneRetire:
 		go s.handleLaneRetire(f.LaneID)
-		return true
+		return true, false
 	default:
+		if f.Type == FrameStreamData && f.Flags&StreamFlagFIN != 0 {
+			sawFin = true
+		}
 		s.dispatchInnerFrame(l, f)
-		return true
+		return true, sawFin
 	}
 }
 
@@ -2069,6 +2145,11 @@ func (s *Session) applyPathAckLocked(f Frame, now time.Time, ackedSyms []uint32)
 			if grp != nil {
 				grp.onLateAck(now, &slot.meta)
 			}
+			// RFC 8985 adaptive reordering threshold: if a fast-retransmitted packet actually arrived
+			// late on this 5-tuple, gently raise its packet threshold up to maxLossThreshold.
+			if pn < lane.lossBefore && lane.lossThreshold < maxLossThreshold {
+				lane.lossThreshold++
+			}
 		}
 		if slot.meta.SymID != 0 {
 			ackedSyms = append(ackedSyms, slot.meta.SymID)
@@ -2101,10 +2182,14 @@ func (s *Session) applyPathAckLocked(f Frame, now time.Time, ackedSyms []uint32)
 	}
 	// 单个跳到高包号的 ACK 可能只是批次内部重排。只有明确收到
 	// 足够多的后继包，才可不等时间门槛就快速修复更早的空洞。
+	thresh := lane.lossThreshold
+	if thresh < packetLossThreshold {
+		thresh = packetLossThreshold
+	}
 	successors := 0
 	note := func(pn uint64) {
 		successors++
-		if successors == packetLossThreshold {
+		if successors == thresh {
 			lane.lossBefore = max(lane.lossBefore, pn)
 		}
 	}
@@ -2151,8 +2236,9 @@ func (s *Session) finishFeedbackLocked(touched []pathFeedback, now time.Time, lo
 	for _, p := range touched {
 		lost = s.detectPathLossLocked(p.lane, s.fabric.GroupFor(p.lane), now, p.acked, lost)
 	}
-	// 未确认序号跨度包含已经交付的空洞。单纯清理重传积压不能启动新探测。
-	appLim := s.activeOutStreams.Load() == 0 && !s.txQHasDgram.Load()
+	// 未确认序号跨度可能包含已交付空洞，只有当待重传队列仍有大量连续积压（>= 4*BatchMax）时，
+	// 才视作发送端仍处于饱和排空而非尾包断供，允许 CC 从 CCDrain 正常恢复且避免尾包稀释容量。
+	appLim := s.activeOutStreams.Load() == 0 && !s.txQHasDgram.Load() && s.arqTx.PendingCount() < 4*BatchMax
 outer:
 	for i, p := range touched {
 		for _, earlier := range touched[:i] {
@@ -2264,10 +2350,12 @@ func (s *Session) txLoop() {
 	var batchPkts [BatchMax]TxPacket
 	var backlog txBacklog
 	var eligibleBuf [maxActiveLanes * 2]*laneState
+	var ecfBuf [maxActiveLanes * 2]*laneState
 	var nextPTOCheck time.Time
 	var lastRepair bool
 	var previousStreamID uint32
 	ptoByPath := make(map[uint32]time.Duration, maxActiveLanes)
+	bulkPTOByPath := make(map[uint32]time.Duration, maxActiveLanes)
 	ackTimer := time.NewTimer(maxAckDelay)
 	defer ackTimer.Stop()
 
@@ -2315,7 +2403,7 @@ schedule:
 			// 至少每个 ACK 周期更新一次各路 RTT 和新队首。若某个队首
 			// 会更早到期，直接在该时刻复查，避免两种轮询周期叠加。
 			if !now.Before(nextPTOCheck) {
-				at := s.sweepArqPTO(now, maxRTT, ptoByPath)
+				at := s.sweepArqPTO(now, maxRTT, ptoByPath, bulkPTOByPath)
 				nextPTOCheck = now.Add(maxAckDelay)
 				if !at.IsZero() && at.Before(nextPTOCheck) {
 					nextPTOCheck = at
@@ -2397,6 +2485,7 @@ schedule:
 		preferLowLat := ctrlUrgent || urgentQ || isInteractive
 		bypassPacing := retryID == 0 && ctrlUrgent
 		var groupRate float64
+		var groupInf, groupCap int64
 		minDgramNeed := s.minDatagramNeed()
 		overhead := s.wireOverhead()
 		splitEnabled, _ := effectiveHandshakeSplit(s.opts.HandshakeSplit, s.opts.Stealth)
@@ -2446,14 +2535,37 @@ schedule:
 			lane = s.fabric.selectSplitControlLane(eligible, now, s.server)
 		}
 		if !handshakeSplit && !urgentQ && pickedStream != nil && isInteractive && minDgramNeed == 0 {
-			lane, earliestNext, groupRate = s.fabric.pickStreamPath(eligible, now, activeBulkCnt == 0, s.server)
+			lane, earliestNext, groupRate, groupInf, groupCap = s.fabric.pickStreamPathBudget(eligible, now, activeBulkCnt == 0, s.server)
+		}
+		var streamRemBytes uint64
+		if pickedStream != nil && !urgentQ && !handshakeSplit && retryID == 0 {
+			if rem, finite := pickedStream.remainingBytes(); finite && rem > 0 {
+				streamRemBytes = rem
+			}
 		}
 		if retryID != 0 {
-			lane, earliestNext = s.fabric.pickRepairPath(s.lanes, now, retryPath, retrySize+overhead, s.server, !hasWork)
+			lane, earliestNext, groupRate, groupInf, groupCap = s.fabric.pickRepairPathBudget(s.lanes, now, retryPath, retrySize+overhead, s.server, !hasWork)
 			minDgramNeed = retrySize
 		}
 		if lane == nil && earliestNext.IsZero() {
-			lane, earliestNext = s.fabric.PickSendLane(eligible, now, bypassPacing, preferLowLat, 0, minDgramNeed, overhead, s.server)
+			pickFrom := eligible
+			// 仅在有限尾段（<= 128 KiB）且多路径存在真实 RTT 异构时启用 ECF（CoNEXT '17），
+			// 避免大流主体阶段或快路满窗时误阻断可用路径。
+			if streamRemBytes > 0 && streamRemBytes <= 2*streamChunkSize && len(eligible) >= 2 && !urgentQ && !handshakeSplit && retryID == 0 {
+				ecfCand := ecfBuf[:0]
+				for _, cand := range eligible {
+					if !s.fabric.ecfSlowPathBlocked(cand, eligible, now, streamRemBytes, max(1, activeBulkCnt), s.server) {
+						ecfCand = append(ecfCand, cand)
+					}
+				}
+				if len(ecfCand) > 0 && len(ecfCand) < len(eligible) {
+					pickFrom = ecfCand
+				}
+			}
+			lane, earliestNext = s.fabric.PickSendLane(pickFrom, now, bypassPacing, preferLowLat, 0, minDgramNeed, overhead, s.server)
+			if len(ecfBuf) > 0 {
+				clear(ecfBuf[:])
+			}
 		}
 		waitCapacity := lane == nil && earliestNext.IsZero() && len(eligible) != 0
 		if filtered {
@@ -2493,6 +2605,10 @@ schedule:
 			batchBasePN = lane.nextPktNum
 			batchInflight = lane.cc.Inflight
 			batchInfCap = lane.cc.InflightCap
+			if groupRate > 0 && groupCap > batchInfCap {
+				batchInflight = groupInf
+				batchInfCap = groupCap
+			}
 			batchNextSend = lane.cc.NextSend
 			batchRailCan = lane.railCanSend
 			batchCanSeal = lane.phase != laneRetired && (!s.server || lane.railSend != nil || batchRemote.IsValid())
@@ -2540,7 +2656,11 @@ schedule:
 		lookahead := time.Duration(0)
 		if !isTCPRail && !handshakeSplit {
 			if caps.HasGSO || caps.HasTxTime || caps.HasBatch {
-				maxBatch, lookahead = udpQuantum(lanePaceRate, laneMTU, laneLoss, batchInfCap)
+				batchRate := lanePaceRate
+				if groupRate > batchRate {
+					batchRate = groupRate
+				}
+				maxBatch, lookahead = udpQuantum(batchRate, laneMTU, laneLoss, batchInfCap)
 			}
 		}
 
@@ -2963,19 +3083,40 @@ schedule:
 	}
 }
 
-func (s *Session) sweepArqPTO(now time.Time, maxRTT time.Duration, limits map[uint32]time.Duration) time.Time {
+func (s *Session) sweepArqPTO(now time.Time, maxRTT time.Duration, limits, bulkLimits map[uint32]time.Duration) time.Time {
 	clear(limits)
+	clear(bulkLimits)
 	s.stateMu.Lock()
+	var grpSRTT [4]time.Duration
 	for _, l := range s.lanes {
-		if l.cc == nil || l.cc.SRTT == 0 {
+		if l.phase == laneActive && l.cc != nil && l.cc.SRTT > 0 && l.cc.GroupID >= 1 && l.cc.GroupID <= 3 {
+			if cur := grpSRTT[l.cc.GroupID]; cur == 0 || l.cc.SRTT < cur {
+				grpSRTT[l.cc.GroupID] = l.cc.SRTT
+			}
+		}
+	}
+	for _, l := range s.lanes {
+		if l.cc == nil {
 			continue
 		}
-		// PTO = 平滑 RTT + 4 倍平均偏差 + 对端 ACK 延迟。
-		// 计时粒度与 ACK 周期一致，未测量路径先留一个额外往返。
-		limits[l.id] = l.cc.SRTT + max(4*l.rttVar, maxAckDelay) + maxAckDelay
+		srtt := l.cc.SRTT
+		if srtt == 0 && l.cc.GroupID >= 1 && l.cc.GroupID <= 3 {
+			srtt = grpSRTT[l.cc.GroupID]
+		}
+		if srtt == 0 {
+			continue
+		}
+		// 尾包及已稳态无排队链路 PTO = 平滑 RTT + max(4*rttVar, maxAckDelay) + 对端 ACK 延迟。
+		// 在冷启动首轮大突发（FastDecided < 32）或检测到真实排队抬头时放宽 bulkLimits，
+		// 既防首轮 FIFO 队列虚假重传风暴，又不拖慢稳态无排队多流（down4）尾包修复。
+		limits[l.id] = srtt + max(4*l.rttVar, maxAckDelay) + maxAckDelay
+		if l.cc.FastDecided < 32 || l.cc.EffectiveQueueDelay() > 2*maxAckDelay || (l.cc.LatestRTT > srtt+2*maxAckDelay) {
+			refRTT := max(srtt, l.cc.LatestRTT)
+			bulkLimits[l.id] = refRTT + max(4*l.rttVar, refRTT/2, maxAckDelay) + maxAckDelay
+		}
 	}
 	s.stateMu.Unlock()
-	return s.arqTx.SweepPTO(now, limits, 2*maxRTT+maxAckDelay)
+	return s.arqTx.SweepPTOWithBulk(now, limits, bulkLimits, 2*maxRTT+maxAckDelay)
 }
 
 // rescueOversizedSymbol splits a frame after MTU shrink. The original ID carries a reliable Skip.

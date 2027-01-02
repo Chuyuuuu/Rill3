@@ -89,6 +89,7 @@ func (s *arqSender) unlink(sl *txSymbol) {
 }
 
 func (s *arqSender) InflightCount() int    { return int(s.inflight.Load()) }
+func (s *arqSender) PendingCount() int     { return int(s.pending.Load()) }
 func (s *arqSender) CanAccept() bool       { return s.inflight.Load() < arqBulkLimit }
 func (s *arqSender) CanAcceptUrgent() bool { return s.inflight.Load() < arqUrgentLimit }
 func (s *arqSender) HasLostPending() bool  { return s.pending.Load() != 0 }
@@ -212,9 +213,16 @@ func (s *arqSender) MarkPathDead(pathID uint32) (n int) {
 }
 
 // 仅按实际发包路径判断超时。已退役路径保留回退时限，防止无反馈时卡住窗口。
+// 大流在途（live > 64）时按 RFC 9002 §6.2.4 容忍队列突发且每次纯 PTO 仅释放少量探测包，
+// 防止 30ms FIFO 队列抬头诱发千包虚假重传风暴；小流/尾包保持快速 PTO 及时收尾。
 func (s *arqSender) SweepPTO(now time.Time, limits map[uint32]time.Duration, fallback time.Duration) (next time.Time) {
+	return s.SweepPTOWithBulk(now, limits, nil, fallback)
+}
+
+func (s *arqSender) SweepPTOWithBulk(now time.Time, limits, bulkLimits map[uint32]time.Duration, fallback time.Duration) (next time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	isBulk := s.live > 64
 	for path, q := range s.paths {
 		pto := limits[path]
 		if pto <= 0 {
@@ -224,6 +232,12 @@ func (s *arqSender) SweepPTO(now time.Time, limits map[uint32]time.Duration, fal
 				continue
 			}
 		}
+		if isBulk && bulkLimits != nil {
+			if bl := bulkLimits[path]; bl > pto {
+				pto = bl
+			}
+		}
+		marked := 0
 		for q.head != 0 {
 			sl := &s.ring[q.head&(arqWindow-1)]
 			if now.Sub(sl.sentAt) < pto {
@@ -232,7 +246,17 @@ func (s *arqSender) SweepPTO(now time.Time, limits map[uint32]time.Duration, fal
 				}
 				break
 			}
+			if isBulk && marked >= 2 {
+				// 队列突发期间每路每次纯 PTO 最多释放 2 个探测重传（RFC 9002 §6.2.4），
+				// 等实测 ACK 带回真实队列 RTT 后再决定是否重传其余在途包。
+				at := now.Add(maxAckDelay)
+				if next.IsZero() || at.Before(next) {
+					next = at
+				}
+				break
+			}
 			s.markLostLocked(sl)
+			marked++
 		}
 	}
 	return next
