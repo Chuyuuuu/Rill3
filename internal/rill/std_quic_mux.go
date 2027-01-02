@@ -162,6 +162,7 @@ type stdQUICMuxConn struct {
 	// Per-socket single-reader-goroutine scratch arrays so shared fastTable dispatch is 0-alloc & race-free.
 	rxNonce [12]byte
 	rxMask  [16]byte
+	rxAAD   [1 + 20 + 4]byte
 
 	// Client-side handshake CID observation (set during quic-go handshake before auth stream).
 	cidMu         sync.Mutex
@@ -176,6 +177,7 @@ type stdQUICMuxConn struct {
 
 	// Optional QUIC-REALITY pre-handshake knock gate (active when Cover==CoverReality && no real CA cert).
 	realityGate  *quicRealityGate
+	hasRealityQ  atomic.Bool
 	realityQMu   sync.Mutex
 	realityQueue []queuedQUICPkt
 
@@ -195,12 +197,17 @@ func (m *stdQUICMuxConn) enqueueRealityPkts(pkts [][]byte, from netip.AddrPort, 
 			localIP: localIP,
 		})
 	}
+	m.hasRealityQ.Store(true)
 	m.realityQMu.Unlock()
 }
 
 func (m *stdQUICMuxConn) popRealityPkt() (queuedQUICPkt, bool) {
+	if !m.hasRealityQ.Load() {
+		return queuedQUICPkt{}, false
+	}
 	m.realityQMu.Lock()
 	if len(m.realityQueue) == 0 {
+		m.hasRealityQ.Store(false)
 		m.realityQMu.Unlock()
 		return queuedQUICPkt{}, false
 	}
@@ -208,6 +215,9 @@ func (m *stdQUICMuxConn) popRealityPkt() (queuedQUICPkt, bool) {
 	copy(m.realityQueue, m.realityQueue[1:])
 	m.realityQueue[len(m.realityQueue)-1] = queuedQUICPkt{}
 	m.realityQueue = m.realityQueue[:len(m.realityQueue)-1]
+	if len(m.realityQueue) == 0 {
+		m.hasRealityQ.Store(false)
+	}
 	m.realityQMu.Unlock()
 	return p, true
 }
@@ -409,7 +419,7 @@ func (m *stdQUICMuxConn) tryDispatchFast(raw []byte, from netip.AddrPort, localI
 					continue
 				}
 				if entry := m.fastTable.LookupKey(makeCIDKey(raw[1 : 1+cidLen])); entry != nil {
-					rillPN, rillPlain, isFast, isClose, ok := entry.crypto.OpenDatagramWithScratch(raw, &m.rxNonce, &m.rxMask)
+					rillPN, rillPlain, isFast, isClose, ok := entry.crypto.OpenDatagramWithScratch(raw, &m.rxNonce, &m.rxMask, &m.rxAAD)
 					if isFast {
 						if ok && (len(rillPlain) > 0 || isClose) {
 							entry.handler(rillPN, rillPlain, isClose, from, localIP)

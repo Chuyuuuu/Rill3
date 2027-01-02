@@ -369,6 +369,7 @@ type fastQUICCrypto struct {
 	txMask  [16]byte
 	rxNonce [12]byte
 	rxMask  [16]byte
+	rxAAD   [1 + 20 + 4]byte
 }
 
 const (
@@ -535,13 +536,13 @@ func (fc *fastQUICCrypto) SealClose(dst []byte) ([]byte, error) {
 // it in-place with a single header-protection mask operation.
 // If raw belongs to the bootstrap quic-go connection, returns isFast=false without mutating raw.
 func (fc *fastQUICCrypto) OpenDatagram(raw []byte) (rillPktNum uint64, rillPlain []byte, isFast bool, isClose bool, ok bool) {
-	return fc.OpenDatagramWithScratch(raw, &fc.rxNonce, &fc.rxMask)
+	return fc.OpenDatagramWithScratch(raw, &fc.rxNonce, &fc.rxMask, &fc.rxAAD)
 }
 
 // OpenDatagramWithScratch is identical to OpenDatagram but uses caller-owned scratch arrays so
 // multiple SO_REUSEPORT worker sockets can safely share a single server fastByDCID dispatch table
 // with zero allocations and zero data races during client NAT port migration and RFC 9001 §6 KeyPhase updates.
-func (fc *fastQUICCrypto) OpenDatagramWithScratch(raw []byte, nonce *[12]byte, mask *[16]byte) (rillPktNum uint64, rillPlain []byte, isFast bool, isClose bool, ok bool) {
+func (fc *fastQUICCrypto) OpenDatagramWithScratch(raw []byte, nonce *[12]byte, mask *[16]byte, aadBuf *[1 + 20 + 4]byte) (rillPktNum uint64, rillPlain []byte, isFast bool, isClose bool, ok bool) {
 	largest := fc.rxLargestPN.Load()
 	curKS := fc.rxCur.Load()
 
@@ -573,8 +574,7 @@ func (fc *fastQUICCrypto) OpenDatagramWithScratch(raw []byte, nonce *[12]byte, m
 		return 0, nil, true, false, false
 	}
 
-	// Build AAD on stack until AEAD succeeds (prevents mutating raw on forged packets).
-	var aadBuf [1 + 20 + 4]byte
+	// Build AAD in caller scratch until AEAD succeeds (prevents mutating raw on forged packets, 0 B/op).
 	aad := aadBuf[:hdrLen]
 	aad[0] = firstByte
 	copy(aad[1:pnOff], raw[1:pnOff])
